@@ -16,7 +16,8 @@
 
 - `Open(Options, logger)`：依据 Options（通常来自 `OptionsFromConfig`）选择驱动并打开
   `*gorm.DB`。
-- 框架命名策略：表统一带 `yd_` 前缀，派生索引名统一为 `yd_idx_` 形态。
+- 框架命名策略：表默认带 `ydx_` 前缀，派生索引名默认 `ydx_idx_` 形态；`Options.TablePrefix`、
+  `Options.IndexPrefix` 或 `NamingStrategy` 字段可按应用覆盖，空值回落到默认。
 - 连接池：把最大连接数、空闲连接数、连接生命周期等参数落到 `sql.DB`，默认开启预编译
   语句缓存。
 - 日志：GORM 日志经 `ydx/log` 输出；慢查询走 `log.SlowQuery`；`ParamsFilter` 屏蔽口令、
@@ -79,6 +80,26 @@ func main() {
 }
 ```
 
+### 自定义表/索引前缀
+
+默认前缀为表 `ydx_`、派生索引 `ydx_idx_`。可按应用覆盖；空值回落到默认：
+
+```go
+db, err := gorm.Open(gorm.Options{
+    DSN:         dsn,
+    TablePrefix: "app_",
+    IndexPrefix: "app_idx_",
+}, logger)
+```
+
+配置文件对应 `db.table_prefix` 与 `db.index_prefix`；`OptionsFromConfig` 会读取它们。
+`workflow.SetTablePrefix("app_workflow_")` 可覆盖 workflow 表前缀，默认
+`ydx_workflow_`，应在打开数据库前调用。
+
+> 旧 `yd_`/`yd_idx_` 默认值已移除；需要旧形态的调用方必须显式配置
+> `TablePrefix`/`IndexPrefix`（或 `db.table_prefix`/`db.index_prefix`），
+> 或迁移既有表/索引。
+
 方言能力：
 
 ```go
@@ -96,7 +117,7 @@ if d.Features.Has(gorm.FeatureReturning) {
 - **多数据库产品**：同一套模型在 MySQL、PostgreSQL、SQLite 与达梦 DM8 上运行。
 - **信创/国产化部署**：达梦 DM8 方言与能力层。
 - **测试与边缘部署**：纯 Go SQLite 无需 cgo 与系统库。
-- **SaaS 多租户**：统一 `yd_` 前缀与索引命名，便于迁移与审计。
+- **SaaS 多租户**：统一 `ydx_` 前缀与索引命名，便于迁移与审计。
 - **可观测性**：慢查询日志与敏感参数脱敏。
 - **连接池治理**：把配置中的池参数直接落到 `sql.DB`。
 

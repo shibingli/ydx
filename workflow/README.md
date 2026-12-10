@@ -184,7 +184,7 @@ dispatcher := workflow.NewDispatcher(5*time.Second, &notify.LogChannel{}, webhoo
 svc.SetDispatcher(dispatcher)
 ```
 
-通知先写 `yd_workflow_notifications`，再由调度器领取投递；通道失败只告警，不回滚审批事务。
+通知先写 `ydx_workflow_notifications`，再由调度器领取投递；通道失败只告警，不回滚审批事务。
 
 ## AI 决策
 
@@ -222,7 +222,10 @@ def2, ver2, err := svc.ImportBPMN(ctx, tenantID, actorID, process)
 
 ## 存储
 
-`gormstore.Migrate` 幂等创建 `yd_workflow_*` 表（无外键、全部以 `tenant_id` 打头建索引）。
+`gormstore.Migrate` 幂等创建 `ydx_workflow_*` 表（无外键、全部以 `tenant_id` 打头建索引）。
+表前缀可通过 `workflow.SetTablePrefix("app_workflow_")` 在打开数据库前覆盖；默认
+`workflow.DefaultTablePrefix` 为 `ydx_workflow_`，前缀按原样拼接，需分隔符时由调用方包含。
+旧 `yd_workflow_*` 表名不再作为默认值；存量部署需迁移到 `ydx_workflow_*` 或显式设置前缀。
 `gormstore.New(db)` 返回 `workflow.Store` 实现；任何自定义后端只需实现 `workflow.Store`。
 
 多副本要求：

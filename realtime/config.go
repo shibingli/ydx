@@ -56,7 +56,7 @@ func firstNonEmpty(values ...string) string {
 //
 // Keys: | 配置键：
 //
-//	realtime.channel_prefix      channel namespace (default yd:rt:) | 频道命名空间
+//	realtime.channel_prefix      channel namespace (default ydx:rt:) | 频道命名空间
 //	realtime.queue_size          per-topic Redis delivery buffer | 每个主题的 Redis 投递缓冲
 //	realtime.max_message_bytes   one remote payload limit | 单条远端载荷上限
 func RedisOptionsFromConfig(c *config.Config) RedisOptions {

@@ -15,11 +15,11 @@
  */
 
 (function () {
-  /* Theme: share the application's yd_theme choice, and let the viewer switch it too.
+  /* Theme: share the application's ydx_theme choice, and let the viewer switch it too.
      The button cycles light -> dark -> auto; auto leaves data-theme off so the CSS media query
-     follows the operating system. | 主题：共享应用的 yd_theme 选择，并允许查看器自行切换。
+     follows the operating system. | 主题：共享应用的 ydx_theme 选择，并允许查看器自行切换。
      按钮按浅色 -> 深色 -> 跟随系统循环；跟随系统时移除 data-theme，由 CSS 媒体查询跟随操作系统。 */
-  var THEME_KEY = 'yd_theme';
+  var THEME_KEY = 'ydx_theme';
   var THEMES = ['light', 'dark', 'auto'];
 
   function readTheme() {

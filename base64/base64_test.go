@@ -425,10 +425,10 @@ func TestEncodedLenDecodedLenMatchStdlib(t *testing.T) {
 func TestBackendNameIsKnown(t *testing.T) {
 	got := Backend()
 	switch got {
-	case "encoding/base64", "yd-native":
+	case "encoding/base64", "ydx-native":
 		t.Logf("当前 Base64 后端：%s", got)
 	default:
-		t.Fatalf("Backend() = %q，期望 encoding/base64 或 yd-native", got)
+		t.Fatalf("Backend() = %q，期望 encoding/base64 或 ydx-native", got)
 	}
 }
 

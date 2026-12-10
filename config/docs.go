@@ -8,9 +8,9 @@
 //	> 配置文件 > 默认值
 //
 // The environment variable prefix is fixed as YD, and nested keys map through
-// underscores: YD_DB_MAXCONN → db.maxconn. Config files support yaml / yml / toml /
+// underscores: YDX_DB_MAXCONN → db.maxconn. Config files support yaml / yml / toml /
 // json and are deep-merged in the order config.<ext> then config.local.<ext> (local
-// overrides base). | 环境变量前缀固定为 YD，嵌套键通过下划线映射：YD_DB_MAXCONN →
+// overrides base). | 环境变量前缀固定为 YD，嵌套键通过下划线映射：YDX_DB_MAXCONN →
 // db.maxconn。配置文件支持 yaml / yml / toml / json，并按 config.<ext> 与
 // config.local.<ext> 的顺序深合并（local 覆盖 base）。
 //

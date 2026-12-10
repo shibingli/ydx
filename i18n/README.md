@@ -36,7 +36,7 @@
 - **零分配简单消息**：无参数、无占位符的消息原样返回，不分配。
 - **HTTP 无关核心**：`Bundle` 本身不依赖 HTTP；原生 `net/http` 处理器可直接调用
   `MatchLanguage` 与 `Translator`。
-- **多种语言来源**：查询参数（默认 `lang`）、Cookie（默认 `yd_lang`）、请求头
+- **多种语言来源**：查询参数（默认 `lang`）、Cookie（默认 `ydx_lang`）、请求头
   （默认 `X-Lang`）与 `Accept-Language`。
 - **响应头**：`LanguageHeader`（`Content-Language`）可用于回写协商结果。
 - **可观测**：缺失键与格式化错误分别计数，并可挂接 `ProblemHandler`。

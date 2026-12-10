@@ -57,7 +57,7 @@ type Definition struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Definition) TableName() string { return "yd_workflow_definitions" }
+func (Definition) TableName() string { return TablePrefix() + "definitions" }
 
 // Version is one immutable published or editable draft snapshot of a definition. | Version
 // 是流程定义的一个可编辑草稿或不可变已发布快照。
@@ -93,7 +93,7 @@ type Version struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Version) TableName() string { return "yd_workflow_versions" }
+func (Version) TableName() string { return TablePrefix() + "versions" }
 
 // VersionSummary is the lightweight identity and lifecycle projection of one version. Lists and
 // pickers need the version number and draft/published state, not the design or BPMN documents. |

@@ -23,14 +23,14 @@ var benchSink int
 // 是并行基准使用的并发安全 sink。
 var benchSinkAtomic atomic.Int64
 
-// benchSelected reports whether name passes the YD_BENCH_ONLY filter. Set it to
+// benchSelected reports whether name passes the YDX_BENCH_ONLY filter. Set it to
 // one comma-separated list of codec names to run each implementation in its own
 // process and remove same-process ordering and GC bias. An empty value selects
-// every codec. | benchSelected 判断 name 是否通过 YD_BENCH_ONLY 过滤。把它设为
+// every codec. | benchSelected 判断 name 是否通过 YDX_BENCH_ONLY 过滤。把它设为
 // 逗号分隔的编解码器名，可让每个实现独立进程运行，消除同进程顺序与 GC 偏差；
 // 空值表示全部选中。
 func benchSelected(name string) bool {
-	want := os.Getenv("YD_BENCH_ONLY")
+	want := os.Getenv("YDX_BENCH_ONLY")
 	if want == "" {
 		return true
 	}
@@ -79,7 +79,7 @@ var codecs = []codec{
 		decLen: cwb64.StdEncoding.DecodedLen,
 	},
 	{
-		name:   "yd-b64x",
+		name:   "ydx-b64x",
 		encode: ydbase64.StdEncoding.Encode,
 		decode: ydbase64.StdEncoding.Decode,
 		encLen: ydbase64.StdEncoding.EncodedLen,
@@ -187,12 +187,12 @@ func BenchmarkDecodeParallel(b *testing.B) {
 // whose worker count is chosen automatically from the current GOMAXPROCS. | BenchmarkEncodeAutoParallel
 // 测量一次自研 EncodeParallel 调用，其工作协程数由当前 GOMAXPROCS 自动决定。
 func BenchmarkEncodeAutoParallel(b *testing.B) {
-	if !benchSelected("yd-b64x") {
+	if !benchSelected("ydx-b64x") {
 		return
 	}
 	for _, size := range []int{1 << 20, 8 << 20} {
 		src := payload(size)
-		b.Run(fmt.Sprintf("%d/yd-b64x-auto", size), func(b *testing.B) {
+		b.Run(fmt.Sprintf("%d/ydx-b64x-auto", size), func(b *testing.B) {
 			dst := make([]byte, ydbase64.StdEncoding.EncodedLen(len(src)))
 			b.SetBytes(int64(len(src)))
 			b.ReportAllocs()
@@ -209,14 +209,14 @@ func BenchmarkEncodeAutoParallel(b *testing.B) {
 // whose worker count is chosen automatically from the current GOMAXPROCS. | BenchmarkDecodeAutoParallel
 // 测量一次自研 DecodeParallel 调用，其工作协程数由当前 GOMAXPROCS 自动决定。
 func BenchmarkDecodeAutoParallel(b *testing.B) {
-	if !benchSelected("yd-b64x") {
+	if !benchSelected("ydx-b64x") {
 		return
 	}
 	for _, size := range []int{1 << 20, 8 << 20} {
 		src := payload(size)
 		encoded := make([]byte, ydbase64.StdEncoding.EncodedLen(len(src)))
 		ydbase64.StdEncoding.Encode(encoded, src)
-		b.Run(fmt.Sprintf("%d/yd-b64x-auto", size), func(b *testing.B) {
+		b.Run(fmt.Sprintf("%d/ydx-b64x-auto", size), func(b *testing.B) {
 			dst := make([]byte, ydbase64.StdEncoding.DecodedLen(len(encoded)))
 			b.SetBytes(int64(len(src)))
 			b.ReportAllocs()

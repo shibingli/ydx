@@ -17,7 +17,7 @@ import (
 
 // loadConfig builds a config instance from an in-memory YAML fixture. | loadConfig 从内存 YAML 夹具构建配置实例。
 //
-// EnvPrefix is test-specific so a developer's real YD_ASYNQ_* variables cannot | EnvPrefix 使用测试专用前缀，隔离开发机上真实的 YD_ASYNQ_* 环境变量；
+// EnvPrefix is test-specific so a developer's real YDX_ASYNQ_* variables cannot | EnvPrefix 使用测试专用前缀，隔离开发机上真实的 YDX_ASYNQ_* 环境变量；
 // leak into the assertions, and absent.env keeps the repository .env out of the picture. | absent.env 同样避免仓库根的 .env 被读入。
 func loadConfig(t *testing.T, yaml string) *config.Config {
 	t.Helper()
@@ -31,7 +31,7 @@ func loadConfig(t *testing.T, yaml string) *config.Config {
 		Name:       "asynqx",
 		ConfigDir:  ".",
 		ConfigName: "config",
-		EnvPrefix:  "YDASYNQXTEST",
+		EnvPrefix:  "YDXASYNQXTEST",
 		EnvFile:    "absent.env",
 		FS:         mem,
 	})

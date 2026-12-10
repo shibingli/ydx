@@ -23,7 +23,7 @@ func TestValid(t *testing.T) {
 		`<a xmlns:p="urn:p"><p:b/></a>`,
 		`<a><![CDATA[ x<y ]]></a>`,
 	}
-	if Backend() == "yd-native" {
+	if Backend() == "ydx-native" {
 		valid = append(valid, `<!DOCTYPE a [<!ENTITY e "x">]><a>&e;</a>`)
 	}
 	for _, doc := range valid {
@@ -122,7 +122,7 @@ func TestRawTokenForbiddenInUnmarshalXML(t *testing.T) {
 }
 
 func TestValidReaderAndParseUTF16(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("UTF-16 auto-detection is a native-backend extension")
 	}
 	utf8Doc := `<root><b>hi</b></root>`
@@ -178,7 +178,7 @@ func TestDOMCharsetReaderDisablesRawViews(t *testing.T) {
 // TestDOMUTF16RawViews verifies UTF-16 input exposes transcoded UTF-8 raw views. |
 // TestDOMUTF16RawViews 验证 UTF-16 输入提供转码后的 UTF-8 原始视图。
 func TestDOMUTF16RawViews(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("UTF-16 auto-detection is a native-backend extension | UTF-16 自动检测是原生后端扩展")
 	}
 	utf8Doc := `<a>x<b>y</b></a>`

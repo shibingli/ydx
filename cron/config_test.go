@@ -20,14 +20,14 @@ func TestOptionsFromConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("config.Load: %v | 加载配置失败", err)
 	}
-	t.Setenv("YD_CRON_CONCURRENCY", "7")
-	t.Setenv("YD_CRON_QUEUE_SIZE", "2048")
-	t.Setenv("YD_CRON_NODE_ID", "node-a")
-	t.Setenv("YD_CRON_NAMESPACE", "billing")
-	t.Setenv("YD_CRON_LOCK_TTL", "45s")
-	t.Setenv("YD_CRON_LOCK_TIMEOUT", "3s")
-	t.Setenv("YD_CRON_SHUTDOWN_TIMEOUT", "12s")
-	t.Setenv("YD_CRON_HISTORY_LIMIT", "20")
+	t.Setenv("YDX_CRON_CONCURRENCY", "7")
+	t.Setenv("YDX_CRON_QUEUE_SIZE", "2048")
+	t.Setenv("YDX_CRON_NODE_ID", "node-a")
+	t.Setenv("YDX_CRON_NAMESPACE", "billing")
+	t.Setenv("YDX_CRON_LOCK_TTL", "45s")
+	t.Setenv("YDX_CRON_LOCK_TIMEOUT", "3s")
+	t.Setenv("YDX_CRON_SHUTDOWN_TIMEOUT", "12s")
+	t.Setenv("YDX_CRON_HISTORY_LIMIT", "20")
 
 	options := OptionsFromConfig(loaded)
 	if options.Concurrency != 7 || options.QueueSize != 2048 {

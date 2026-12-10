@@ -7,10 +7,10 @@
 //   - without the xml_std tag, every architecture uses the native backend. amd64 uses
 //     hand-written SSE2, AVX2 and AVX-512BW scan kernels selected at runtime by instruction-set
 //     level; arm64 uses hand-written NEON; other architectures use portable 8-byte SWAR/scalar
-//     scanning. No cgo and no GOEXPERIMENT are required. Backend() returns "yd-native"; |
+//     scanning. No cgo and no GOEXPERIMENT are required. Backend() returns "ydx-native"; |
 //     未设置 xml_std 标签时，所有架构使用原生后端。amd64 使用手写 SSE2、AVX2、AVX-512BW 扫描
 //     内核并按指令集级别在运行时择优；arm64 使用手写 NEON；其它架构使用可移植的 8 字节
-//     SWAR/标量扫描。无 cgo、不需要 GOEXPERIMENT。Backend() 返回 "yd-native"；
+//     SWAR/标量扫描。无 cgo、不需要 GOEXPERIMENT。Backend() 返回 "ydx-native"；
 //   - with the xml_std tag, raw tokenization delegates to encoding/xml while all higher-level
 //     behavior stays shared. Backend() returns "encoding/xml". | 设置 xml_std 标签时，原始词法
 //     分析委托给 encoding/xml，所有上层行为仍共享同一实现。Backend() 返回 "encoding/xml"。

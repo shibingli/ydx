@@ -20,7 +20,7 @@ const (
 	// DefaultQueryParam is the default query parameter name. | DefaultQueryParam 是默认查询参数名。
 	DefaultQueryParam = "lang"
 	// DefaultCookieName is the default cookie name. | DefaultCookieName 是默认 cookie 名。
-	DefaultCookieName = "yd_lang"
+	DefaultCookieName = "ydx_lang"
 	// DefaultHeaderName is the default request header name. | DefaultHeaderName 是默认请求头名。
 	DefaultHeaderName = "X-Lang"
 )
@@ -29,7 +29,7 @@ const (
 type Options struct {
 	// QueryParam is the query parameter name, default "lang". | QueryParam 是查询参数名，默认 "lang"。
 	QueryParam string
-	// CookieName is the cookie name, default "yd_lang". | CookieName 是 cookie 名，默认 "yd_lang"。
+	// CookieName is the cookie name, default "ydx_lang". | CookieName 是 cookie 名，默认 "ydx_lang"。
 	CookieName string
 	// HeaderName is the request header name, default "X-Lang". | HeaderName 是请求头名，默认 "X-Lang"。
 	HeaderName string

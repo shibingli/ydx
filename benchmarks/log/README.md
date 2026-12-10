@@ -85,22 +85,22 @@
 | `WriterBufferedFile` | 162.50 ns | 0 | 0 |  |
 | `InfoFieldsParallelConcurrent` | 8.08 ns | 0 | 0 |  |
 | `InfoFieldsConcurrent` | 131.80 ns | 0 | 0 |  |
-| `Info/yd-logx` | 90.93 ns | 0 | 0 |  |
+| `Info/ydx-logx` | 90.93 ns | 0 | 0 |  |
 | `Info/zap` | 266.30 ns | 193 | 1 |  |
 | `Info/zerolog` | 117.00 ns | 0 | 0 |  |
 | `Info/slog` | 410.10 ns | 0 | 0 |  |
 | `Info/logrus` | 1.941 µs | 1.561 KiB | 29 |  |
-| `InfoPrebound/yd-logx` | 86.62 ns | 0 | 0 |  |
+| `InfoPrebound/ydx-logx` | 86.62 ns | 0 | 0 |  |
 | `InfoPrebound/zap` | 157.80 ns | 0 | 0 |  |
 | `InfoPrebound/zerolog` | 96.24 ns | 0 | 0 |  |
 | `InfoPrebound/slog` | 274.40 ns | 0 | 0 |  |
 | `InfoPrebound/logrus` | 1.551 µs | 1.069 KiB | 25 |  |
-| `Disabled/yd-logx` | 5.89 ns | 0 | 0 |  |
+| `Disabled/ydx-logx` | 5.89 ns | 0 | 0 |  |
 | `Disabled/zap` | 52.18 ns | 192 | 1 |  |
 | `Disabled/zerolog` | 119.80 ns | 0 | 0 |  |
 | `Disabled/slog` | 5.05 ns | 0 | 0 |  |
 | `Disabled/logrus` | 204.80 ns | 497 | 4 |  |
-| `DisabledPrebound/yd-logx` | 1.01 ns | 0 | 0 |  |
+| `DisabledPrebound/ydx-logx` | 1.01 ns | 0 | 0 |  |
 | `DisabledPrebound/zap` | 3.53 ns | 0 | 0 |  |
 | `DisabledPrebound/zerolog` | 97.03 ns | 0 | 0 |  |
 | `DisabledPrebound/slog` | 4.32 ns | 0 | 0 |  |

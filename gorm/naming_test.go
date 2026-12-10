@@ -25,17 +25,17 @@ type appProbeRow struct {
 }
 
 // appProbeTable 是策略应当为 appProbeRow 产出的表名。 | appProbeTable is the table name the strategy must produce for appProbeRow.
-const appProbeTable = "yd_app_probe_rows"
+const appProbeTable = "ydx_app_probe_rows"
 
-// TestOpenMigratesApplicationModelsUnderYDPrefix 是「使用方模型也带前缀」的实测证据：
+// TestOpenMigratesApplicationModelsUnderYDXPrefix 是「使用方模型也带前缀」的实测证据：
 // 用 gorm.Open 打开真实 SQLite，迁移一个不属于 security/auth/gormstore 的模型，然后直接从 sqlite_master
 // 读回它落到的表与索引名 —— 断言的是库里的 DDL，而不是策略的自述。
 //
-// TestOpenMigratesApplicationModelsUnderYDPrefix is the measured evidence that application models carry the prefix
+// TestOpenMigratesApplicationModelsUnderYDXPrefix is the measured evidence that application models carry the prefix
 // too: it opens a real SQLite through gorm.Open, migrates a model that belongs to no framework package, and reads
 // the table and index names back from sqlite_master — so the assertion is about the DDL in the database, not about
 // what the strategy says about itself.
-func TestOpenMigratesApplicationModelsUnderYDPrefix(t *testing.T) {
+func TestOpenMigratesApplicationModelsUnderYDXPrefix(t *testing.T) {
 	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "naming.db"))
 	db := openProbe(t, gorm.Options{DSN: dsn}, newBufLogger(&bytes.Buffer{}))
 
@@ -54,12 +54,12 @@ func TestOpenMigratesApplicationModelsUnderYDPrefix(t *testing.T) {
 		t.Errorf("sqlite_master tables = %v, want one named %q | sqlite_master 的表 = %v，期望含有 %q", tables, appProbeTable, tables, appProbeTable)
 	}
 
-	// 索引名从 sqlite_master 逐条读回：派生索引必须带 yd_idx_ 前缀，且形态是「前缀 + 去掉表前缀的表名 + 列名」。
-	// Every index name is read back from sqlite_master: a derived index must carry the yd_idx_ prefix and the shape
+	// 索引名从 sqlite_master 逐条读回：派生索引必须带 ydx_idx_ 前缀，且形态是「前缀 + 去掉表前缀的表名 + 列名」。
+	// Every index name is read back from sqlite_master: a derived index must carry the ydx_idx_ prefix and the shape
 	// "prefix + table name without the table prefix + column".
 	want := []string{
-		"yd_idx_app_probe_rows_slug",
-		"yd_idx_app_probe_rows_tenant_id",
+		"ydx_idx_app_probe_rows_slug",
+		"ydx_idx_app_probe_rows_tenant_id",
 	}
 	var indexes []string
 	if err := db.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_%'", appProbeTable).
@@ -78,8 +78,8 @@ func TestOpenMigratesApplicationModelsUnderYDPrefix(t *testing.T) {
 			t.Errorf("index %q does not start with %q | 索引 %q 不以 %q 开头", index, gorm.IndexPrefix, index, gorm.IndexPrefix)
 		}
 	}
-	// 证据原样写进日志：模型没有 TableName()，落到的却是 yd_ 表与 yd_idx_ 索引。
-	// The evidence is logged verbatim: the model has no TableName(), yet it lands in a yd_ table with yd_idx_ indexes.
+	// 证据原样写进日志：模型没有 TableName()，落到的却是 ydx_ 表与 ydx_idx_ 索引。
+	// The evidence is logged verbatim: the model has no TableName(), yet it lands in a ydx_ table with ydx_idx_ indexes.
 	t.Logf("application model table = %q, indexes = %v | 使用方模型表 = %q，索引 = %v", appProbeTable, indexes, appProbeTable, indexes)
 }
 
@@ -97,13 +97,13 @@ func containsString(list []string, value string) bool {
 //
 // TestNamingStrategyPrefixesTablesAndIndexes pins the strategy's two stated rules: the table prefix and the index
 // name shape. The index rule is deliberately checked in all three spellings the plan rejects or accepts, so a
-// later "fix" that produces idx_yd_auth_users_... or yd_idx_yd_auth_users_... fails here instead of reaching a
+// later "fix" that produces idx_ydx_auth_users_... or ydx_idx_ydx_auth_users_... fails here instead of reaching a
 // database.
 func TestNamingStrategyPrefixesTablesAndIndexes(t *testing.T) {
 	n := gorm.DefaultNamingStrategy()
 
-	if got := n.TableName("User"); got != "yd_users" {
-		t.Errorf("TableName(User) = %q, want %q | TableName(User) = %q，期望 %q", got, "yd_users", got, "yd_users")
+	if got := n.TableName("User"); got != "ydx_users" {
+		t.Errorf("TableName(User) = %q, want %q | TableName(User) = %q，期望 %q", got, "ydx_users", got, "ydx_users")
 	}
 
 	cases := []struct {
@@ -112,10 +112,10 @@ func TestNamingStrategyPrefixesTablesAndIndexes(t *testing.T) {
 		column string
 		want   string
 	}{
-		{"framework table", "yd_auth_users", "tenant_id", "yd_idx_auth_users_tenant_id"},
-		{"application table", "yd_users", "email", "yd_idx_users_email"},
-		{"table pinned by TableName() without the prefix", "legacy_users", "email", "yd_idx_legacy_users_email"},
-		{"composite name given as a phrase", "yd_auth_role_permissions", "tenant_role", "yd_idx_auth_role_permissions_tenant_role"},
+		{"framework table", "ydx_auth_users", "tenant_id", "ydx_idx_auth_users_tenant_id"},
+		{"application table", "ydx_users", "email", "ydx_idx_users_email"},
+		{"table pinned by TableName() without the prefix", "legacy_users", "email", "ydx_idx_legacy_users_email"},
+		{"composite name given as a phrase", "ydx_auth_role_permissions", "tenant_role", "ydx_idx_auth_role_permissions_tenant_role"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -130,6 +130,64 @@ func TestNamingStrategyPrefixesTablesAndIndexes(t *testing.T) {
 				t.Errorf("IndexName(%q, %q) = %q repeats the table prefix | IndexName(%q, %q) = %q 重复了表前缀", c.table, c.column, got, c.table, c.column, got)
 			}
 		})
+	}
+}
+
+// TestNamingStrategyHonorsCustomPrefixes proves that callers can replace both prefixes without
+// touching the framework defaults. | TestNamingStrategyHonorsCustomPrefixes 证明调用方可以替换两个前缀，
+// 而不改动框架默认值。
+func TestNamingStrategyHonorsCustomPrefixes(t *testing.T) {
+	n := gorm.DefaultNamingStrategy()
+	n.TablePrefix = "app_"
+	n.IndexPrefix = "app_idx_"
+
+	if got := n.TableName("User"); got != "app_users" {
+		t.Errorf("TableName(User) = %q, want %q | TableName(User) = %q，期望 %q", got, "app_users", got, "app_users")
+	}
+	cases := []struct {
+		table  string
+		column string
+		want   string
+	}{
+		{"app_users", "email", "app_idx_users_email"},
+		{"legacy_users", "email", "app_idx_legacy_users_email"},
+	}
+	for _, c := range cases {
+		if got := n.IndexName(c.table, c.column); got != c.want {
+			t.Errorf("IndexName(%q, %q) = %q, want %q | IndexName(%q, %q) = %q，期望 %q",
+				c.table, c.column, got, c.want, c.table, c.column, got, c.want)
+		}
+	}
+}
+
+// TestOpenHonorsCustomPrefixes proves that Options reaches the real DDL and index names, not just
+// the strategy object. | TestOpenHonorsCustomPrefixes 证明 Options 真正落到 DDL 与索引名，而不只是
+// 命名策略对象。
+func TestOpenHonorsCustomPrefixes(t *testing.T) {
+	dsn := "file:" + filepath.ToSlash(filepath.Join(t.TempDir(), "custom.db"))
+	db := openProbe(t, gorm.Options{
+		DSN:         dsn,
+		TablePrefix: "app_",
+		IndexPrefix: "app_idx_",
+	}, newBufLogger(&bytes.Buffer{}))
+
+	if err := gorm.AutoMigrate(db, &appProbeRow{}); err != nil {
+		t.Fatalf("AutoMigrate() = %v, want nil | AutoMigrate() = %v，期望 nil", err, err)
+	}
+	const table = "app_app_probe_rows"
+	if !db.Migrator().HasTable(table) {
+		t.Fatalf("table %q is missing after AutoMigrate | 迁移后缺少表 %q", table, table)
+	}
+	var indexes []string
+	if err := db.Raw("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND name NOT LIKE 'sqlite_%'", table).
+		Scan(&indexes).Error; err != nil {
+		t.Fatalf("sqlite_master index scan = %v, want nil | sqlite_master 索引扫描 = %v，期望 nil", err, err)
+	}
+	want := []string{"app_idx_app_probe_rows_slug", "app_idx_app_probe_rows_tenant_id"}
+	slices.Sort(indexes)
+	slices.Sort(want)
+	if strings.Join(indexes, ",") != strings.Join(want, ",") {
+		t.Errorf("derived indexes = %v, want %v | 派生索引 = %v，期望 %v", indexes, want, indexes, want)
 	}
 }
 
@@ -176,7 +234,7 @@ func TestIndexNameTruncatesLongNamesWithHash(t *testing.T) {
 	}
 	// 上限之内一个字节都不动：短名字不截断、不改写。
 	// Within the limit nothing is touched: a short name is neither cut nor rewritten.
-	if got := n.IndexName("yd_users", "email"); got != "yd_idx_users_email" {
+	if got := n.IndexName("ydx_users", "email"); got != "ydx_idx_users_email" {
 		t.Errorf("short IndexName = %q, want it untouched | 短索引名 = %q，期望原样返回", got, got)
 	}
 }

@@ -12,7 +12,7 @@
 //
 // Precedence: | 优先级：
 //
-//  1. an explicitly configured id (node.id / YD_NODE_ID); | 显式配置的 id（node.id / YD_NODE_ID）；
+//  1. an explicitly configured id (node.id / YDX_NODE_ID); | 显式配置的 id（node.id / YDX_NODE_ID）；
 //  2. the persisted identity file (node.id_file); | 持久身份文件（node.id_file）；
 //  3. a platform seed (machine-id, SMBIOS UUID, Windows MachineGuid,
 //     IOPlatformUUID), persisted before it is returned; | 平台种子（machine-id、SMBIOS UUID、

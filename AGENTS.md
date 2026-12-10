@@ -75,6 +75,7 @@ pwsh ./scripts/test-all.ps1    # Windows
 - [ ] 带实现代码的包存在 `<package>.go` 主文件。
 - [ ] 每个模块有 `docs.go`、`go.mod`、`go.sum`。
 - [ ] 没有 `errx` / `jsonx` / `b64x` / `logx` / `gormx` / `cachex` / `bufpool` / `ws` 旧前缀。
+- [ ] 框架默认前缀为 gorm 表 `ydx_`、索引 `ydx_idx_`、workflow 表 `ydx_workflow_`、环境变量 `YDX_`、键前缀 `ydx:`/`ydx_`；不得回退为 `yd_`/`YD_`/`yd:`。调用方可用 `gorm.Options.TablePrefix`/`IndexPrefix`、`workflow.SetTablePrefix` 或各模块 Options 覆盖。
 - [ ] 没有 `github.com/shibingli/yd/...` import。
 - [ ] 没有本地 `replace`。
 - [ ] 没有 `fmt.Errorf`、直接 `panic`、标准库 `log`。

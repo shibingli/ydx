@@ -19,7 +19,7 @@ import (
 )
 
 // DefaultPolicyKey is the Redis key used by PolicyProvider. | DefaultPolicyKey 是 PolicyProvider 使用的 Redis 键。
-const DefaultPolicyKey = "yd:captcha:policy"
+const DefaultPolicyKey = "ydx:captcha:policy"
 
 var (
 	// ErrInvalidOptions indicates unusable Redis store options. | ErrInvalidOptions 表示 Redis 存储选项不可用。
@@ -143,7 +143,7 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 // enforced across replicas. | 把它作为 Options.Limits.Store，使创建、验证与发送限流跨副本生效。
 func NewRateLimitStore(client goredis.UniversalClient, prefix string) (*ratelimit.RedisStore, error) {
 	if prefix == "" {
-		prefix = "yd:captcha:rl:"
+		prefix = "ydx:captcha:rl:"
 	}
 	return ratelimit.NewRedisStore(ratelimit.RedisStoreOptions{Client: client, Prefix: prefix})
 }

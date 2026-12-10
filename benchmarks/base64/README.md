@@ -117,7 +117,7 @@ NEON 短块开销。
 ## 32 字节与 1 MiB
 
 本目录的 `BenchmarkFrameworkEncode/Decode` 在同一轮、同一台主机上对比四种实现；框架
-场景按实现独立进程运行（`YD_BENCH_ONLY`）。32 B 载荷（解码输入为 44 字符）在 AMD
+场景按实现独立进程运行（`YDX_BENCH_ONLY`）。32 B 载荷（解码输入为 44 字符）在 AMD
 Zen 5 上：
 
 | 操作 | ydx/base64 | cloudwego/base64x | cristalhq/base64 | stdlib |
@@ -151,7 +151,7 @@ ydx/base64 的相对关系，而不是替换上面的 Linux Zen 5 主表。Linux
 
 - 环境：Intel Core i9-10980HK（16 逻辑 CPU，AVX2），Windows 11，Go 1.27.3，
   `GOMAXPROCS=16`；`-count=5`、`-benchtime=500ms`、`-benchmem`，取中位数。
-- `BenchmarkFrameworkEncode/Decode` 按实现独立进程运行（`YD_BENCH_ONLY`），消除同进程
+- `BenchmarkFrameworkEncode/Decode` 按实现独立进程运行（`YDX_BENCH_ONLY`），消除同进程
   顺序与 GC 偏差；字符串与并行场景在同进程运行全部实现。
 - cloudwego/base64x 通过 JIT 加载器在 `init` 阶段选择 AVX2 内核；本机不支持 AVX-512。
 - 同一轮内小于约 5% 的差异视为噪声；下表的加粗表示超出该阈值的领先项。
@@ -221,12 +221,12 @@ ydx/base64 的相对关系，而不是替换上面的 Linux Zen 5 主表。Linux
 
 ```bash
 cd benchmarks/base64
-YD_BENCH_ONLY=cloudwego/base64x GOWORK=off go test -run '^$' \
+YDX_BENCH_ONLY=cloudwego/base64x GOWORK=off go test -run '^$' \
   -bench 'BenchmarkFramework(Encode|Decode)$' -benchmem -count=5 -benchtime=500ms
 ```
 
-把 `YD_BENCH_ONLY` 换成 `yd-b64x`、`stdlib` 或 `cristalhq/base64` 可得到其它实现的
-独立进程结果。字符串/并行场景不经过 `YD_BENCH_ONLY`，直接运行对应 `-bench` 即可。
+把 `YDX_BENCH_ONLY` 换成 `ydx-b64x`、`stdlib` 或 `cristalhq/base64` 可得到其它实现的
+独立进程结果。字符串/并行场景不经过 `YDX_BENCH_ONLY`，直接运行对应 `-bench` 即可。
 
 ### 依赖与许可证
 
@@ -305,7 +305,7 @@ GOWORK=off go test -run '^$' -bench . -benchmem -count=5 -benchtime=500ms
 GOWORK=off go test -run '^$' -bench 'BenchmarkParallel' -cpu 1,16,32 -count=5
 
 # cloudwego/base64x（或其它实现）独立进程
-YD_BENCH_ONLY=cloudwego/base64x GOWORK=off go test -run '^$' \
+YDX_BENCH_ONLY=cloudwego/base64x GOWORK=off go test -run '^$' \
   -bench 'BenchmarkFramework(Encode|Decode)$' -benchmem -count=5 -benchtime=500ms
 ```
 
@@ -344,4 +344,4 @@ YD_BENCH_ONLY=cloudwego/base64x GOWORK=off go test -run '^$' \
 - `benchmarks/base64/go.mod` 固定 `github.com/shibingli/ydx/base64 v0.1.14`。
 - cloudwego/base64x 没有 append API，因此 `AppendEncodeDecode` 仍只覆盖 ydx。
 - 字符串/并行场景在同进程运行全部实现，可能受运行顺序影响；framework 场景使用
-  `YD_BENCH_ONLY` 独立进程，跨实现比较优先使用该表。
+  `YDX_BENCH_ONLY` 独立进程，跨实现比较优先使用该表。

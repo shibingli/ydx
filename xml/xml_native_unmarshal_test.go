@@ -233,7 +233,7 @@ func TestCustomUnmarshaler(t *testing.T) {
 }
 
 func TestUnmarshalDTDEntity(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("DTD entities are a native-backend extension | DTD 实体是原生后端扩展")
 	}
 	doc := `<!DOCTYPE a [<!ENTITY e "hello">]><a>&e; world</a>`
@@ -250,7 +250,7 @@ func TestUnmarshalDTDEntity(t *testing.T) {
 }
 
 func TestUnmarshalBillionLaughsLimited(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("entity expansion budgets are a native-backend extension | 实体展开预算是原生后端扩展")
 	}
 	var b strings.Builder

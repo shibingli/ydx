@@ -40,7 +40,7 @@ Marshaler 分派、原始值规范化与错误构造均由本包原生实现，�
   - 错误：`SemanticError`、`ErrUnknownName`，与标准库同类型；`errors.As` / `errors.Is`
     可直接使用。
 - `Prewarm(samples ...any)`：启动期预编译编码/解码计划。
-- `Backend()`：返回 `"yd-native"` 或 `"encoding/json"`。
+- `Backend()`：返回 `"ydx-native"` 或 `"encoding/json"`。
 - 跨后端稳定错误：`ErrSyntax`、`ErrTypeMismatch`，可用 `errors.Is` 判定；同时可用
   `errors.As` 取出与标准库同类型、同文案、同字节偏移的 `*json.SyntaxError`、
   `*json.UnmarshalTypeError` 等错误。

@@ -389,7 +389,7 @@ func TestCopyPreservesEmptySlices(t *testing.T) {
 // TestExternalEntitiesNeverLoaded 验证外部实体与外部 DTD 引用绝不会被加载；使用外部通用实体属于
 // 未知实体错误。
 func TestExternalEntitiesNeverLoaded(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("DTD entities are a native-backend extension | DTD 实体是原生后端扩展")
 	}
 	withUse := []string{
@@ -422,7 +422,7 @@ func TestExternalEntitiesNeverLoaded(t *testing.T) {
 // entity expansion. | TestEntityExpansionLimits 验证 MaxEntityDepth 与 MaxEntityExpansion 能阻止
 // 递归 DTD 实体展开。
 func TestEntityExpansionLimits(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("entity expansion budgets are a native-backend extension | 实体展开预算是原生后端扩展")
 	}
 	var b strings.Builder
@@ -498,7 +498,7 @@ func TestTokenSizeLimit(t *testing.T) {
 	// there as well; the standard-library backend rejects an unknown entity as a syntax error
 	// before a token exists. | 原生词法分析在展开前扫描实体名，因此也必须限制其长度；标准库后端
 	// 在产生 token 前就把未知实体判为语法错误。
-	if Backend() == "yd-native" {
+	if Backend() == "ydx-native" {
 		doc := "<a>&" + long + ";</a>"
 		d := NewDecoderBytes([]byte(doc))
 		d.Limits = Limits{MaxTokenSize: 32}

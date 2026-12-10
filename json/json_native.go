@@ -18,7 +18,7 @@ import (
 )
 
 // Backend returns the active backend name for this build. | Backend 返回当前构建使用的后端名称。
-func Backend() string { return "yd-native" }
+func Backend() string { return "ydx-native" }
 
 var (
 	numberType          = reflect.TypeOf(stdjson.Number(""))

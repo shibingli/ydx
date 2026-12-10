@@ -15,7 +15,7 @@ import (
 func jwtClaims(now time.Time) map[string]any {
 	return map[string]any{
 		"sub": "user-42",
-		"iss": "yd-bench",
+		"iss": "ydx-bench",
 		"aud": "api",
 		"iat": now.Unix(),
 		"exp": now.Add(time.Hour).Unix(),
@@ -29,7 +29,7 @@ func TestJWTInteropWithGolangJWT(t *testing.T) {
 	claims := jwtClaims(now)
 	parseOptions := ydjwt.ParseOptions{
 		ValidAlgs:  []ydjwt.Alg{ydjwt.HS256, ydjwt.ES256},
-		Issuer:     "yd-bench",
+		Issuer:     "ydx-bench",
 		Audience:   "api",
 		RequireExp: true,
 		Now:        func() time.Time { return now },
@@ -51,7 +51,7 @@ func TestJWTInteropWithGolangJWT(t *testing.T) {
 			t.Fatalf("ydx Sign: %v", err)
 		}
 		parsed, err := golangjwt.Parse(token, func(*golangjwt.Token) (any, error) { return hmacKey, nil },
-			golangjwt.WithValidMethods([]string{"HS256"}), golangjwt.WithIssuer("yd-bench"),
+			golangjwt.WithValidMethods([]string{"HS256"}), golangjwt.WithIssuer("ydx-bench"),
 			golangjwt.WithAudience("api"), golangjwt.WithExpirationRequired())
 		if err != nil || !parsed.Valid {
 			t.Fatalf("golang-jwt rejected ydx token: valid=%v err=%v", parsed != nil && parsed.Valid, err)
@@ -72,7 +72,7 @@ func TestJWTInteropWithGolangJWT(t *testing.T) {
 			t.Fatalf("ydx Sign: %v", err)
 		}
 		parsed, err := golangjwt.Parse(token, func(*golangjwt.Token) (any, error) { return &ecKey.PublicKey, nil },
-			golangjwt.WithValidMethods([]string{"ES256"}), golangjwt.WithIssuer("yd-bench"),
+			golangjwt.WithValidMethods([]string{"ES256"}), golangjwt.WithIssuer("ydx-bench"),
 			golangjwt.WithAudience("api"), golangjwt.WithExpirationRequired())
 		if err != nil || !parsed.Valid {
 			t.Fatalf("golang-jwt rejected ydx ES256 token: valid=%v err=%v", parsed != nil && parsed.Valid, err)

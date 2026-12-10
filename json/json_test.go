@@ -444,7 +444,7 @@ func TestBackendNameIsKnown(t *testing.T) {
 	name := json.Backend()
 	t.Logf("GOARCH=%s 生效的 JSON 后端为 %q", runtime.GOARCH, name)
 
-	known := map[string]bool{"encoding/json": true, "yd-native": true}
+	known := map[string]bool{"encoding/json": true, "ydx-native": true}
 	if !known[name] {
 		t.Fatalf("Backend() 返回未知后端 %q", name)
 	}

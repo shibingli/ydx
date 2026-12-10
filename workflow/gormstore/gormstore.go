@@ -1,9 +1,9 @@
 // Package gormstore is the GORM persistence implementation of the workflow domain. | Package gormstore
 // 是流程域的 GORM 持久化实现。
 //
-// The store owns the DDL of the eight yd_workflow_* tables. It declares no associations and no
+// The store owns the DDL of the eight ydx_workflow_* tables. It declares no associations and no
 // foreign keys: every relation is a plain identifier maintained by the domain (CLAUDE.md §25). |
-// 本存储拥有八张 yd_workflow_* 表的 DDL。它不声明关联、不建外键：每个关系都是域层维护的普通标识
+// 本存储拥有八张 ydx_workflow_* 表的 DDL。它不声明关联、不建外键：每个关系都是域层维护的普通标识
 // （见 CLAUDE.md 第 25 节）。
 package gormstore
 

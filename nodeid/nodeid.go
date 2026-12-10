@@ -18,7 +18,7 @@ const MaxIDLength = 64
 // node.id config key so a library call without a Config still honours the
 // framework's standard precedence. | EnvID 是显式身份的环境变量覆盖项。它与 node.id
 // 配置键对应，使没有 Config 的库调用仍遵循框架的标准优先级。
-const EnvID = "YD_NODE_ID"
+const EnvID = "YDX_NODE_ID"
 
 // Declared sentinel errors, testable with errors.Is. | 已声明的哨兵错误，可用 errors.Is 判定。
 var (

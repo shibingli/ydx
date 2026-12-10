@@ -143,7 +143,7 @@ Ubuntu 26.04.1，Linux 7.0.0-38，Go 1.27.3 linux/amd64，CPU governor `performa
 - **Compress**：库选型基准（gzip/zstd/brotli/snappy/lz4），不是与 yd 实现的竞争；
   zstd/fastest text 8.03 GB/s、snappy 13.61 GB/s、klauspost gzip 约为标准库的
   3.7 倍。
-- **Template**：yd-render 物化口径 18.78 µs，快于 quicktemplate 的 21.46 µs；
+- **Template**：ydx-render 物化口径 18.78 µs，快于 quicktemplate 的 21.46 µs；
   `io.Discard` 流式口径下 quicktemplate（15.15 µs）更快，因为它把每段文本直写丢弃器、
   不物化输出；解释型引擎与 html/template 均远慢于两者。
 

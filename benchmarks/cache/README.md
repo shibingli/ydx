@@ -103,9 +103,9 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `RawView` | 100.40 ns | 16 | 1 |
 | `RawSet` | 229.00 ns | 48 | 3 |
 | `RawGetTwoLevelL1Hit` | 110.20 ns | 48 | 2 |
-| `CompareGet/64B/yd-local-get` | 57.19 ns | 64 | 1 |
-| `CompareGet/64B/yd-local-getappend` | 46.77 ns | 0 | 0 |
-| `CompareGet/64B/yd-local-view` | 42.52 ns | 0 | 0 |
+| `CompareGet/64B/ydx-local-get` | 57.19 ns | 64 | 1 |
+| `CompareGet/64B/ydx-local-getappend` | 46.77 ns | 0 | 0 |
+| `CompareGet/64B/ydx-local-view` | 42.52 ns | 0 | 0 |
 | `CompareGet/64B/freecache-get` | 94.11 ns | 64 | 1 |
 | `CompareGet/64B/freecache-getfn` | 80.99 ns | 0 | 0 |
 | `CompareGet/64B/ristretto` | 45.91 ns | 2 | 0 |
@@ -114,9 +114,9 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareGet/64B/go-cache` | 14.59 ns | 0 | 0 |
 | `CompareGet/64B/ttlcache` | 57.11 ns | 0 | 0 |
 | `CompareGet/64B/golang-lru` | 24.75 ns | 0 | 0 |
-| `CompareGet/1024B/yd-local-get` | 246.20 ns | 1.000 KiB | 1 |
-| `CompareGet/1024B/yd-local-getappend` | 94.79 ns | 0 | 0 |
-| `CompareGet/1024B/yd-local-view` | 38.11 ns | 0 | 0 |
+| `CompareGet/1024B/ydx-local-get` | 246.20 ns | 1.000 KiB | 1 |
+| `CompareGet/1024B/ydx-local-getappend` | 94.79 ns | 0 | 0 |
+| `CompareGet/1024B/ydx-local-view` | 38.11 ns | 0 | 0 |
 | `CompareGet/1024B/freecache-get` | 261.10 ns | 1.000 KiB | 1 |
 | `CompareGet/1024B/freecache-getfn` | 84.70 ns | 0 | 0 |
 | `CompareGet/1024B/ristretto` | 46.12 ns | 2 | 0 |
@@ -125,9 +125,9 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareGet/1024B/go-cache` | 15.12 ns | 0 | 0 |
 | `CompareGet/1024B/ttlcache` | 57.22 ns | 0 | 0 |
 | `CompareGet/1024B/golang-lru` | 24.74 ns | 0 | 0 |
-| `CompareGetParallel/yd-local-get` | 17.99 ns | 64 | 1 |
-| `CompareGetParallel/yd-local-getappend` | 12.81 ns | 0 | 0 |
-| `CompareGetParallel/yd-local-view` | 12.69 ns | 0 | 0 |
+| `CompareGetParallel/ydx-local-get` | 17.99 ns | 64 | 1 |
+| `CompareGetParallel/ydx-local-getappend` | 12.81 ns | 0 | 0 |
+| `CompareGetParallel/ydx-local-view` | 12.69 ns | 0 | 0 |
 | `CompareGetParallel/freecache-get` | 23.05 ns | 64 | 1 |
 | `CompareGetParallel/freecache-getfn` | 18.00 ns | 0 | 0 |
 | `CompareGetParallel/ristretto` | 13.19 ns | 0 | 0 |
@@ -136,7 +136,7 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareGetParallel/go-cache` | 29.87 ns | 0 | 0 |
 | `CompareGetParallel/ttlcache` | 210.70 ns | 0 | 0 |
 | `CompareGetParallel/golang-lru` | 110.00 ns | 0 | 0 |
-| `CompareSet/64B/yd-local` | 52.44 ns | 0 | 0 |
+| `CompareSet/64B/ydx-local` | 52.44 ns | 0 | 0 |
 | `CompareSet/64B/freecache` | 82.52 ns | 0 | 0 |
 | `CompareSet/64B/ristretto` | 222.40 ns | 99 | 1 |
 | `CompareSet/64B/theine` | 93.96 ns | 0 | 0 |
@@ -144,7 +144,7 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareSet/64B/go-cache` | 44.49 ns | 24 | 1 |
 | `CompareSet/64B/ttlcache` | 84.54 ns | 0 | 0 |
 | `CompareSet/64B/golang-lru` | 26.17 ns | 0 | 0 |
-| `CompareSet/1024B/yd-local` | 83.32 ns | 0 | 0 |
+| `CompareSet/1024B/ydx-local` | 83.32 ns | 0 | 0 |
 | `CompareSet/1024B/freecache` | 117.20 ns | 0 | 0 |
 | `CompareSet/1024B/ristretto` | 225.10 ns | 99 | 1 |
 | `CompareSet/1024B/theine` | 93.82 ns | 0 | 0 |
@@ -152,7 +152,7 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareSet/1024B/go-cache` | 45.41 ns | 24 | 1 |
 | `CompareSet/1024B/ttlcache` | 83.99 ns | 0 | 0 |
 | `CompareSet/1024B/golang-lru` | 25.97 ns | 0 | 0 |
-| `CompareSetChanging/64B/yd-local` | 54.24 ns | 0 | 0 |
+| `CompareSetChanging/64B/ydx-local` | 54.24 ns | 0 | 0 |
 | `CompareSetChanging/64B/freecache` | 82.83 ns | 0 | 0 |
 | `CompareSetChanging/64B/ristretto` | 230.60 ns | 99 | 1 |
 | `CompareSetChanging/64B/theine` | 93.63 ns | 0 | 0 |
@@ -160,7 +160,7 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareSetChanging/64B/go-cache` | 47.74 ns | 24 | 1 |
 | `CompareSetChanging/64B/ttlcache` | 84.70 ns | 0 | 0 |
 | `CompareSetChanging/64B/golang-lru` | 26.35 ns | 0 | 0 |
-| `CompareSetChanging/1024B/yd-local` | 85.65 ns | 0 | 0 |
+| `CompareSetChanging/1024B/ydx-local` | 85.65 ns | 0 | 0 |
 | `CompareSetChanging/1024B/freecache` | 115.20 ns | 0 | 0 |
 | `CompareSetChanging/1024B/ristretto` | 232.50 ns | 99 | 1 |
 | `CompareSetChanging/1024B/theine` | 93.76 ns | 0 | 0 |
@@ -168,9 +168,9 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareSetChanging/1024B/go-cache` | 47.30 ns | 24 | 1 |
 | `CompareSetChanging/1024B/ttlcache` | 84.94 ns | 0 | 0 |
 | `CompareSetChanging/1024B/golang-lru` | 26.52 ns | 0 | 0 |
-| `CompareMixed/yd-local-get` | 59.76 ns | 57 | 0 |
-| `CompareMixed/yd-local-getappend` | 48.11 ns | 0 | 0 |
-| `CompareMixed/yd-local-view` | 44.47 ns | 0 | 0 |
+| `CompareMixed/ydx-local-get` | 59.76 ns | 57 | 0 |
+| `CompareMixed/ydx-local-getappend` | 48.11 ns | 0 | 0 |
+| `CompareMixed/ydx-local-view` | 44.47 ns | 0 | 0 |
 | `CompareMixed/freecache-get` | 98.02 ns | 57 | 0 |
 | `CompareMixed/freecache-getfn` | 81.37 ns | 0 | 0 |
 | `CompareMixed/ristretto` | 78.32 ns | 14 | 0 |
@@ -179,16 +179,16 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `CompareMixed/go-cache` | 18.56 ns | 2 | 0 |
 | `CompareMixed/ttlcache` | 59.98 ns | 0 | 0 |
 | `CompareMixed/golang-lru` | 25.48 ns | 0 | 0 |
-| `CompareGetTTL/yd-local-get` | 96.61 ns | 64 | 1 |
-| `CompareGetTTL/yd-local-getappend` | 82.39 ns | 0 | 0 |
-| `CompareGetTTL/yd-local-view` | 83.59 ns | 0 | 0 |
+| `CompareGetTTL/ydx-local-get` | 96.61 ns | 64 | 1 |
+| `CompareGetTTL/ydx-local-getappend` | 82.39 ns | 0 | 0 |
+| `CompareGetTTL/ydx-local-view` | 83.59 ns | 0 | 0 |
 | `CompareGetTTL/freecache-get` | 100.30 ns | 64 | 1 |
 | `CompareGetTTL/freecache-getfn` | 81.01 ns | 0 | 0 |
 | `CompareGetTTL/ristretto` | 84.26 ns | 3 | 0 |
 | `CompareGetTTL/theine` | 92.21 ns | 16 | 1 |
 | `CompareGetTTL/go-cache` | 57.95 ns | 0 | 0 |
 | `CompareGetTTL/ttlcache` | 293.10 ns | 0 | 0 |
-| `CompareSetTTL/yd-local` | 100.00 ns | 0 | 0 |
+| `CompareSetTTL/ydx-local` | 100.00 ns | 0 | 0 |
 | `CompareSetTTL/freecache` | 82.66 ns | 0 | 0 |
 | `CompareSetTTL/ristretto` | 301.00 ns | 99 | 1 |
 | `CompareSetTTL/theine` | 127.80 ns | 0 | 0 |
@@ -219,7 +219,7 @@ golang-lru 与 go-cache 没有字节预算与淘汰统计，能力集不同，�
 | `LocalGetParallelCompare/go-cache` | 23.00 ns | 0 | 0 |
 </details>
 
-> 全量轮次中 `CompareSetTTL/yd-local` 为 104.7 ns；截止时间改为直接纳秒加法后复测为
+> 全量轮次中 `CompareSetTTL/ydx-local` 为 104.7 ns；截止时间改为直接纳秒加法后复测为
 > 100.0 ns，表中已采用复测值，其余行仍来自同一全量轮次。
 
 ## 复现

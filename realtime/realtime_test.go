@@ -304,10 +304,10 @@ func TestOptionsFromConfigFallsBackToNodeID(t *testing.T) {
 	}
 }
 
-// TestNodeIDUsesEnvOverride proves YD_NODE_ID wins even without a file. |
-// TestNodeIDUsesEnvOverride 证明没有文件时 YD_NODE_ID 仍然优先。
+// TestNodeIDUsesEnvOverride proves YDX_NODE_ID wins even without a file. |
+// TestNodeIDUsesEnvOverride 证明没有文件时 YDX_NODE_ID 仍然优先。
 func TestNodeIDUsesEnvOverride(t *testing.T) {
-	t.Setenv("YD_NODE_ID", "env-node")
+	t.Setenv("YDX_NODE_ID", "env-node")
 	hub := NewHub(Options{})
 	defer func() { _ = hub.Close() }()
 	if got := hub.NodeID(); got != "env-node" {

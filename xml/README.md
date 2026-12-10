@@ -11,7 +11,7 @@ amd64 手写 SSE2 / AVX2 / AVX-512BW 扫描内核，arm64 手写 NEON，其它�
 | 包名 | `xml` |
 | Go 版本 | 1.27.4 |
 | 许可证 | Apache-2.0 |
-| 后端 | `yd-native`（默认）/ `encoding/xml`（`xml_std` 标签） |
+| 后端 | `ydx-native`（默认）/ `encoding/xml`（`xml_std` 标签） |
 
 ## 定位
 

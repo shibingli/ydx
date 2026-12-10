@@ -76,7 +76,7 @@ func isolateEnv(t *testing.T, keys ...string) {
 func TestPriorityFlagBeatsEnvAndFile(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, filepath.Join(dir, "config.yaml"), "server:\n  port: 8080\n")
-	t.Setenv("YD_SERVER_PORT", "9090")
+	t.Setenv("YDX_SERVER_PORT", "9090")
 
 	fs := pflag.NewFlagSet("priority", pflag.ContinueOnError)
 	fs.Int("port", 8080, "监听端口")
@@ -117,7 +117,7 @@ func TestPriorityFlagBeatsEnvAndFile(t *testing.T) {
 func TestUnchangedFlagDefaultLosesToConfigFile(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, filepath.Join(dir, "config.yaml"), "server:\n  port: 6080\n")
-	isolateEnv(t, "YD_SERVER_PORT")
+	isolateEnv(t, "YDX_SERVER_PORT")
 
 	fs := pflag.NewFlagSet("file-wins", pflag.ContinueOnError)
 	fs.Int("port", 8080, "监听端口")
@@ -183,23 +183,23 @@ func TestUnchangedFlagDefaultInjectedAsTypedDefault(t *testing.T) {
 	}
 }
 
-// TestNestedEnvMappingFromDotEnv asserts that YD_DB_MAXCONN in .env maps to | TestNestedEnvMappingFromDotEnv 断言 .env 中的 YD_DB_MAXCONN 能映射到
+// TestNestedEnvMappingFromDotEnv asserts that YDX_DB_MAXCONN in .env maps to | TestNestedEnvMappingFromDotEnv 断言 .env 中的 YDX_DB_MAXCONN 能映射到
 // the nested key db.maxconn, and that parsing supports comments, blank lines, quotes and the export prefix. | 嵌套键 db.maxconn，并且解析支持注释、空行、引号与 export 前缀。
 func TestNestedEnvMappingFromDotEnv(t *testing.T) {
 	isolateEnv(t,
-		"YD_DB_MAXCONN",
-		"YD_LOG_LEVEL",
-		"YD_APP_ENV",
-		"YD_REDIS_ADDR",
+		"YDX_DB_MAXCONN",
+		"YDX_LOG_LEVEL",
+		"YDX_APP_ENV",
+		"YDX_REDIS_ADDR",
 	)
 
 	mem := afero.NewMemMapFs()
 	writeMemFile(t, mem, ".env", `# yd 本地环境变量
-export YD_DB_MAXCONN=42
+export YDX_DB_MAXCONN=42
 
-YD_LOG_LEVEL='debug'
-YD_APP_ENV="staging"
-YD_REDIS_ADDR=127.0.0.1:6380 # 行内注释
+YDX_LOG_LEVEL='debug'
+YDX_APP_ENV="staging"
+YDX_REDIS_ADDR=127.0.0.1:6380 # 行内注释
 `)
 
 	c, err := config.Load(config.Options{
@@ -230,7 +230,7 @@ YD_REDIS_ADDR=127.0.0.1:6380 # 行内注释
 func TestTypedUnmarshal(t *testing.T) {
 	dir := t.TempDir()
 	writeTestFile(t, filepath.Join(dir, "config.yaml"), "server:\n  port: 8080\n")
-	t.Setenv("YD_SERVER_PORT", "9090")
+	t.Setenv("YDX_SERVER_PORT", "9090")
 
 	c, err := config.Load(config.Options{ConfigDir: dir, EnvFile: absentEnvFile(t)})
 	if err != nil {
@@ -449,6 +449,8 @@ func TestDefaultsAppliedWhenNothingSet(t *testing.T) {
 		{"db.maxidle", 10},
 		{"db.slow_threshold", "200ms"},
 		{"db.prepare_stmt", true},
+		{"db.table_prefix", "ydx_"},
+		{"db.index_prefix", "ydx_idx_"},
 		{"redis.mode", "single"},
 		{"redis.addr", "127.0.0.1:6379"},
 		{"asynq.queues", "critical:3,default:2,low:1"},
@@ -474,10 +476,10 @@ func TestDefaultsAppliedWhenNothingSet(t *testing.T) {
 
 // TestEnvDoesNotOverrideRealEnvVar asserts that .env never overrides an already existing real environment variable. | TestEnvDoesNotOverrideRealEnvVar 断言 .env 永不覆盖已存在的真实环境变量。
 func TestEnvDoesNotOverrideRealEnvVar(t *testing.T) {
-	t.Setenv("YD_APP_NAME", "from-real-env")
+	t.Setenv("YDX_APP_NAME", "from-real-env")
 
 	mem := afero.NewMemMapFs()
-	writeMemFile(t, mem, ".env", "YD_APP_NAME=from-dotenv\n")
+	writeMemFile(t, mem, ".env", "YDX_APP_NAME=from-dotenv\n")
 
 	c, err := config.Load(config.Options{
 		Name:      "dotenv-guard",
@@ -492,7 +494,7 @@ func TestEnvDoesNotOverrideRealEnvVar(t *testing.T) {
 	if got := c.GetString("app.name"); got != "from-real-env" {
 		t.Fatalf("app.name = %q，期望真实环境变量胜出为 from-real-env", got)
 	}
-	if got := os.Getenv("YD_APP_NAME"); got != "from-real-env" {
+	if got := os.Getenv("YDX_APP_NAME"); got != "from-real-env" {
 		t.Fatalf("真实环境变量被改写为 %q，期望保持 from-real-env", got)
 	}
 }
