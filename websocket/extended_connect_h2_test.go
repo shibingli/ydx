@@ -19,7 +19,7 @@ import (
 )
 
 // h2ChildEnv marks the re-executed test process. | h2ChildEnv 标记被重新执行的测试进程。
-const h2ChildEnv = "YD_WS_H2_CHILD"
+const h2ChildEnv = "YDX_WS_H2_CHILD"
 
 // requireH2Client skips client tests when the x/net transport cannot send
 // :protocol. | requireH2Client 在 x/net 传输无法发送 :protocol 时跳过客户端测试。
@@ -162,7 +162,7 @@ func TestHTTP2ExtendedConnect(t *testing.T) {
 	}
 
 	// A repetitive payload exercises permessage-deflate in both directions. | 重复载荷同时检验两个方向的 permessage-deflate。
-	large := []byte(strings.Repeat("yd-websocket-compression-", 256))
+	large := []byte(strings.Repeat("ydx-websocket-compression-", 256))
 	if err := c.WriteMessage(BinaryMessage, large); err != nil {
 		t.Fatalf("write compressed: %v", err)
 	}

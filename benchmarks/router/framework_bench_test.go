@@ -17,13 +17,13 @@ import (
 	ydrouter "github.com/shibingli/ydx/router"
 )
 
-// benchSelected reports whether name passes the YD_BENCH_ONLY filter. Set it to
+// benchSelected reports whether name passes the YDX_BENCH_ONLY filter. Set it to
 // one comma-separated list of router names to run each implementation in its own
 // process and remove same-process ordering and GC bias. | benchSelected 判断
-// name 是否通过 YD_BENCH_ONLY 过滤。设为逗号分隔的路由器名可让每个实现独立
+// name 是否通过 YDX_BENCH_ONLY 过滤。设为逗号分隔的路由器名可让每个实现独立
 // 进程运行，消除同进程顺序与 GC 偏差。
 func benchSelected(name string) bool {
-	want := os.Getenv("YD_BENCH_ONLY")
+	want := os.Getenv("YDX_BENCH_ONLY")
 	if want == "" {
 		return true
 	}

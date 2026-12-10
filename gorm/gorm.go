@@ -75,6 +75,12 @@ type Options struct {
 	Driver string
 	// DSN is the data source string of the driver; SQLite can open an in-memory database with "file::memory:?cache=shared". | DSN 是驱动对应的数据源串；SQLite 可用 "file::memory:?cache=shared" 打开内存库。
 	DSN string
+	// TablePrefix overrides the framework table-name prefix. An empty value uses DefaultTablePrefix (ydx_). |
+	// TablePrefix 覆盖框架表名前缀；空值使用 DefaultTablePrefix（ydx_）。
+	TablePrefix string
+	// IndexPrefix overrides the derived index-name prefix. An empty value uses DefaultIndexPrefix (ydx_idx_). |
+	// IndexPrefix 覆盖派生索引名前缀；空值使用 DefaultIndexPrefix（ydx_idx_）。
+	IndexPrefix string
 	// LogLevel 是 GORM 日志级别，接受 silent / error / warn / info，
 	// 空值与无法识别的取值回落到 warn（慢查询与错误）。
 	LogLevel string
@@ -120,9 +126,9 @@ type Options struct {
 	// 这是本特性固有的代价，不是日后会修掉的缺陷——唯一的缓解手段就是那行带着库名的 Warn 日志，
 	// 以及这里写明的开关。
 	//
-	// Turn it off with db.create_database: false, YD_DB_CREATE_DATABASE=false, or this field set to
+	// Turn it off with db.create_database: false, YDX_DB_CREATE_DATABASE=false, or this field set to
 	// false on a hand-written Options; the connection then fails exactly as it did before and names
-	// the missing database. | 关闭方式：db.create_database: false、YD_DB_CREATE_DATABASE=false，
+	// the missing database. | 关闭方式：db.create_database: false、YDX_DB_CREATE_DATABASE=false，
 	// 或在手写的 Options 里把本字段置为 false；关闭后连接照旧失败，并说出缺失的库名。
 	//
 	// The framework default is on: OptionsFromConfig answers true when db.create_database appears in
@@ -165,10 +171,17 @@ func Open(o Options, l *log.Logger) (*gorm.DB, error) {
 	if o.PrepareStmtSet {
 		prepareStmt = o.PrepareStmt
 	}
+	naming := DefaultNamingStrategy()
+	if prefix := strings.TrimSpace(o.TablePrefix); prefix != "" {
+		naming.TablePrefix = prefix
+	}
+	if prefix := strings.TrimSpace(o.IndexPrefix); prefix != "" {
+		naming.IndexPrefix = prefix
+	}
 	cfg := &gorm.Config{
 		Logger:                 NewLogger(l, o.SlowThreshold, o.LogLevel),
-		NamingStrategy:         DefaultNamingStrategy(), // Framework hard rule: every table and every derived index carries the yd_ prefix (see naming.go) | 框架硬规则：每张表与每个派生索引都带 yd_ 前缀（见 naming.go）
-		PrepareStmt:            prepareStmt,             // Default on; explicit PrepareStmtSet=false disables it | 默认开启；显式 PrepareStmtSet=false 可关闭
+		NamingStrategy:         naming,      // Defaults ydx_/ydx_idx_; Options may override both (see naming.go) | 默认 ydx_/ydx_idx_；Options 可覆盖两者（见 naming.go）
+		PrepareStmt:            prepareStmt, // Default on; explicit PrepareStmtSet=false disables it | 默认开启；显式 PrepareStmtSet=false 可关闭
 		SkipDefaultTransaction: o.SkipDefaultTransaction,
 		// Relations are maintained by application code (see CLAUDE.md §26); AutoMigrate must never emit a
 		// foreign key even if a model accidentally declares an association. |

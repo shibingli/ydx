@@ -34,9 +34,9 @@ type benchEngine struct {
 	mapPage func(io.Writer, map[string]any) error
 }
 
-// selected reports whether name passes the YD_BENCH_ONLY filter. | selected 判断 name 是否通过 YD_BENCH_ONLY 过滤。
+// selected reports whether name passes the YDX_BENCH_ONLY filter. | selected 判断 name 是否通过 YDX_BENCH_ONLY 过滤。
 func selected(name string) bool {
-	want := os.Getenv("YD_BENCH_ONLY")
+	want := os.Getenv("YDX_BENCH_ONLY")
 	if want == "" {
 		return true
 	}
@@ -73,7 +73,7 @@ func benchEngines(tb testing.TB) []benchEngine {
 		tb.Fatal(err)
 	}
 	out = append(out, benchEngine{
-		name: "yd-render",
+		name: "ydx-render",
 		page: func(w io.Writer, p *Page) error { return yd.Render(w, "page.html", p) },
 	})
 

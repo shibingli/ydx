@@ -211,17 +211,17 @@ func containsKey(keys []string, want string) bool {
 }
 
 // TestDefaultDeploymentIDIncludesEnvironment asserts the default identifier is
-// derived from the binary name plus YD_ENV and is safe for a key prefix. |
-// TestDefaultDeploymentIDIncludesEnvironment 断言默认标识由二进制名与 YD_ENV
+// derived from the binary name plus YDX_ENV and is safe for a key prefix. |
+// TestDefaultDeploymentIDIncludesEnvironment 断言默认标识由二进制名与 YDX_ENV
 // 推导，且可安全用作键前缀。
 func TestDefaultDeploymentIDIncludesEnvironment(t *testing.T) {
-	t.Setenv("YD_ENV", "staging")
+	t.Setenv("YDX_ENV", "staging")
 	id := defaultDeploymentID()
 	if id == "" {
 		t.Fatal("默认部署 ID 为空")
 	}
 	if !strings.Contains(id, "staging") {
-		t.Fatalf("默认部署 ID = %q, 未包含 YD_ENV", id)
+		t.Fatalf("默认部署 ID = %q, 未包含 YDX_ENV", id)
 	}
 	if strings.ContainsAny(id, ":\x00\r\n\t ") {
 		t.Fatalf("默认部署 ID = %q, 含有不安全字符", id)

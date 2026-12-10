@@ -22,7 +22,7 @@
   （自动忽略 CR/LF）；错误类型 `CorruptInputError` 与标准库字节偏移一致。
 - 额外提供 `AppendDecodeString`（直接读取字符串，不转 `[]byte`）以及
   `EncodeParallel` / `DecodeParallel`（按 `sysinfo.Parallelism()` 自动分块）。
-- `Backend()` 返回当前后端名称：默认构建为 `"yd-native"`，`b64x_std` 标签下为
+- `Backend()` 返回当前后端名称：默认构建为 `"ydx-native"`，`b64x_std` 标签下为
   `"encoding/base64"`。
 
 ## 兼容 API

@@ -11,7 +11,7 @@ import (
 
 // loadConfig builds a config instance from an in-memory YAML fixture. | loadConfig 从内存 YAML 夹具构建配置实例。
 //
-// EnvPrefix is deliberately test-specific so a developer's real YD_REDIS_* variables | EnvPrefix 刻意使用测试专用前缀，隔离开发机上真实的 YD_REDIS_* 环境变量；
+// EnvPrefix is deliberately test-specific so a developer's real YDX_REDIS_* variables | EnvPrefix 刻意使用测试专用前缀，隔离开发机上真实的 YDX_REDIS_* 环境变量；
 // cannot leak into the assertions; absent.env keeps the repository .env out of the picture too. | absent.env 同样避免仓库根的 .env 被读入。
 func loadConfig(t *testing.T, yaml string) *config.Config {
 	t.Helper()
@@ -25,7 +25,7 @@ func loadConfig(t *testing.T, yaml string) *config.Config {
 		Name:       "redisx",
 		ConfigDir:  ".",
 		ConfigName: "config",
-		EnvPrefix:  "YDREDISXTEST",
+		EnvPrefix:  "YDXREDISXTEST",
 		EnvFile:    "absent.env",
 		FS:         mem,
 	})

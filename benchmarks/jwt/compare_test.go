@@ -14,8 +14,8 @@ import (
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	jwxjwt "github.com/lestrrat-go/jwx/v4/jwt"
 
-	"github.com/shibingli/ydx/errs"
 	ydxjwt "github.com/shibingli/ydx/auth/token/jwt"
+	"github.com/shibingli/ydx/errs"
 )
 
 // benchCompareToken is the output slot for signing benchmarks. | benchCompareToken 是签发基准的输出槽位。
@@ -32,7 +32,7 @@ var errJoseClaims = errs.New("benchmark: jose claims mismatch | benchmark：jose
 func compareClaims(now time.Time) map[string]any {
 	return map[string]any{
 		"sub": "user-42",
-		"iss": "yd-bench",
+		"iss": "ydx-bench",
 		"aud": []string{"api"},
 		"iat": now.Unix(),
 		"exp": now.Add(time.Hour).Unix(),
@@ -58,7 +58,7 @@ type compareClaimStruct struct {
 func compareTypedClaims(now time.Time) compareClaimStruct {
 	return compareClaimStruct{
 		Sub: "user-42",
-		Iss: "yd-bench",
+		Iss: "ydx-bench",
 		Aud: []string{"api"},
 		Iat: now.Unix(),
 		Exp: now.Add(time.Hour).Unix(),
@@ -102,7 +102,7 @@ func verifyJoseToken(token string, algs []jose.SignatureAlgorithm, key any) ([]b
 	if err := stdjson.Unmarshal(payload, &claims); err != nil {
 		return nil, err
 	}
-	if claims.Issuer != "yd-bench" || !slices.Contains(claims.Audience, "api") || time.Now().Unix() >= claims.Expires {
+	if claims.Issuer != "ydx-bench" || !slices.Contains(claims.Audience, "api") || time.Now().Unix() >= claims.Expires {
 		return nil, errJoseClaims
 	}
 	return payload, nil
@@ -280,21 +280,21 @@ func BenchmarkParseHS256Compare(b *testing.B) {
 	var keyAny any = benchKey
 	ydxOpts := ydxjwt.ParseOptions{
 		ValidAlgs:  []ydxjwt.Alg{ydxjwt.HS256},
-		Issuer:     "yd-bench",
+		Issuer:     "ydx-bench",
 		Audience:   "api",
 		RequireExp: true,
 	}
 	ydxKeyFn := func(ydxjwt.Header) (any, error) { return keyAny, nil }
 	golangOpts := []golangjwt.ParserOption{
 		golangjwt.WithValidMethods([]string{"HS256"}),
-		golangjwt.WithIssuer("yd-bench"),
+		golangjwt.WithIssuer("ydx-bench"),
 		golangjwt.WithAudience("api"),
 		golangjwt.WithExpirationRequired(),
 	}
 	golangKeyFn := func(*golangjwt.Token) (any, error) { return keyAny, nil }
 	jwxOpts := []jwxjwt.ParseOption{
 		jwxjwt.WithKey(jwa.HS256(), keyAny),
-		jwxjwt.WithIssuer("yd-bench"),
+		jwxjwt.WithIssuer("ydx-bench"),
 		jwxjwt.WithAudience("api"),
 	}
 	joseAlgs := []jose.SignatureAlgorithm{jose.HS256}
@@ -362,21 +362,21 @@ func BenchmarkParseES256Compare(b *testing.B) {
 
 	ydxOpts := ydxjwt.ParseOptions{
 		ValidAlgs:  []ydxjwt.Alg{ydxjwt.ES256},
-		Issuer:     "yd-bench",
+		Issuer:     "ydx-bench",
 		Audience:   "api",
 		RequireExp: true,
 	}
 	ydxKeyFn := func(ydxjwt.Header) (any, error) { return pubAny, nil }
 	golangOpts := []golangjwt.ParserOption{
 		golangjwt.WithValidMethods([]string{"ES256"}),
-		golangjwt.WithIssuer("yd-bench"),
+		golangjwt.WithIssuer("ydx-bench"),
 		golangjwt.WithAudience("api"),
 		golangjwt.WithExpirationRequired(),
 	}
 	golangKeyFn := func(*golangjwt.Token) (any, error) { return pubAny, nil }
 	jwxOpts := []jwxjwt.ParseOption{
 		jwxjwt.WithKey(jwa.ES256(), pubAny),
-		jwxjwt.WithIssuer("yd-bench"),
+		jwxjwt.WithIssuer("ydx-bench"),
 		jwxjwt.WithAudience("api"),
 	}
 	joseAlgs := []jose.SignatureAlgorithm{jose.ES256}
@@ -441,21 +441,21 @@ func BenchmarkParseHS256ParallelCompare(b *testing.B) {
 	var keyAny any = benchKey
 	ydxOpts := ydxjwt.ParseOptions{
 		ValidAlgs:  []ydxjwt.Alg{ydxjwt.HS256},
-		Issuer:     "yd-bench",
+		Issuer:     "ydx-bench",
 		Audience:   "api",
 		RequireExp: true,
 	}
 	ydxKeyFn := func(ydxjwt.Header) (any, error) { return keyAny, nil }
 	golangOpts := []golangjwt.ParserOption{
 		golangjwt.WithValidMethods([]string{"HS256"}),
-		golangjwt.WithIssuer("yd-bench"),
+		golangjwt.WithIssuer("ydx-bench"),
 		golangjwt.WithAudience("api"),
 		golangjwt.WithExpirationRequired(),
 	}
 	golangKeyFn := func(*golangjwt.Token) (any, error) { return keyAny, nil }
 	jwxOpts := []jwxjwt.ParseOption{
 		jwxjwt.WithKey(jwa.HS256(), keyAny),
-		jwxjwt.WithIssuer("yd-bench"),
+		jwxjwt.WithIssuer("ydx-bench"),
 		jwxjwt.WithAudience("api"),
 	}
 	joseAlgs := []jose.SignatureAlgorithm{jose.HS256}

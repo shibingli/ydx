@@ -12,6 +12,8 @@ import "github.com/shibingli/ydx/config"
 //	db.maxidle       连接池最大空闲连接数，默认 10
 //	db.slow_threshold 慢查询阈值，默认 200ms（字符串形式，经 Config.Duration 解析）
 //	db.prepare_stmt  预编译语句缓存开关，默认 true
+//	db.table_prefix  表名前缀，默认 ydx_
+//	db.index_prefix  派生索引名前缀，默认 ydx_idx_
 //
 // 另有若干可选键，未设置时取零值（0 表示不限、空串表示回落框架默认）：
 //
@@ -32,6 +34,8 @@ func OptionsFromConfig(c *config.Config) Options {
 	return Options{
 		Driver:                 c.GetString("db.driver"),
 		DSN:                    c.GetString("db.dsn"),
+		TablePrefix:            c.GetString("db.table_prefix"),
+		IndexPrefix:            c.GetString("db.index_prefix"),
 		MaxOpenConns:           c.GetInt("db.maxconn"),
 		MaxIdleConns:           c.GetInt("db.maxidle"),
 		ConnMaxLifetime:        c.Duration("db.conn_max_lifetime"),
@@ -51,11 +55,11 @@ func OptionsFromConfig(c *config.Config) Options {
 // db.create_database is registered in no default layer, so a plain GetBool would answer false for a
 // key nobody wrote, which is the opposite of the framework default (the feature exists because a
 // database that is not there yet should be created). A key that is absent, or present but empty —
-// YD_DB_CREATE_DATABASE= in a shell, say — therefore reads as true, and only an explicit value
+// YDX_DB_CREATE_DATABASE= in a shell, say — therefore reads as true, and only an explicit value
 // decides otherwise: false / 0 switches automatic creation off (see Options.CreateDatabase for the
 // risk that comes with leaving it on). | db.create_database 没有注册在任何默认值层，
 // 因此单纯的 GetBool 对没人写过的键会给出 false，恰好与框架默认值相反（本特性存在的理由就是
-// 「库还没建就该建出来」）。于是键缺席、或存在但取值为空（比如 shell 里的 YD_DB_CREATE_DATABASE=）
+// 「库还没建就该建出来」）。于是键缺席、或存在但取值为空（比如 shell 里的 YDX_DB_CREATE_DATABASE=）
 // 都读作 true，只有显式取值才能改变它：false / 0 关闭自动建库
 // （开启所带来的风险见 Options.CreateDatabase）。
 func createDatabaseFromConfig(c *config.Config) bool {

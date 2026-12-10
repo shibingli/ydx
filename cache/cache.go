@@ -58,10 +58,10 @@ var (
 const (
 	// DefaultPrefix is the Redis key prefix used when RedisOptions.Prefix is empty.
 	// A Manager nests its DeploymentID under it, so the effective prefix is
-	// "yd:cache:<deployment>:". | DefaultPrefix 是 RedisOptions.Prefix 为空时使用的
+	// "ydx:cache:<deployment>:". | DefaultPrefix 是 RedisOptions.Prefix 为空时使用的
 	// Redis 键前缀。Manager 会在其下嵌套 DeploymentID，因此实际前缀为
-	// "yd:cache:<deployment>:"。
-	DefaultPrefix = "yd:cache:"
+	// "ydx:cache:<deployment>:"。
+	DefaultPrefix = "ydx:cache:"
 	// DefaultLease is the L1 revalidation lease used when Options.Lease is zero. | DefaultLease 是 Options.Lease 为零时使用的 L1 重新确认租约。
 	DefaultLease = 30 * time.Second
 	// DefaultLoadTimeout is the shared loader ceiling used when Options.LoadTimeout is zero. | DefaultLoadTimeout 是 Options.LoadTimeout 为零时使用的共享加载上限。
@@ -140,8 +140,8 @@ func WithNodeID(id string) Option {
 }
 
 // WithDeploymentID scopes keys and the event channel to deployment; empty selects
-// the default derived from the binary name and YD_ENV. | WithDeploymentID 把键与
-// 事件频道限定到 deployment；空值使用由二进制名与 YD_ENV 推导的默认值。
+// the default derived from the binary name and YDX_ENV. | WithDeploymentID 把键与
+// 事件频道限定到 deployment；空值使用由二进制名与 YDX_ENV 推导的默认值。
 func WithDeploymentID(deployment string) Option {
 	return func(o *Options) { o.DeploymentID = deployment }
 }
@@ -220,8 +220,8 @@ func (o Options) withDefaults() Options {
 }
 
 // defaultDeploymentID derives a stable, key-safe deployment identifier from the
-// executable name and the optional YD_ENV variable. | defaultDeploymentID 由可执行
-// 文件名与可选的 YD_ENV 环境变量推导稳定且适合做键前缀的部署标识。
+// executable name and the optional YDX_ENV variable. | defaultDeploymentID 由可执行
+// 文件名与可选的 YDX_ENV 环境变量推导稳定且适合做键前缀的部署标识。
 func defaultDeploymentID() string {
 	base := "ydx"
 	if len(os.Args) > 0 {
@@ -230,7 +230,7 @@ func defaultDeploymentID() string {
 		}
 	}
 	id := sanitizeDeploymentID(base)
-	if env := sanitizeDeploymentID(strings.TrimSpace(os.Getenv("YD_ENV"))); env != "" {
+	if env := sanitizeDeploymentID(strings.TrimSpace(os.Getenv("YDX_ENV"))); env != "" {
 		id += "-" + env
 	}
 	if id == "" {

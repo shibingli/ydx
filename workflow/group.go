@@ -40,7 +40,7 @@ type Group struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Group) TableName() string { return "yd_workflow_groups" }
+func (Group) TableName() string { return TablePrefix() + "groups" }
 
 // GroupMember is one explicit member of a workflow group. | GroupMember 是流程组的一名显式成员。
 type GroupMember struct {
@@ -60,7 +60,7 @@ type GroupMember struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (GroupMember) TableName() string { return "yd_workflow_group_members" }
+func (GroupMember) TableName() string { return TablePrefix() + "group_members" }
 
 // GroupInput is the editable payload of a group. | GroupInput 是组的可编辑载荷。
 type GroupInput struct {

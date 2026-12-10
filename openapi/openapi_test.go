@@ -477,11 +477,11 @@ func TestViewerHTMLIsEmbedded(t *testing.T) {
 		t.Fatal("ViewerHTML() is not a complete HTML document | ViewerHTML() 不是完整 HTML 文档")
 	}
 	for _, placeholder := range []string{
-		"__YD_OPENAPI_TITLE__",
-		"__YD_OPENAPI_DATA__",
-		"__YD_VIEWER_SCRIPT__",
-		"__YD_VIEWER_CSS__",
-		"__YD_VIEWER_ICONS__",
+		"__YDX_OPENAPI_TITLE__",
+		"__YDX_OPENAPI_DATA__",
+		"__YDX_VIEWER_SCRIPT__",
+		"__YDX_VIEWER_CSS__",
+		"__YDX_VIEWER_ICONS__",
 	} {
 		if !bytes.Contains(raw, []byte(placeholder)) {
 			t.Errorf("ViewerHTML() lost placeholder %q | ViewerHTML() 缺少占位符 %q", placeholder, placeholder)

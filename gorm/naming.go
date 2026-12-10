@@ -10,16 +10,25 @@ import (
 
 // Fixed quantities of the naming strategy. | 命名策略的固定量。
 const (
-	// TablePrefix is the prefix of every table the framework names: the structural type User lands in yd_users,
-	// never in users, so a framework table can never collide with a table the application writes itself. GORM
-	// applies the prefix only to tables it names by itself, which is why a table whose name is pinned by a
-	// TableName() method carries the very same prefix by hand (see security/auth/gormstore and its yd_auth_* tables). |
-	// TablePrefix 是框架命名的每一张表的前缀：结构体 User 落在 yd_users，而不是 users，因此框架的表永远不会
-	// 与使用方自己写的表撞名。GORM 只把它施加于自己命名的表，因此由 TableName() 固定表名的表必须手写同一个
-	// 前缀（见 security/auth/gormstore 及其 yd_auth_* 系列表）。
-	TablePrefix = "yd_"
-	// IndexPrefix is the prefix of every index name this strategy derives. | IndexPrefix 是本策略派生的每一个索引名的前缀。
-	IndexPrefix = "yd_idx_"
+	// DefaultTablePrefix is the default prefix of every table the framework names: the structural type User
+	// lands in ydx_users, never in users, so a framework table can never collide with a table the application
+	// writes itself. GORM applies the prefix only to tables it names by itself, which is why a table whose name
+	// is pinned by a TableName() method carries the very same prefix by hand. |
+	// DefaultTablePrefix 是框架命名的每一张表的默认前缀：结构体 User 落在 ydx_users，而不是 users，因此框架的
+	// 表永远不会与使用方自己写的表撞名。GORM 只把它施加于自己命名的表，因此由 TableName() 固定表名的表必须
+	// 手写同一个前缀。
+	DefaultTablePrefix = "ydx_"
+	// DefaultIndexPrefix is the default prefix of every index name this strategy derives. |
+	// DefaultIndexPrefix 是本策略派生的每一个索引名的默认前缀。
+	DefaultIndexPrefix = "ydx_idx_"
+	// TablePrefix is the default table prefix, kept as a convenience alias for callers that read the
+	// framework default. New code should use DefaultTablePrefix. | TablePrefix 是默认表前缀，保留为读取框架
+	// 默认值的便利别名；新代码应使用 DefaultTablePrefix。
+	TablePrefix = DefaultTablePrefix
+	// IndexPrefix is the default index prefix, kept as a convenience alias for callers that read the
+	// framework default. New code should use DefaultIndexPrefix. | IndexPrefix 是默认索引前缀，保留为读取框架
+	// 默认值的便利别名；新代码应使用 DefaultIndexPrefix。
+	IndexPrefix = DefaultIndexPrefix
 	// IdentifierMaxLength is the longest identifier this strategy emits, counted in bytes: PostgreSQL refuses a
 	// name beyond 63 bytes, and the strategy must not hand the database a name it has to reject. | IdentifierMaxLength
 	// 是本策略产出的标识符上限，按字节计：PostgreSQL 拒绝超过 63 字节的名字，本策略不得把一个数据库必然会
@@ -29,51 +38,63 @@ const (
 	indexHashLength = 8
 )
 
-// NamingStrategy 是框架的 GORM 命名策略：表名前缀 yd_，以及索引名的 yd_idx_ 形态。
+// NamingStrategy 是框架的 GORM 命名策略：默认表名前缀 ydx_，以及索引名的 ydx_idx_ 形态。
 //
-// NamingStrategy is the framework's GORM naming strategy: the yd_ table prefix and the yd_idx_ shape of an index
-// name. It embeds GORM's stock strategy, so every rule it does not state itself (snake case, pluralisation, column
-// naming, the fk/uni/chk constraint forms) stays exactly as GORM defines it. | 它内嵌 GORM 原生策略，
-// 因此除自己写明的那两条之外的每一条规则（蛇形命名、复数化、列名、fk/uni/chk 约束名形态）都与 GORM 的定义
-// 完全一致。
+// NamingStrategy is the framework's GORM naming strategy: the default ydx_ table prefix and the ydx_idx_ shape
+// of an index name. TablePrefix (embedded from GORM) and IndexPrefix may both be overridden by the caller; an
+// empty value falls back to the framework default. It embeds GORM's stock strategy, so every rule it does not
+// state itself (snake case, pluralisation, column naming, the fk/uni/chk constraint forms) stays exactly as GORM
+// defines it. | 表前缀（内嵌自 GORM）与 IndexPrefix 都可由调用方覆盖；空值回落到框架默认。它内嵌 GORM 原生
+// 策略，因此除自己写明的那两条之外的每一条规则（蛇形命名、复数化、列名、fk/uni/chk 约束名形态）都与 GORM
+// 的定义完全一致。
 type NamingStrategy struct {
 	schema.NamingStrategy
+	// IndexPrefix is the prefix of derived index names; empty uses DefaultIndexPrefix. | IndexPrefix 是派生
+	// 索引名的前缀；空值使用 DefaultIndexPrefix。
+	IndexPrefix string
 }
 
 // DefaultNamingStrategy returns the framework naming strategy, ready to be handed to gorm.Config.NamingStrategy. |
 // DefaultNamingStrategy 返回框架命名策略，可直接交给 gorm.Config.NamingStrategy。
 func DefaultNamingStrategy() NamingStrategy {
-	return NamingStrategy{schema.NamingStrategy{
-		TablePrefix:         TablePrefix,
-		IdentifierMaxLength: IdentifierMaxLength,
-	}}
+	return NamingStrategy{
+		NamingStrategy: schema.NamingStrategy{
+			TablePrefix:         DefaultTablePrefix,
+			IdentifierMaxLength: IdentifierMaxLength,
+		},
+		IndexPrefix: DefaultIndexPrefix,
+	}
 }
 
 // IndexName 返回框架为一列派生出的索引名。
 //
 // The form is IndexPrefix + the logical table name + "_" + column, where the logical table name is the physical
-// table name with TablePrefix removed: the table yd_auth_users over tenant_id yields yd_idx_auth_users_tenant_id.
-// Spelling it idx_yd_auth_users_tenant_id would not start with yd_ at all, which is exactly the requirement it
-// would fail; spelling it yd_idx_yd_auth_users_tenant_id would repeat the prefix. The chosen form starts with yd_
-// and still names the table exactly once, so one look at an index tells which table it belongs to. |
-// 形态是 IndexPrefix + 逻辑表名 + "_" + 列名，其中逻辑表名是物理表名去掉 TablePrefix：表 yd_auth_users 上
-// 的 tenant_id 得到 yd_idx_auth_users_tenant_id。写成 idx_yd_auth_users_tenant_id 根本不以 yd_ 开头，
-// 恰好违背了它要满足的那条要求；写成 yd_idx_yd_auth_users_tenant_id 则把前缀重复了一遍。所选形态以 yd_ 开头，
-// 并且只写一次表名，因此看一眼索引就知道它属于哪张表。
+// table name with TablePrefix removed: the table ydx_auth_users over tenant_id yields ydx_idx_auth_users_tenant_id.
+// Spelling it idx_ydx_auth_users_tenant_id would not start with ydx_ at all, which is exactly the requirement it
+// would fail; spelling it ydx_idx_ydx_auth_users_tenant_id would repeat the prefix. The chosen form starts with
+// ydx_ and still names the table exactly once, so one look at an index tells which table it belongs to. |
+// 形态是 IndexPrefix + 逻辑表名 + "_" + 列名，其中逻辑表名是物理表名去掉 TablePrefix：表 ydx_auth_users 上
+// 的 tenant_id 得到 ydx_idx_auth_users_tenant_id。写成 idx_ydx_auth_users_tenant_id 根本不以 ydx_ 开头，
+// 恰好违背了它要满足的那条要求；写成 ydx_idx_ydx_auth_users_tenant_id 则把前缀重复了一遍。所选形态以 ydx_
+// 开头，并且只写一次表名，因此看一眼索引就知道它属于哪张表。
 //
 // The column goes through the embedded strategy's column naming, so the derived name matches the column the same
 // strategy would create. A table that does not carry the prefix (one pinned by an explicit TableName()) keeps its
-// name as it is and still gets the yd_idx_ prefix. | 列名经过内嵌策略的列名规则，因此派生名与同一策略建出的列
-// 名一致。不带前缀的表（表名由 TableName() 显式固定的那种）保持原名，索引依旧带 yd_idx_ 前缀。
+// name as it is and still gets the default ydx_idx_ prefix. | 列名经过内嵌策略的列名规则，因此派生名与同一策略
+// 建出的列名一致。不带前缀的表（表名由 TableName() 显式固定的那种）保持原名，索引依旧带默认 ydx_idx_ 前缀。
 //
 // A name longer than IdentifierMaxLength is truncated with a hash suffix — see truncate. | 超过 IdentifierMaxLength
 // 的名字按 truncate 的规则截断并追加散列。
 func (n NamingStrategy) IndexName(table, column string) string {
 	prefix := n.TablePrefix
 	if prefix == "" {
-		prefix = TablePrefix
+		prefix = DefaultTablePrefix
 	}
-	return n.truncate(IndexPrefix + strings.TrimPrefix(table, prefix) + "_" + n.ColumnName(table, column))
+	indexPrefix := n.IndexPrefix
+	if indexPrefix == "" {
+		indexPrefix = DefaultIndexPrefix
+	}
+	return n.truncate(indexPrefix + strings.TrimPrefix(table, prefix) + "_" + n.ColumnName(table, column))
 }
 
 // truncate 把超出 IdentifierMaxLength 的名字截短，并以名称散列收尾：结果长度恰好是上限，且完整名字不同，

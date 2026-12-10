@@ -11,7 +11,7 @@ import (
 )
 
 // DefaultPolicyChannel is the Redis Pub/Sub channel used by PolicyBus. | DefaultPolicyChannel 是 PolicyBus 使用的 Redis Pub/Sub 通道。
-const DefaultPolicyChannel = "yd:captcha:policy:events"
+const DefaultPolicyChannel = "ydx:captcha:policy:events"
 
 // PolicyBus propagates policy snapshots to every replica through Redis Pub/Sub. | PolicyBus 通过 Redis Pub/Sub 把策略快照传播到每个副本。
 type PolicyBus struct {

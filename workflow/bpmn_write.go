@@ -70,12 +70,12 @@ func BuildBPMN(def Definition, version int, design Design) (string, error) {
 	if def.Description != "" {
 		out.WriteString(`<documentation>` + xmlText(def.Description) + `</documentation>`)
 	}
-	out.WriteString(`<extensionElements><yd:config>` + xmlText(mustJSON(processExtension{
+	out.WriteString(`<extensionElements><ydx:config>` + xmlText(mustJSON(processExtension{
 		Forms:         design.Forms,
 		Rules:         design.Rules,
 		Settings:      design.Settings,
 		SchemaVersion: design.SchemaVersion,
-	})) + `</yd:config></extensionElements>`)
+	})) + `</ydx:config></extensionElements>`)
 
 	for _, node := range design.Nodes {
 		if err := writeBPMNNode(&out, node, design); err != nil {
@@ -142,7 +142,7 @@ func writeBPMNNode(out *bytes.Buffer, node Node, design Design) error {
 		}
 	}
 	out.WriteString(`>`)
-	out.WriteString(`<extensionElements><yd:config>` + xmlText(mustJSON(nodeExtension{Node: node})) + `</yd:config></extensionElements>`)
+	out.WriteString(`<extensionElements><ydx:config>` + xmlText(mustJSON(nodeExtension{Node: node})) + `</ydx:config></extensionElements>`)
 	if node.Type == NodeEnd && node.Terminate {
 		out.WriteString(`<terminateEventDefinition/>`)
 	}

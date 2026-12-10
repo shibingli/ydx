@@ -36,12 +36,12 @@ GOMAXPROCS=1 go test -run '^$' -bench BenchmarkEngines -benchmem -benchtime=1s -
 go test -run '^$' -bench BenchmarkEnginesMaterialized -benchmem -benchtime=2s -count=5
 
 # 每实现独立进程，消除同进程顺序与 GC 偏差
-for e in yd-render html/template text/template jet pongo2 liquid raymond mustache quicktemplate templ; do
-  YD_BENCH_ONLY=$e go test -run '^$' -bench BenchmarkEngines -benchmem -benchtime=1s -count=5
+for e in ydx-render html/template text/template jet pongo2 liquid raymond mustache quicktemplate templ; do
+  YDX_BENCH_ONLY=$e go test -run '^$' -bench BenchmarkEngines -benchmem -benchtime=1s -count=5
 done
 ```
 
-`YD_BENCH_ONLY` 接受逗号分隔的引擎名。
+`YDX_BENCH_ONLY` 接受逗号分隔的引擎名。
 
 ## 渲染微基准（并入自原 benchmarks/render）
 
@@ -65,7 +65,7 @@ ydx 为 4 allocs/op、64 B/op，另两者为 70/45 allocs、1.7/1.2 KiB/op。
 
 ✅ 原生支持；⚠️ 需要显式配置或仅部分支持；❌ 不支持。
 
-| 能力 | **yd-render** | html/template | text/template | Jet | Pongo2 | Liquid | Raymond | Mustache | quicktemplate | templ |
+| 能力 | **ydx-render** | html/template | text/template | Jet | Pongo2 | Liquid | Raymond | Mustache | quicktemplate | templ |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 兼容 html/template 语法 | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌（Go 代码生成） | ❌（Go 代码生成） |
 | 默认 HTML 自动转义 | ✅ | ✅ | ❌ | ✅ | ✅ | ⚠️ 需 `SetAutoEscapeReplacer` | ✅ | ✅ | ⚠️ 需 `{%s %}` | ✅ |
@@ -86,7 +86,7 @@ URL `javascript:alert(...)`。
 
 | 引擎 | 文本转义 | 属性转义 | URL 协议拦截 |
 |---|---:|---:|---:|
-| **yd-render** | ✅ | ✅ | ✅ |
+| **ydx-render** | ✅ | ✅ | ✅ |
 | html/template | ✅ | ✅ | ✅ |
 | text/template | ❌ | ❌ | ❌ |
 | Jet | ✅ | ✅ | ❌ |
@@ -97,7 +97,7 @@ URL `javascript:alert(...)`。
 | quicktemplate（`{%s %}`） | ✅ | ✅ | ❌ |
 | templ | ✅ | ✅ | ✅ |
 
-结论：只有 `html/template`、`yd-render` 与 `templ` 同时具备**上下文感知转义与危险协议拦截**。
+结论：只有 `html/template`、`ydx-render` 与 `templ` 同时具备**上下文感知转义与危险协议拦截**。
 其它引擎的 HTML 转义能挡住文本与属性注入，但 `javascript:` URL 会原样进入 `href`。
 
 ## 性能（Linux 参考主机最终结果，2026-10-24）
@@ -111,7 +111,7 @@ linux/amd64，CPU governor `performance`；`GOMAXPROCS=32`、`-count=5`、`-benc
 | 引擎 | page100 | small5 | parallel | page100 allocs/op |
 |---|---:|---:|---:|---:|
 | quicktemplate | **15,147** | **905.5** | **1,024** | **0** |
-| **yd-render** | 18,326 | 1,165 | 1,797 | 0 |
+| **ydx-render** | 18,326 | 1,165 | 1,797 | 0 |
 | templ | 58,521 | 4,202 | 20,052 | 1,823 |
 | Jet | 67,480 | 4,548 | 20,616 | 6 |
 | text/template | 103,015 | 6,449 | 13,069 | 811 |
@@ -123,9 +123,9 @@ linux/amd64，CPU governor `performance`；`GOMAXPROCS=32`、`-count=5`、`-benc
 
 ### 输出物化（写入可复用 `bytes.Buffer`，ns/op）
 
-| 引擎 | page100 | small5 | 相对 yd-render（page100） |
+| 引擎 | page100 | small5 | 相对 ydx-render（page100） |
 |---|---:|---:|---:|
-| **yd-render** | **18,777** | **1,165** | **1.00×** |
+| **ydx-render** | **18,777** | **1,165** | **1.00×** |
 | quicktemplate | 21,458 | 1,275 | 1.14× |
 | templ | 57,568 | 3,734 | 3.07× |
 | Jet | 71,476 | 4,869 | 3.81× |
@@ -138,9 +138,9 @@ linux/amd64，CPU governor `performance`；`GOMAXPROCS=32`、`-count=5`、`-benc
 
 - 流式口径下 quicktemplate 仍快约 21%（page100）/ 29%（small5）：它是编译期生成的
   Go 代码，把每段文本直接写进 `io.Discard`，既不物化输出也不做运行时取数。
-- 物化口径下 **yd-render 反超 quicktemplate 约 13%（page100）/ 9%（small5）**：
+- 物化口径下 **ydx-render 反超 quicktemplate 约 13%（page100）/ 9%（small5）**：
   yd 只做一次 `Write`，quicktemplate 的逐段写在本口径下累计为更多调用。
-- 对标准库与其它运行时引擎，两个口径的结论一致：yd-render 比 html/template 快
+- 对标准库与其它运行时引擎，两个口径的结论一致：ydx-render 比 html/template 快
   25.8×（page100）/ 23.4×（small5），比 text/template 快 5.6×，比 Jet 快 3.7×，
   比 templ 快 3.2×，且 `page100` 为 0 allocs/op。
 
@@ -157,7 +157,7 @@ Go 1.27.3 windows/amd64，`-benchtime=2s`、每个实现 3–5 遍，取中位�
 | 引擎 | page100 | small5 | page100 B/op | page100 allocs/op |
 |---|---:|---:|---:|---:|
 | quicktemplate | **27,036** | **1,615** | **0** | **0** |
-| **yd-render** | **41,748** | **2,583** | **0** | **0** |
+| **ydx-render** | **41,748** | **2,583** | **0** | **0** |
 | templ | 140,378 | 8,546 | 68,735 | 1,823 |
 | Jet | 165,985 | 11,002 | 496 | 6 |
 | text/template | 247,408 | 15,198 | 11,544 | 811 |
@@ -170,14 +170,14 @@ Go 1.27.3 windows/amd64，`-benchtime=2s`、每个实现 3–5 遍，取中位�
 ### 输出物化对比（`io.Discard` vs 真实缓冲）
 
 上面的基准把输出写到 `io.Discard`，它隔离 CPU 但不衡量产出字节的成本。代码生成式
-引擎可以直接把每个片段流进 `io.Discard`，而 yd-render 为保证「要么整页、要么无输出」
+引擎可以直接把每个片段流进 `io.Discard`，而 ydx-render 为保证「要么整页、要么无输出」
 先把页面物化到池化缓冲。下表把同一页面渲染进可复用的 `bytes.Buffer`，让所有引擎都为
 输出字节付费：
 
-| 引擎 | 物化 page100（ns/op） | 相对 yd-render |
+| 引擎 | 物化 page100（ns/op） | 相对 ydx-render |
 |---|---:|---:|
 | quicktemplate | 38,961 | 0.96× |
-| **yd-render** | **40,729** | **1.00×** |
+| **ydx-render** | **40,729** | **1.00×** |
 | templ | 141,924 | 3.49× |
 | Jet | 174,533 | 4.29× |
 | text/template | 244,277 | 6.00× |
@@ -187,7 +187,7 @@ Go 1.27.3 windows/amd64，`-benchtime=2s`、每个实现 3–5 遍，取中位�
 | html/template | 1,089,349 | 26.75× |
 | Raymond | 1,590,651 | 39.06× |
 
-物化输出后，yd-render 与 quicktemplate 的差距从 **1.54×** 缩小到 **1.04×**：
+物化输出后，ydx-render 与 quicktemplate 的差距从 **1.54×** 缩小到 **1.04×**：
 quicktemplate 在 `io.Discard` 下的优势主要来自「不物化输出」，而不是解释执行本身；
 剩余的约 4% 是完整上下文转义、URL 协议过滤与规范化带来的必要成本。
 
@@ -196,7 +196,7 @@ quicktemplate 在 `io.Discard` 下的优势主要来自「不物化输出」，�
 | 引擎 | page100 | small5 | page100 B/op | page100 allocs/op |
 |---|---:|---:|---:|---:|
 | quicktemplate | **24,585** | **1,472** | **0** | **0** |
-| **yd-render** | **42,316** | **2,697** | **0** | **0** |
+| **ydx-render** | **42,316** | **2,697** | **0** | **0** |
 | templ | 116,737 | 7,259 | 68,735 | 1,823 |
 | Jet | 177,106 | 11,410 | 496 | 6 |
 | text/template | 233,454 | 14,245 | 11,544 | 811 |
@@ -211,7 +211,7 @@ quicktemplate 在 `io.Discard` 下的优势主要来自「不物化输出」，�
 | 引擎 | ns/op | 相对顺序执行加速 | 等效页面吞吐 |
 |---|---:|---:|---:|
 | quicktemplate | **4,612** | 5.3× | ~216,800 页/s |
-| **yd-render** | **8,794** | 4.8× | **~113,700 页/s** |
+| **ydx-render** | **8,794** | 4.8× | **~113,700 页/s** |
 | Jet | 43,902 | 4.0× | ~22,780 页/s |
 | text/template | 57,911 | 4.0× | ~17,270 页/s |
 | templ | 56,338 | 2.1× | ~17,750 页/s |
@@ -223,7 +223,7 @@ quicktemplate 在 `io.Discard` 下的优势主要来自「不物化输出」，�
 
 ### 结论
 
-- **对标标准库**：`yd-render` 在 100 行页面上比 `html/template` 快 **25.3×**
+- **对标标准库**：`ydx-render` 在 100 行页面上比 `html/template` 快 **25.3×**
   （41.7 µs vs 1,055.9 µs），分配从 **7,142 次降到 0 次**；比同样不做上下文转义的
   `text/template` 仍快 **5.9×**；小页面快 **23.7×**。
 - **对标主流运行时引擎**：单核比 Jet 快 **4.0×**、比 Pongo2 快 **9.0×**、
@@ -231,11 +231,11 @@ quicktemplate 在 `io.Discard` 下的优势主要来自「不物化输出」，�
   比代码生成式的 templ 快 **3.4×**，且保留完整的 html/template 语法兼容。
 - **与代码生成引擎的差距**：在 `io.Discard` 口径下 quicktemplate 仍快 **1.54×**；
   但把输出物化到真实缓冲后，两者为 **40.7 µs vs 39.0 µs（1.04×）**，基本持平。
-  quicktemplate 的优势主要来自流式写出与只转义 5 个 HTML 字符；yd-render 则执行
+  quicktemplate 的优势主要来自流式写出与只转义 5 个 HTML 字符；ydx-render 则执行
   完整上下文转义与 URL 协议过滤/规范化。
-- **并行扩展**：`yd-render` 的并行吞吐约为 html/template 的 **36.9×**，顺序执行到并行
+- **并行扩展**：`ydx-render` 的并行吞吐约为 html/template 的 **36.9×**，顺序执行到并行
   加速 **4.8×**；Raymond、Mustache、Liquid 的并行伸缩较差（输出字符串分配与全局锁竞争）。
-- **分配**：`yd-render` 在 100 行页面与 5 行页面上均为 **0 allocs/op**：映射数据直接按键
+- **分配**：`ydx-render` 在 100 行页面与 5 行页面上均为 **0 allocs/op**：映射数据直接按键
   读取、结构体行以 `reflect.Value` 直通、字符串变量保持引用、输出缓冲以句柄池化。
   Jet 的 6 次分配来自其内部对象池；html/template 为 7,142 次。
 

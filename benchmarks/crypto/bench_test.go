@@ -21,10 +21,10 @@ import (
 	"golang.org/x/crypto/pbkdf2"
 )
 
-// selected reports whether name passes the YD_BENCH_ONLY filter. | selected
-// 判断 name 是否通过 YD_BENCH_ONLY 过滤器。
+// selected reports whether name passes the YDX_BENCH_ONLY filter. | selected
+// 判断 name 是否通过 YDX_BENCH_ONLY 过滤器。
 func selected(name string) bool {
-	want := os.Getenv("YD_BENCH_ONLY")
+	want := os.Getenv("YDX_BENCH_ONLY")
 	if want == "" {
 		return true
 	}

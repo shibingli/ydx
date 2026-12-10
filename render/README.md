@@ -115,13 +115,13 @@ AMD Ryzen AI MAX+ 395、Go 1.27.3、Linux，`GOMAXPROCS=32`、`-count=5`、
 | 引擎 | 流式（`io.Discard`） | 物化（可复用 buffer） | page100 allocs/op |
 |---|---:|---:|---:|
 | quicktemplate | **15,147 ns** | 21,458 ns | 0 |
-| **yd-render** | 18,326 ns | **18,777 ns** | **0** |
+| **ydx-render** | 18,326 ns | **18,777 ns** | **0** |
 | templ | 58,521 ns | 57,568 ns | 1,823 |
 | Jet | 67,480 ns | 71,476 ns | 6 |
 | text/template | 103,015 ns | 107,100 ns | 811 |
 | html/template | 472,690 ns | 473,245 ns | 7,142 |
 
-- 物化口径下 yd-render 反超 quicktemplate 约 13%；流式口径下 quicktemplate 快约 21%
+- 物化口径下 ydx-render 反超 quicktemplate 约 13%；流式口径下 quicktemplate 快约 21%
   （它是编译期生成的 Go 代码，不物化输出）。
 - 比 `html/template` 快约 25.8×（page100），比 `text/template` 快约 5.6×，比 Jet 快约
   3.7×，比 templ 快约 3.2×，且 `page100` 为 0 allocs/op。

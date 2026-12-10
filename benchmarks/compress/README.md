@@ -12,11 +12,11 @@ go test -run TestRatioAndRoundTrip -v
 # 公平采样：每个实现独立进程，轮转顺序
 for c in gzip/stdlib gzip/klauspost gzip/klauspost-fast zstd/default zstd/fastest \
          brotli/default brotli/q1 brotli/q4 brotli/q5 brotli/q9 snappy lz4/default; do
-  YD_BENCH_ONLY=$c go test -run '^$' -bench . -benchmem -benchtime=500ms -count=3
+  YDX_BENCH_ONLY=$c go test -run '^$' -bench . -benchmem -benchtime=500ms -count=3
 done
 ```
 
-`YD_BENCH_ONLY` 是本目录基准的进程内过滤器；主表采用「每实现独立进程 + 轮转顺序 + 3 轮中位数」。`TestRatioAndRoundTrip` 会验证每个编解码器对空载荷、单字节、文本、JSON、随机数据逐字节往返一致，并打印真实压缩率；性能表只使用通过往返校验的编解码器。
+`YDX_BENCH_ONLY` 是本目录基准的进程内过滤器；主表采用「每实现独立进程 + 轮转顺序 + 3 轮中位数」。`TestRatioAndRoundTrip` 会验证每个编解码器对空载荷、单字节、文本、JSON、随机数据逐字节往返一致，并打印真实压缩率；性能表只使用通过往返校验的编解码器。
 
 ## 测试平台
 

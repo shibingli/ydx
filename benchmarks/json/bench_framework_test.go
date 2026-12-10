@@ -25,13 +25,13 @@ var benchFrameworkSink int
 // 是并行基准使用的并发安全 sink。
 var benchFrameworkSinkAtomic atomic.Int64
 
-// benchFrameworkSelected reports whether name passes the YD_BENCH_ONLY filter. Set it to
+// benchFrameworkSelected reports whether name passes the YDX_BENCH_ONLY filter. Set it to
 // one comma-separated list of codec names to run each implementation in its own
 // process and remove same-process ordering and GC bias. | benchFrameworkSelected 判断
-// name 是否通过 YD_BENCH_ONLY 过滤。设为逗号分隔的编解码器名可让每个实现独立
+// name 是否通过 YDX_BENCH_ONLY 过滤。设为逗号分隔的编解码器名可让每个实现独立
 // 进程运行，消除同进程顺序与 GC 偏差。
 func benchFrameworkSelected(name string) bool {
-	want := os.Getenv("YD_BENCH_ONLY")
+	want := os.Getenv("YDX_BENCH_ONLY")
 	if want == "" {
 		return true
 	}
@@ -70,7 +70,7 @@ var baseCodecs = []frameworkCodec{
 	{name: "go-json", marshal: gojson.Marshal, unmarshal: gojson.Unmarshal},
 	{name: "sonic-std", marshal: sonic.ConfigStd.Marshal, unmarshal: sonic.ConfigStd.Unmarshal},
 	{name: "jsoniter-compat", marshal: benchFrameworkJsoniter.Marshal, unmarshal: benchFrameworkJsoniter.Unmarshal},
-	{name: "yd-jsonx", marshal: func(v any) ([]byte, error) { return ydjson.Marshal(v) }, unmarshal: func(data []byte, v any) error { return ydjson.Unmarshal(data, v) }},
+	{name: "ydx-jsonx", marshal: func(v any) ([]byte, error) { return ydjson.Marshal(v) }, unmarshal: func(data []byte, v any) error { return ydjson.Unmarshal(data, v) }},
 }
 
 // extraCodecs is populated by bench_v2_test.go. | extraCodecs 由 bench_v2_test.go 填充。

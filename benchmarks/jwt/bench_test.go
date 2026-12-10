@@ -13,7 +13,7 @@ import (
 // benchKey is the HMAC secret used by the symmetric benchmarks; it is longer than one SHA-256 block
 // so the key setup follows the normal (non-optimized) HMAC path. | benchKey 是对称基准使用的 HMAC
 // 密钥；它长于一个 SHA-256 块，因此密钥处理走普通（非优化）的 HMAC 路径。
-var benchKey = []byte("yd-benchmark-secret-key-0123456789abcdef")
+var benchKey = []byte("ydx-benchmark-secret-key-0123456789abcdef")
 
 // benchTokenSink keeps parsed tokens observable so the compiler cannot elide the verification. | benchTokenSink
 // 让解析结果保持可观测，避免编译器消除验签工作。
@@ -23,7 +23,7 @@ var benchTokenSink *Token
 func benchClaims(now time.Time) map[string]any {
 	return map[string]any{
 		"sub": "user-42",
-		"iss": "yd-bench",
+		"iss": "ydx-bench",
 		"aud": "api",
 		"iat": now.Unix(),
 		"exp": now.Add(time.Hour).Unix(),
@@ -36,7 +36,7 @@ func benchClaims(now time.Time) map[string]any {
 func benchParseOptions(alg Alg, now time.Time) ParseOptions {
 	return ParseOptions{
 		ValidAlgs:  []Alg{alg},
-		Issuer:     "yd-bench",
+		Issuer:     "ydx-bench",
 		Audience:   "api",
 		RequireExp: true,
 		Now:        func() time.Time { return now },

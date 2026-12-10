@@ -80,7 +80,7 @@ handler := ratelimit.Middleware(o)(mux)
 ## 多实例与命名空间
 
 - `Store` 为 nil 时每个中间件持有私有 `MemoryStore`，同进程多实例互不影响。
-- 共享 Redis 时，`RedisStoreOptions.Prefix` 前缀化存储键，默认 `yd:rl:`；不同应用必须使用
+- 共享 Redis 时，`RedisStoreOptions.Prefix` 前缀化存储键，默认 `ydx:rl:`；不同应用必须使用
   不同前缀或不同 Redis DB。
 - 同一个 Store 上挂多条限流规则时，必须给每条规则不同的 `RateLimitOptions.KeyPrefix`；
   否则不同规则的桶会互相覆盖。

@@ -15,7 +15,7 @@ import (
 
 // FileEnv overrides the identity file path without a config object. | FileEnv 在没有配置对象时
 // 覆盖身份文件路径。
-const FileEnv = "YD_NODE_ID_FILE"
+const FileEnv = "YDX_NODE_ID_FILE"
 
 // DefaultFile returns the identity file used when Options.File is empty. It
 // honours FileEnv, then prefers %ProgramData%\yd\node-id on Windows and the

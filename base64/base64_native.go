@@ -155,7 +155,7 @@ var (
 )
 
 // Backend returns the active backend name for this build. | Backend 返回当前构建使用的后端名称。
-func Backend() string { return "yd-native" }
+func Backend() string { return "ydx-native" }
 
 // NewEncoding returns an Encoding built from a 64-byte alphabet with '=' padding. Invalid
 // alphabets return nil instead of panicking, following the repository no-panic policy. |

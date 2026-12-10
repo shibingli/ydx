@@ -61,7 +61,7 @@ type Instance struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Instance) TableName() string { return "yd_workflow_instances" }
+func (Instance) TableName() string { return TablePrefix() + "instances" }
 
 // Token is one live execution path through the graph. | Token 是穿过流程图的一条活动执行路径。
 type Token struct {
@@ -99,7 +99,7 @@ type Token struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Token) TableName() string { return "yd_workflow_tokens" }
+func (Token) TableName() string { return TablePrefix() + "tokens" }
 
 // Task is one human decision waiting for, or already given by, one assignee. | Task
 // 是一个审批人对某项工作的待处理或已处理决策。
@@ -188,7 +188,7 @@ type Task struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Task) TableName() string { return "yd_workflow_tasks" }
+func (Task) TableName() string { return TablePrefix() + "tasks" }
 
 // TaskCandidate is one normalised candidate assignment. It exists so an inbox query can use an
 // index instead of a leading-wildcard LIKE over a JSON column. | TaskCandidate 是一条规范化的
@@ -207,7 +207,7 @@ type TaskCandidate struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (TaskCandidate) TableName() string { return "yd_workflow_task_candidates" }
+func (TaskCandidate) TableName() string { return TablePrefix() + "task_candidates" }
 
 // Event is one append-only timeline entry. | Event 是一条追加式时间线记录。
 type Event struct {
@@ -237,7 +237,7 @@ type Event struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Event) TableName() string { return "yd_workflow_events" }
+func (Event) TableName() string { return TablePrefix() + "events" }
 
 // Comment is one approval note or system remark on an instance. | Comment 是实例上的一条审批意见或系统备注。
 type Comment struct {
@@ -262,7 +262,7 @@ type Comment struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Comment) TableName() string { return "yd_workflow_comments" }
+func (Comment) TableName() string { return TablePrefix() + "comments" }
 
 // Notification is one durable outbox row for one recipient. | Notification 是一条面向单个接收人的持久化发件箱记录。
 type Notification struct {
@@ -309,7 +309,7 @@ type Notification struct {
 }
 
 // TableName pins the table name. | TableName 固定表名。
-func (Notification) TableName() string { return "yd_workflow_notifications" }
+func (Notification) TableName() string { return TablePrefix() + "notifications" }
 
 // InstanceFilter selects one page of instances. | InstanceFilter 选择一页实例。
 type InstanceFilter struct {

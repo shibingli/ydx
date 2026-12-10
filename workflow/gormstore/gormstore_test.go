@@ -42,10 +42,10 @@ func TestMigrateIsIdempotentAndTenantFirst(t *testing.T) {
 		t.Fatalf("二次迁移失败: %v", err)
 	}
 	tables := []string{
-		"yd_workflow_definitions", "yd_workflow_versions", "yd_workflow_instances",
-		"yd_workflow_tokens", "yd_workflow_tasks", "yd_workflow_events",
-		"yd_workflow_tasks", "yd_workflow_task_candidates", "yd_workflow_comments", "yd_workflow_notifications", "yd_workflow_groups",
-		"yd_workflow_group_members",
+		"ydx_workflow_definitions", "ydx_workflow_versions", "ydx_workflow_instances",
+		"ydx_workflow_tokens", "ydx_workflow_tasks", "ydx_workflow_events",
+		"ydx_workflow_tasks", "ydx_workflow_task_candidates", "ydx_workflow_comments", "ydx_workflow_notifications", "ydx_workflow_groups",
+		"ydx_workflow_group_members",
 	}
 	for _, table := range tables {
 		if !db.Migrator().HasTable(table) {

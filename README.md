@@ -94,10 +94,10 @@ ydx 的组件实例默认**不共享 Go 内存状态**：同一个进程里创�
 | `cron` | 锁键 Namespace、Store 的命名空间、任务 ID | 锁键 `cron`；Store 默认 `cron` | `Options.Namespace` + `NewStore(client, namespace)`；同一集群保持一致，不同集群必须不同 |
 | `cron` 管理 API | 路由前缀 | 由调用方传入 | `Mount(r, prefix)` / `HTTPHandler(prefix)` |
 | `workflow` 调度器 | 共享 cron 实例、扫描任务 ID | 私有实例；`workflow-scan` | `WithCronScheduler`、`WithScanJobID`；共享实例勿配 `Store` |
-| `cache` | Redis 键前缀、Manager 内 namespace、事件 NodeID | `yd:cache:`；namespace 必填；NodeID 随机 | `cache.redis.prefix`、`Raw`/`New`、`WithNodeID` |
-| `captcha` | Redis KeyPrefix、store Prefix、策略键、HTTP 路由前缀 | `yd:captcha:` / 空 / `yd:captcha:policy` / `/captcha` | `Options.KeyPrefix`、各 redisstore `Prefix`、`NewPolicyProvider` 的 key、`HandlerOptions.Prefix` |
-| `realtime` | Redis ChannelPrefix、NodeID | `yd:rt:`；NodeID 由 nodeid 解析 | `RedisOptions.ChannelPrefix`、`Options.NodeID` |
-| `middleware/ratelimit` | RedisStore Prefix、规则 KeyPrefix | `yd:rl:`；规则前缀为空 | `RedisStoreOptions.Prefix`、`RateLimitOptions.KeyPrefix` |
+| `cache` | Redis 键前缀、Manager 内 namespace、事件 NodeID | `ydx:cache:`；namespace 必填；NodeID 随机 | `cache.redis.prefix`、`Raw`/`New`、`WithNodeID` |
+| `captcha` | Redis KeyPrefix、store Prefix、策略键、HTTP 路由前缀 | `ydx:captcha:` / 空 / `ydx:captcha:policy` / `/captcha` | `Options.KeyPrefix`、各 redisstore `Prefix`、`NewPolicyProvider` 的 key、`HandlerOptions.Prefix` |
+| `realtime` | Redis ChannelPrefix、NodeID | `ydx:rt:`；NodeID 由 nodeid 解析 | `RedisOptions.ChannelPrefix`、`Options.NodeID` |
+| `middleware/ratelimit` | RedisStore Prefix、规则 KeyPrefix | `ydx:rl:`；规则前缀为空 | `RedisStoreOptions.Prefix`、`RateLimitOptions.KeyPrefix` |
 | `redis` | Cache 键前缀 | 由调用方传入 | `Options.KeyPrefix` / `CacheOptions.Prefix` |
 | `asynq` | 队列名、Redis DB/实例 | `default` 队列；DB 0 | 不同应用使用不同队列名或独立 Redis DB；asynq 没有键前缀 |
 | `openapi` | 文档/查看器/资源路径 | `/openapi.json`、`/docs`、`/openapi/assets/` | `Options.Path` / `DocsPath` / `AssetsPath` |

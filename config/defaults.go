@@ -45,6 +45,8 @@ func Defaults(c *Config) {
 	v.SetDefault("db.maxidle", 10)
 	v.SetDefault("db.slow_threshold", "200ms")
 	v.SetDefault("db.prepare_stmt", true)
+	v.SetDefault("db.table_prefix", "ydx_")
+	v.SetDefault("db.index_prefix", "ydx_idx_")
 
 	// redis: single-node mode. | redis：单机模式。
 	v.SetDefault("redis.mode", "single")
@@ -65,7 +67,7 @@ func Defaults(c *Config) {
 
 	// cache: two-level cache defaults. A zero byte budget or shard count means "derive from | cache：二级缓存默认值。字节预算或分片数为零表示
 	// the runtime environment"; the GORM plugin is opt-in. | 「由运行时环境推导」；GORM 插件默认关闭。
-	v.SetDefault("cache.prefix", "yd:cache:")
+	v.SetDefault("cache.prefix", "ydx:cache:")
 	v.SetDefault("cache.lease", 30*time.Second)
 	v.SetDefault("cache.load_timeout", 30*time.Second)
 	v.SetDefault("cache.event_buffer", 256)

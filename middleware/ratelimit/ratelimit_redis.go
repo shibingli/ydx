@@ -11,7 +11,7 @@ import (
 )
 
 // defaultRedisKeyPrefix separates rate-limit keys from every other key in a shared Redis. | defaultRedisKeyPrefix 在共享 Redis 中把限流键与其它键隔开。
-const defaultRedisKeyPrefix = "yd:rl:"
+const defaultRedisKeyPrefix = "ydx:rl:"
 
 // redisKeyMaxLength is the longest derived key kept verbatim; longer keys are hashed. | redisKeyMaxLength 是原样保留的派生键最大长度；更长的键会被哈希。
 const redisKeyMaxLength = 200
@@ -86,8 +86,8 @@ return {allowed, math.floor(tokens), retry, reset}
 type RedisStoreOptions struct {
 	// Client is the Redis client shared by every replica. | Client 是各副本共享的 Redis 客户端。
 	Client redis.UniversalClient
-	// Prefix separates one rule's keys from another's; empty means "yd:rl:". | Prefix 把一条规则的键与
-	// 另一条隔开；为空表示 "yd:rl:"。
+	// Prefix separates one rule's keys from another's; empty means "ydx:rl:". | Prefix 把一条规则的键与
+	// 另一条隔开；为空表示 "ydx:rl:"。
 	Prefix string
 	// TTL pins the bucket key lifetime; zero derives it from rate and burst. | TTL 固定桶键生存时间；
 	// 零表示由速率与容量推导。

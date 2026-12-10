@@ -27,7 +27,7 @@ func TestWriteConfigAsUsesSecurePermissions(t *testing.T) {
 		Name:       "write-test",
 		ConfigDir:  dir,
 		ConfigName: "config",
-		EnvPrefix:  "YDCONFIGWRITETEST",
+		EnvPrefix:  "YDXCONFIGWRITETEST",
 		EnvFile:    filepath.Join(dir, "absent.env"),
 	})
 	if err != nil {
@@ -84,7 +84,7 @@ func TestWriteConfigAsPermissionsOnMemoryFS(t *testing.T) {
 		Name:       "write-test",
 		ConfigDir:  ".",
 		ConfigName: "config",
-		EnvPrefix:  "YDCONFIGWRITETEST",
+		EnvPrefix:  "YDXCONFIGWRITETEST",
 		EnvFile:    "absent.env",
 		FS:         mem,
 	})
@@ -115,7 +115,7 @@ func TestWriteConfigUsesLoadedPath(t *testing.T) {
 		Name:       "write-test",
 		ConfigDir:  dir,
 		ConfigName: "config",
-		EnvPrefix:  "YDCONFIGWRITETEST",
+		EnvPrefix:  "YDXCONFIGWRITETEST",
 		EnvFile:    filepath.Join(dir, "absent.env"),
 	})
 	if err != nil {

@@ -54,27 +54,27 @@ go test ./...
 go test -run '^$' -bench . -benchmem -benchtime=1s
 
 # 公平采样：每个实现独立进程、5 轮取中位数
-# 基准按实现分组，YD_BENCH_ONLY 只让匹配的实现运行。
+# 基准按实现分组，YDX_BENCH_ONLY 只让匹配的实现运行。
 for lib in emmansun; do
   for bench in 'BenchmarkSM3$' 'BenchmarkHMAC$' 'BenchmarkPBKDF2$' \
                'BenchmarkSM4GCM$' 'BenchmarkSM4CBC$' 'BenchmarkSM2$' 'BenchmarkSM2Encrypt$'; do
-    YD_BENCH_ONLY=$lib go test -run '^$' -bench "$bench" -benchmem -benchtime=1s -count=5
+    YDX_BENCH_ONLY=$lib go test -run '^$' -bench "$bench" -benchmem -benchtime=1s -count=5
   done
 done
 
 # 常密基线
 for bench in 'BenchmarkSM3$' 'BenchmarkHMAC$' 'BenchmarkPBKDF2$' 'BenchmarkSM4GCM$' 'BenchmarkSM2$'; do
-  YD_BENCH_ONLY=stdlib go test -run '^$' -bench "$bench" -benchmem -benchtime=1s -count=5
+  YDX_BENCH_ONLY=stdlib go test -run '^$' -bench "$bench" -benchmem -benchtime=1s -count=5
 done
 
 # 旧后端基线
 for bench in 'BenchmarkSM3Legacy$' 'BenchmarkHMACLegacy$' 'BenchmarkPBKDF2Legacy$' \
              'BenchmarkSM4GCMLegacy$' 'BenchmarkSM2Legacy$'; do
-  YD_BENCH_ONLY=tjfoc go test -run '^$' -bench "$bench" -benchmem -benchtime=1s -count=5
+  YDX_BENCH_ONLY=tjfoc go test -run '^$' -bench "$bench" -benchmem -benchtime=1s -count=5
 done
 ```
 
-`YD_BENCH_ONLY` 是本目录基准的进程内过滤器；设置后只有名称匹配的实现会运行。主表采用「每实现独立进程 + 5 轮中位数」，避免同进程顺序、CPU 频率与 GC 状态带来的偏差。`our` 与 `emmansun` 的 CBC 基准都优先使用底层密码自有的加速 CBC 模式，保证比较的是同一条最优路径。
+`YDX_BENCH_ONLY` 是本目录基准的进程内过滤器；设置后只有名称匹配的实现会运行。主表采用「每实现独立进程 + 5 轮中位数」，避免同进程顺序、CPU 频率与 GC 状态带来的偏差。`our` 与 `emmansun` 的 CBC 基准都优先使用底层密码自有的加速 CBC 模式，保证比较的是同一条最优路径。
 
 ## 测试平台
 

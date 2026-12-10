@@ -24,6 +24,10 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
   `bufpool`、`ws` 等旧前缀。
 - **主文件名 = 包名**：每个带实现代码的包必须有 `<package>.go`（如 `cache/cache.go`）。
   其余文件按职责命名，但不得用旧包前缀。
+- **框架默认前缀（强制）**：gorm 表 `ydx_`、派生索引 `ydx_idx_`；workflow 表
+  `ydx_workflow_`；环境变量 `YDX_`；缓存/Cookie/Redis 键 `ydx:`/`ydx_`。默认值不得回退为
+  `yd_`/`YD_`/`yd:`；调用方通过 `gorm.Options.TablePrefix`/`IndexPrefix`、
+  `workflow.SetTablePrefix` 或各模块 Options 覆盖，禁止在业务代码硬编码表名/索引名前缀。
 - **公开路径不含 `internal`**：共享设施放 `middleware/reqlog`，仓库守卫放 `repotest`。
 - **每个模块必须包含** `docs.go`、`go.mod`、`go.sum`。`docs.go` 给出包文档，并同时给出
   YD 路由与原生 `net/http`（或原生 Go）两种用法。

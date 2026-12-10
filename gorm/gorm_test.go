@@ -340,14 +340,14 @@ db:
 		t.Fatalf("写入内存配置文件失败: %v", err)
 	}
 
-	// EnvPrefix deliberately uses a test-only prefix, isolating the real YD_DB_* variables of the developer machine. | EnvPrefix 刻意使用测试专用前缀，隔离开发机上真实的 YD_DB_* 环境变量。
+	// EnvPrefix deliberately uses a test-only prefix, isolating the real YDX_DB_* variables of the developer machine. | EnvPrefix 刻意使用测试专用前缀，隔离开发机上真实的 YDX_DB_* 环境变量。
 	load := func(t *testing.T, fs afero.Fs) *config.Config {
 		t.Helper()
 		c, err := config.Load(config.Options{
 			Name:       "gormx",
 			ConfigDir:  ".",
 			ConfigName: "config",
-			EnvPrefix:  "YDGORMXTEST",
+			EnvPrefix:  "YDXGORMXTEST",
 			EnvFile:    "absent.env",
 			FS:         fs,
 		})
@@ -404,7 +404,7 @@ func TestCreateDatabaseSwitchFromConfig(t *testing.T) {
 			Name:       "gormx",
 			ConfigDir:  ".",
 			ConfigName: "config",
-			EnvPrefix:  "YDGORMXTEST",
+			EnvPrefix:  "YDXGORMXTEST",
 			EnvFile:    "absent.env",
 			FS:         mem,
 		})
@@ -433,9 +433,9 @@ func TestCreateDatabaseSwitchFromConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.env == "" {
 				// The key is wholly absent: clear any developer-machine variable that might exist. | 键完全缺席：清掉可能存在的开发机环境变量。
-				t.Setenv("YDGORMXTEST_DB_CREATE_DATABASE", "")
+				t.Setenv("YDXGORMXTEST_DB_CREATE_DATABASE", "")
 			} else {
-				t.Setenv("YDGORMXTEST_DB_CREATE_DATABASE", tc.env)
+				t.Setenv("YDXGORMXTEST_DB_CREATE_DATABASE", tc.env)
 			}
 			if got := gorm.OptionsFromConfig(load(t, tc.yaml)).CreateDatabase; got != tc.want {
 				t.Fatalf("CreateDatabase = %v，期望 %v", got, tc.want)

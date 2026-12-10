@@ -79,7 +79,7 @@ const (
 	// DefaultMaxMessageBytes bounds one message. | DefaultMaxMessageBytes 限制单条消息。
 	DefaultMaxMessageBytes = 1 << 20
 	// DefaultChannelPrefix namespaces Redis channels. | DefaultChannelPrefix 为 Redis 频道加命名空间。
-	DefaultChannelPrefix = "yd:rt:"
+	DefaultChannelPrefix = "ydx:rt:"
 	// maxTopicLen bounds a topic name. | maxTopicLen 限制主题名长度。
 	maxTopicLen = 128
 )
@@ -119,10 +119,10 @@ type Stats struct {
 // Options configures a Hub. | Options 配置 Hub。
 type Options struct {
 	// NodeID identifies this node in message ids. When empty, the hub reads the
-	// nodeid identity file (or YD_NODE_ID_FILE); without one it uses a random
+	// nodeid identity file (or YDX_NODE_ID_FILE); without one it uses a random
 	// per-process id. Multi-node deployments should pass a stable identity
 	// resolved by nodeid.Resolve. | NodeID 在消息 id 中标识本节点。为空时 Hub 读取 nodeid
-	// 身份文件（或 YD_NODE_ID_FILE）；没有文件时使用随机每进程 id。多机部署应传入由
+	// 身份文件（或 YDX_NODE_ID_FILE）；没有文件时使用随机每进程 id。多机部署应传入由
 	// nodeid.Resolve 解析出的稳定身份。
 	NodeID string
 	// QueueSize bounds each subscription queue; <=0 takes DefaultQueueSize. |

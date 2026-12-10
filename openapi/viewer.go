@@ -7,11 +7,11 @@ import (
 
 // Viewer template placeholders. | 查看器模板占位符。
 const (
-	viewerTitlePlaceholder  = "__YD_OPENAPI_TITLE__"
-	viewerDataPlaceholder   = "__YD_OPENAPI_DATA__"
-	viewerScriptPlaceholder = "__YD_VIEWER_SCRIPT__"
-	viewerCSSPlaceholder    = "__YD_VIEWER_CSS__"
-	viewerIconsPlaceholder  = "__YD_VIEWER_ICONS__"
+	viewerTitlePlaceholder  = "__YDX_OPENAPI_TITLE__"
+	viewerDataPlaceholder   = "__YDX_OPENAPI_DATA__"
+	viewerScriptPlaceholder = "__YDX_VIEWER_SCRIPT__"
+	viewerCSSPlaceholder    = "__YDX_VIEWER_CSS__"
+	viewerIconsPlaceholder  = "__YDX_VIEWER_ICONS__"
 )
 
 // renderViewer renders the self-contained viewer page. | renderViewer 渲染自包含的查看器页面。

@@ -389,13 +389,13 @@ func TestMiddlewareResolutionOrder(t *testing.T) {
 		lang    string
 		title   string
 	}{
-		{"query wins", "/?lang=zh-CN", browserHeaders, map[string]string{"yd_lang": "en"}, "zh-CN", "云开发"},
-		{"cookie beats header", "/", map[string]string{"Accept-Language": "en-US", "X-Lang": "ja"}, map[string]string{"yd_lang": "en"}, "en", "Yun Dev"},
+		{"query wins", "/?lang=zh-CN", browserHeaders, map[string]string{"ydx_lang": "en"}, "zh-CN", "云开发"},
+		{"cookie beats header", "/", map[string]string{"Accept-Language": "en-US", "X-Lang": "ja"}, map[string]string{"ydx_lang": "en"}, "en", "Yun Dev"},
 		{"header beats accept-language", "/", map[string]string{"Accept-Language": "en-US", "X-Lang": "ja"}, nil, "ja", "ユン開発"},
 		{"accept-language q order", "/", map[string]string{"Accept-Language": "zh-CN;q=0.9,en;q=0.5"}, nil, "zh-CN", "云开发"},
 		{"accept-language fallback", "/", map[string]string{"Accept-Language": "en-US,en;q=0.9"}, nil, "en", "Yun Dev"},
 		{"default language", "/", nil, nil, "en", "Yun Dev"},
-		{"empty query falls through", "/?lang=", browserHeaders, map[string]string{"yd_lang": "zh-CN"}, "zh-CN", "云开发"},
+		{"empty query falls through", "/?lang=", browserHeaders, map[string]string{"ydx_lang": "zh-CN"}, "zh-CN", "云开发"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -415,7 +415,7 @@ func TestMiddlewareResolutionOrder(t *testing.T) {
 	// Custom source names must replace the defaults, not add to them. | 自定义来源名必须替换默认名，而不是叠加。
 	t.Run("custom names", func(t *testing.T) {
 		custom := newRouter(Options{QueryParam: "l", CookieName: "lang2", HeaderName: "X-My-Lang"})
-		rec := doRequest(custom, "/?lang=zh-CN", map[string]string{"X-Lang": "zh-CN"}, map[string]string{"yd_lang": "zh-CN"})
+		rec := doRequest(custom, "/?lang=zh-CN", map[string]string{"X-Lang": "zh-CN"}, map[string]string{"ydx_lang": "zh-CN"})
 		if got, want := rec.Body.String(), "en|Yun Dev"; got != want {
 			t.Fatalf("默认来源名不应生效: body = %q, 期望 %q", got, want)
 		}

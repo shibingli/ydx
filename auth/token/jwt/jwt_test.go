@@ -48,7 +48,7 @@ var rfc7519KeyOctets = []byte{
 }
 
 // testSecret is the shared HMAC secret of these tests. | testSecret 是这些测试共用的 HMAC 密钥。
-var testSecret = []byte("yd-framework-jwt-test-secret-0123456789")
+var testSecret = []byte("ydx-framework-jwt-test-secret-0123456789")
 
 // fixedNow is the deterministic clock used by every time-dependent test. | fixedNow 是全部依赖时间的测试使用的确定性时钟。
 var fixedNow = time.Unix(1_700_000_000, 0).UTC()
@@ -622,7 +622,7 @@ func TestClaimsScanDoesNotAllocate(t *testing.T) {
 	raw := mustSign(t, map[string]any{
 		"iss": "yd",
 		"sub": "u-1",
-		"aud": []string{"yd-web", "yd-api"},
+		"aud": []string{"ydx-web", "ydx-api"},
 		"exp": int64(4102444800),
 		"nbf": int64(1),
 		"n":   int64(42),
@@ -632,7 +632,7 @@ func TestClaimsScanDoesNotAllocate(t *testing.T) {
 	opts := ParseOptions{
 		ValidAlgs:  []Alg{HS256},
 		Issuer:     "yd",
-		Audience:   "yd-api",
+		Audience:   "ydx-api",
 		RequireExp: true,
 		Now:        func() time.Time { return fixedNow },
 	}

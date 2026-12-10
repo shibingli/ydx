@@ -20,8 +20,8 @@ import (
 )
 
 const (
-	// DefaultEnvPrefix is the framework's conventional environment variable prefix; YD_DB_MAXCONN maps to db.maxconn. | DefaultEnvPrefix 是框架约定的环境变量前缀，YD_DB_MAXCONN 映射到 db.maxconn。
-	DefaultEnvPrefix = "YD"
+	// DefaultEnvPrefix is the framework's conventional environment variable prefix; YDX_DB_MAXCONN maps to db.maxconn. | DefaultEnvPrefix 是框架约定的环境变量前缀，YDX_DB_MAXCONN 映射到 db.maxconn。
+	DefaultEnvPrefix = "YDX"
 	// DefaultConfigName is the base name of the config file (without extension). | DefaultConfigName 是配置文件的基础名（不含扩展名）。
 	DefaultConfigName = "config"
 	// DefaultConfigDir is the default search directory for config files and .env. | DefaultConfigDir 是配置文件与 .env 的默认搜索目录。

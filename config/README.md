@@ -10,7 +10,7 @@
 | 包名 | `config` |
 | Go 版本 | 1.27.4 |
 | 许可证 | Apache-2.0 |
-| 默认前缀 | `YD`（`YD_DB_MAXCONN` → `db.maxconn`） |
+| 默认前缀 | `YDX`（`YDX_DB_MAXCONN` → `db.maxconn`）；旧 `YD_` 前缀不再读取 |
 
 ## 功能
 
@@ -84,7 +84,7 @@ port := fs.Int("port", 8080, "listen port")
 if err := cfg.BindFlags(fs, map[string]string{"port": "server.port"}); err != nil {
 	return err
 }
-// 未显式传 --port 时，8080 只进入默认层，环境变量 YD_SERVER_PORT 与配置文件仍然胜出。
+// 未显式传 --port 时，8080 只进入默认层，环境变量 YDX_SERVER_PORT 与配置文件仍然胜出。
 ```
 
 ## 应用场景

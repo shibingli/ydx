@@ -66,12 +66,12 @@ func benchData() ([]string, [][]byte) {
 	return keys, keyBytes
 }
 
-// benchSelected reports whether name passes YD_BENCH_ONLY. | benchSelected 判断 name 是否通过 YD_BENCH_ONLY。
+// benchSelected reports whether name passes YDX_BENCH_ONLY. | benchSelected 判断 name 是否通过 YDX_BENCH_ONLY。
 //
-// Set YD_BENCH_ONLY to a comma-separated list to run each implementation in its own | 把它设为逗号分隔的列表，可让每个实现独立进程运行，
+// Set YDX_BENCH_ONLY to a comma-separated list to run each implementation in its own | 把它设为逗号分隔的列表，可让每个实现独立进程运行，
 // process and remove same-process ordering and GC bias; empty selects everything. | 消除同进程顺序与 GC 偏差；空值表示全部选中。
 func benchSelected(name string) bool {
-	want := os.Getenv("YD_BENCH_ONLY")
+	want := os.Getenv("YDX_BENCH_ONLY")
 	if want == "" {
 		return true
 	}
@@ -454,9 +454,9 @@ func (l *lruCache) close()                   {}
 
 // impls is the comparison set. | impls 是对比集合。
 var impls = []impl{
-	{name: "yd-local-get", new: newYDLocal("get"), ttlCapable: true, capacityBound: true},
-	{name: "yd-local-getappend", new: newYDLocal("getappend"), ttlCapable: true, capacityBound: true},
-	{name: "yd-local-view", new: newYDLocal("view"), ttlCapable: true, capacityBound: true},
+	{name: "ydx-local-get", new: newYDLocal("get"), ttlCapable: true, capacityBound: true},
+	{name: "ydx-local-getappend", new: newYDLocal("getappend"), ttlCapable: true, capacityBound: true},
+	{name: "ydx-local-view", new: newYDLocal("view"), ttlCapable: true, capacityBound: true},
 	{name: "freecache-get", new: newFreeCache("get"), ttlCapable: true, capacityBound: true},
 	{name: "freecache-getfn", new: newFreeCache("getfn"), ttlCapable: true, capacityBound: true},
 	{name: "ristretto", new: newRistretto, ttlCapable: true, capacityBound: true},
@@ -471,7 +471,7 @@ var impls = []impl{
 // and FreeCache's two read modes share one Set path. | writeImpls 去重写基准：yd 的三种读模式
 // 共用一个 Set 路径，FreeCache 的两种读模式共用一个 Set 路径。
 var writeImpls = []impl{
-	{name: "yd-local", new: newYDLocal("get"), ttlCapable: true, capacityBound: true},
+	{name: "ydx-local", new: newYDLocal("get"), ttlCapable: true, capacityBound: true},
 	{name: "freecache", new: newFreeCache("get"), ttlCapable: true, capacityBound: true},
 	{name: "ristretto", new: newRistretto, ttlCapable: true, capacityBound: true},
 	{name: "theine", new: newTheine, ttlCapable: true, capacityBound: true},

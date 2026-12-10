@@ -20,7 +20,7 @@ func init() {
 		benchUnmarshaler{name: "stdlib-v2", fn: func(data []byte, v any) error { return stdjsonv2.Unmarshal(data, v) }},
 	)
 	extraCodecs = append(extraCodecs, frameworkCodec{
-		name:      "yd-jsonx-v2",
+		name:      "ydx-jsonx-v2",
 		marshal:   func(v any) ([]byte, error) { return jsonx.Marshal(v, jsonx.DefaultOptionsV2()) },
 		unmarshal: func(data []byte, v any) error { return jsonx.Unmarshal(data, v, jsonx.DefaultOptionsV2()) },
 	})

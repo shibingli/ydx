@@ -24,7 +24,7 @@
 
 优先级（高 → 低）：
 
-1. 显式配置 `node.id` / `YD_NODE_ID`；
+1. 显式配置 `node.id` / `YDX_NODE_ID`；
 2. 持久身份文件 `node.id_file`；
 3. 平台种子（machine-id、SMBIOS UUID、Windows MachineGuid、IOPlatformUUID），
    返回前先持久化；

@@ -9,9 +9,9 @@
 //     implementation with no cgo, and dm selects the Dameng DM8 dialect; | 依据 Options
 //     （通常来自 OptionsFromConfig）选择驱动并打开 *gorm.DB，支持 mysql / postgres /
 //     sqlite / dm（sqlite 为纯 Go 实现，无 cgo，dm 选择达梦 DM8 方言）；
-//   - apply the framework naming strategy: tables carry the yd_ prefix and derived
-//     index names use the yd_idx_ form (see naming.go); | 施加框架命名策略：表统一带
-//     yd_ 前缀，派生索引名统一取 yd_idx_ 形态（见 naming.go）；
+//   - apply the framework naming strategy: tables carry the ydx_ prefix and derived
+//     index names use the ydx_idx_ form (see naming.go); | 施加框架命名策略：表统一带
+//     ydx_ 前缀，派生索引名统一取 ydx_idx_ 形态（见 naming.go）；
 //   - translate pool options onto sql.DB and enable prepared-statement caching by
 //     default; | 把连接池参数落到 sql.DB，并按框架硬规则默认开启预编译语句缓存；
 //   - route GORM logs through log: slow queries use log.SlowQuery (no reflection,

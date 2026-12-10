@@ -183,7 +183,7 @@ func TestSelectorNoText(t *testing.T) {
 }
 
 func TestSelectorDTDEntity(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("DTD entities are a native-backend extension | DTD 实体是原生后端扩展")
 	}
 	doc := `<!DOCTYPE a [<!ENTITY e "hello">]><a><b>&e;</b></a>`
@@ -194,7 +194,7 @@ func TestSelectorDTDEntity(t *testing.T) {
 }
 
 func TestSelectorUTF16(t *testing.T) {
-	if Backend() != "yd-native" {
+	if Backend() != "ydx-native" {
 		t.Skip("automatic UTF-16 BOM detection is a native-backend extension | UTF-16 BOM 自动检测是原生后端扩展")
 	}
 	utf8Doc := `<a><b>hi</b></a>`

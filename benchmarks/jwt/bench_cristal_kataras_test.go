@@ -15,10 +15,10 @@ import (
 	ydxjwt "github.com/shibingli/ydx/auth/token/jwt"
 )
 
-// benchCompareSelected reports whether name passes the YD_BENCH_ONLY filter. | benchCompareSelected
-// 判断 name 是否通过 YD_BENCH_ONLY 过滤器。
+// benchCompareSelected reports whether name passes the YDX_BENCH_ONLY filter. | benchCompareSelected
+// 判断 name 是否通过 YDX_BENCH_ONLY 过滤器。
 func benchCompareSelected(name string) bool {
-	want := os.Getenv("YD_BENCH_ONLY")
+	want := os.Getenv("YDX_BENCH_ONLY")
 	if want == "" {
 		return true
 	}
@@ -54,7 +54,7 @@ func cristalHS(now time.Time) (*cristal.Builder, cristal.Verifier, cristal.Regis
 	}
 	claims := cristal.RegisteredClaims{
 		Subject:   "user-42",
-		Issuer:    "yd-bench",
+		Issuer:    "ydx-bench",
 		Audience:  cristal.Audience{"api"},
 		ExpiresAt: cristal.NewNumericDate(now.Add(time.Hour)),
 		IssuedAt:  cristal.NewNumericDate(now),
@@ -76,7 +76,7 @@ func cristalES(now time.Time, priv *ecdsa.PrivateKey) (*cristal.Builder, cristal
 	}
 	claims := cristal.RegisteredClaims{
 		Subject:   "user-42",
-		Issuer:    "yd-bench",
+		Issuer:    "ydx-bench",
 		Audience:  cristal.Audience{"api"},
 		ExpiresAt: cristal.NewNumericDate(now.Add(time.Hour)),
 		IssuedAt:  cristal.NewNumericDate(now),
@@ -132,7 +132,7 @@ func BenchmarkParseCristal(b *testing.B) {
 			if err := cristal.ParseClaims([]byte(hsToken), verifier, &claims); err != nil {
 				b.Fatalf("ParseClaims: %v", err)
 			}
-			if claims.ExpiresAt == nil || !claims.IsValidAt(now) || !claims.IsIssuer("yd-bench") || !claims.IsForAudience("api") {
+			if claims.ExpiresAt == nil || !claims.IsValidAt(now) || !claims.IsIssuer("ydx-bench") || !claims.IsForAudience("api") {
 				b.Fatal("claim validation failed | 声明校验失败")
 			}
 		}
@@ -148,7 +148,7 @@ func BenchmarkParseCristal(b *testing.B) {
 			if err := cristal.ParseClaims([]byte(esToken), verifier, &claims); err != nil {
 				b.Fatalf("ParseClaims: %v", err)
 			}
-			if claims.ExpiresAt == nil || !claims.IsValidAt(now) || !claims.IsIssuer("yd-bench") || !claims.IsForAudience("api") {
+			if claims.ExpiresAt == nil || !claims.IsValidAt(now) || !claims.IsIssuer("ydx-bench") || !claims.IsForAudience("api") {
 				b.Fatal("claim validation failed | 声明校验失败")
 			}
 		}
@@ -195,7 +195,7 @@ func katarasSign(tb testing.TB, key any, alg kjwt.Alg) []byte {
 	tb.Helper()
 	token, err := kjwt.Sign(alg, key, katarasClaims{Subject: "user-42", ID: "7f3c1a9e-42"},
 		kjwt.MaxAge(time.Hour),
-		kjwt.Claims{Issuer: "yd-bench", Audience: kjwt.Audience{"api"}})
+		kjwt.Claims{Issuer: "ydx-bench", Audience: kjwt.Audience{"api"}})
 	if err != nil {
 		tb.Fatalf("kataras Sign: %v", err)
 	}
@@ -207,7 +207,7 @@ func katarasSign(tb testing.TB, key any, alg kjwt.Alg) []byte {
 func katarasVerify(tb testing.TB, key any, alg kjwt.Alg, token []byte) {
 	tb.Helper()
 	verified, err := kjwt.Verify(alg, key, token,
-		kjwt.Expected{Issuer: "yd-bench", Audience: kjwt.Audience{"api"}},
+		kjwt.Expected{Issuer: "ydx-bench", Audience: kjwt.Audience{"api"}},
 		kjwt.RequireExpiry)
 	if err != nil {
 		tb.Fatalf("kataras Verify: %v", err)
@@ -275,7 +275,7 @@ func BenchmarkParseParallelKataras(b *testing.B) {
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
 			verified, err := kjwt.Verify(kjwt.HS256, benchKey, token,
-				kjwt.Expected{Issuer: "yd-bench", Audience: kjwt.Audience{"api"}},
+				kjwt.Expected{Issuer: "ydx-bench", Audience: kjwt.Audience{"api"}},
 				kjwt.RequireExpiry)
 			if err != nil {
 				b.Fatalf("kataras Verify: %v", err)

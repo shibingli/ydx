@@ -37,7 +37,7 @@ const (
 	// DefaultRiskRejectScore is the risk score at which a correct answer is still rejected. | DefaultRiskRejectScore 是即使答案正确也会拒绝的风险分。
 	DefaultRiskRejectScore = 90
 	// DefaultKeyPrefix separates captcha keys in a shared Redis. | DefaultKeyPrefix 在共享 Redis 中隔离验证码键。
-	DefaultKeyPrefix = "yd:captcha:"
+	DefaultKeyPrefix = "ydx:captcha:"
 )
 
 // PoWMode selects when proof of work is required. | PoWMode 选择何时要求工作量证明。

@@ -31,7 +31,7 @@ cloudwego-base64x。
 
 **Marshal**
 
-| 记录数 | stdlib | go-json | sonic-std | jsoniter-compat | **yd-jsonx（native）** |
+| 记录数 | stdlib | go-json | sonic-std | jsoniter-compat | **ydx-jsonx（native）** |
 |---|---:|---:|---:|---:|---:|
 | 1 | 470 | 132 | 319 | 215 | **121** |
 | 100 | 36,201 | 12,023 | 20,261 | 20,038 | **9,533** |
@@ -39,7 +39,7 @@ cloudwego-base64x。
 
 **Unmarshal**
 
-| 记录数 | stdlib | go-json | sonic-std | jsoniter-compat | **yd-jsonx（native）** |
+| 记录数 | stdlib | go-json | sonic-std | jsoniter-compat | **ydx-jsonx（native）** |
 |---|---:|---:|---:|---:|---:|
 | 1 | 831 | **286** | 442 | 449 | 317 |
 | 100 | 74,650 | 22,638 | 36,922 | 49,184 | **19,154** |
@@ -53,7 +53,7 @@ cloudwego-base64x。
 | go-json | **163,873 / 2** | **218,123** / 1,005 |
 | sonic-std | 211,937 / 1,003 | 683,786 / 7,013 |
 | jsoniter-compat | 211,876 / 1,002 | 458,355 / 11,344 |
-| **yd-jsonx（native）** | 172,065 / **2** | 195,462 / 1,004 |
+| **ydx-jsonx（native）** | 172,065 / **2** | 195,462 / 1,004 |
 
 单核结论：
 
@@ -67,7 +67,7 @@ cloudwego-base64x。
 
 **Encode**
 
-| 载荷 | stdlib | cloudwego/base64x | cristalhq/base64 | **yd-b64x（native）** |
+| 载荷 | stdlib | cloudwego/base64x | cristalhq/base64 | **ydx-b64x（native）** |
 |---|---:|---:|---:|---:|
 | 32 B | 14.48 ns | 7.59 ns | 9.77 ns | **5.68 ns** |
 | 1 KiB | 2.34 | 23.0 | 5.13 | **41.5** |
@@ -76,7 +76,7 @@ cloudwego-base64x。
 
 **Decode**
 
-| 载荷 | stdlib | cloudwego/base64x | cristalhq/base64 | **yd-b64x（native）** |
+| 载荷 | stdlib | cloudwego/base64x | cristalhq/base64 | **ydx-b64x（native）** |
 |---|---:|---:|---:|---:|
 | 32 B | 20.35 ns | 11.87 ns | 12.63 ns | **10.51 ns** |
 | 1 KiB | 2.23 | 16.9 | 3.73 | **23.2** |
@@ -96,7 +96,7 @@ v0.1.9 的全向量内核处理：编码用两个 12 字节 XMM 头部加一个 
 
 **Marshal**
 
-| GOMAXPROCS | stdlib | go-json | sonic-std | jsoniter-compat | **yd-jsonx** |
+| GOMAXPROCS | stdlib | go-json | sonic-std | jsoniter-compat | **ydx-jsonx** |
 |---|---:|---:|---:|---:|---:|
 | 1 | 532 | 1,361 | 851 | 807 | **1,750** |
 | 2 | 1,010 | 2,570 | 1,643 | 1,526 | **3,343** |
@@ -107,7 +107,7 @@ v0.1.9 的全向量内核处理：编码用两个 12 字节 XMM 头部加一个 
 
 **Unmarshal**
 
-| GOMAXPROCS | stdlib | go-json | sonic-std | jsoniter-compat | **yd-jsonx** |
+| GOMAXPROCS | stdlib | go-json | sonic-std | jsoniter-compat | **ydx-jsonx** |
 |---|---:|---:|---:|---:|---:|
 | 1 | 218 | 773 | 447 | 337 | **851** |
 | 2 | 422 | 1,391 | 822 | 618 | **1,593** |
@@ -121,9 +121,9 @@ v0.1.9 的全向量内核处理：编码用两个 12 字节 XMM 头部加一个 
 | 操作 | 实现 | 平均 CPU | 峰值 RSS |
 |---|---|---:|---:|
 | Marshal | go-json | 1,604% | 169.2 MiB |
-| Marshal | **yd-jsonx** | **1,447%** | **83.6 MiB** |
+| Marshal | **ydx-jsonx** | **1,447%** | **83.6 MiB** |
 | Unmarshal | go-json | 2,421% | 119.0 MiB |
-| Unmarshal | **yd-jsonx** | **1,748%** | **71.0 MiB** |
+| Unmarshal | **ydx-jsonx** | **1,748%** | **71.0 MiB** |
 
 多核结论：
 
@@ -138,7 +138,7 @@ v0.1.9 的全向量内核处理：编码用两个 12 字节 XMM 头部加一个 
 
 **Encode**
 
-| GOMAXPROCS | stdlib | cloudwego/base64x | cristalhq/base64 | **yd-b64x** |
+| GOMAXPROCS | stdlib | cloudwego/base64x | cristalhq/base64 | **ydx-b64x** |
 |---|---:|---:|---:|---:|
 | 1 | 2.19 | 25.5 | 5.05 | **54.4** |
 | 2 | 4.37 | 50.7 | 10.1 | **107.8** |
@@ -149,7 +149,7 @@ v0.1.9 的全向量内核处理：编码用两个 12 字节 XMM 头部加一个 
 
 **Decode**
 
-| GOMAXPROCS | stdlib | cloudwego/base64x | cristalhq/base64 | **yd-b64x** |
+| GOMAXPROCS | stdlib | cloudwego/base64x | cristalhq/base64 | **ydx-b64x** |
 |---|---:|---:|---:|---:|
 | 1 | 2.29 | 20.3 | 3.74 | **26.8** |
 | 2 | 4.56 | 40.4 | 7.45 | **53.4** |
@@ -163,9 +163,9 @@ v0.1.9 的全向量内核处理：编码用两个 12 字节 XMM 头部加一个 
 | 操作 | 实现 | 平均 CPU | 峰值 RSS |
 |---|---|---:|---:|
 | Encode | cloudwego/base64x | 3,154% | 49.4 MiB |
-| Encode | **yd-b64x** | 3,157% | 50.7 MiB |
+| Encode | **ydx-b64x** | 3,157% | 50.7 MiB |
 | Decode | cloudwego/base64x | 3,154% | 42.7 MiB |
-| Decode | **yd-b64x** | 3,157% | **41.7 MiB** |
+| Decode | **ydx-b64x** | 3,157% | **41.7 MiB** |
 
 并发调用结论：yd 在 1–32 核的所有档位均领先；16 核达到 **623.9/341.1 GB/s**
 （相对单核 11.5×/12.7×），32 核编码 633.9 GB/s、解码 366.5 GB/s。编码在 16 核后基本
