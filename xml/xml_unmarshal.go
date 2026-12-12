@@ -1,10 +1,11 @@
 package xml
 
 import (
+	"bytes"
 	"encoding"
 	"reflect"
 	"strconv"
-	"strings"
+	"unsafe"
 
 	"github.com/shibingli/ydx/errs"
 )
@@ -125,13 +126,14 @@ func (d *Decoder) unmarshal(val reflect.Value, start *StartElement) error {
 		return errs.Detail(ErrLimit, "exceeded max depth | 超过最大深度")
 	}
 	if start == nil {
+		var ev event
 		for {
-			tok, err := d.Token()
-			if err != nil {
+			if err := d.nextEvent(&ev); err != nil {
 				return err
 			}
-			if t, ok := tok.(StartElement); ok {
-				start = &t
+			if ev.kind == evStart {
+				st := StartElement{Name: ev.name, Attr: ev.attrs}
+				start = &st
 				break
 			}
 		}
@@ -306,21 +308,22 @@ func (d *Decoder) unmarshal(val reflect.Value, start *StartElement) error {
 
 Loop:
 	for {
-		tok, err := d.Token()
-		if err != nil {
+		var ev event
+		if err := d.nextEvent(&ev); err != nil {
 			return err
 		}
-		switch t := tok.(type) {
-		case StartElement:
+		switch ev.kind {
+		case evStart:
+			st := StartElement{Name: ev.name, Attr: ev.attrs}
 			consumed := false
 			if sv.IsValid() {
-				consumed, err = d.unmarshalPath(tinfo, sv, nil, &t)
+				consumed, err = d.unmarshalPath(tinfo, sv, nil, &st)
 				if err != nil {
 					return err
 				}
 				if !consumed && saveAny.IsValid() {
 					consumed = true
-					if err := d.unmarshal(saveAny, &t); err != nil {
+					if err := d.unmarshal(saveAny, &st); err != nil {
 						return err
 					}
 				}
@@ -331,20 +334,20 @@ Loop:
 				}
 			}
 
-		case EndElement:
+		case evEnd:
 			if saveXML.IsValid() {
 				saveXMLData = d.endInnerCapture(saveXMLMark, d.tokenStartOffset())
 			}
 			break Loop
 
-		case CharData:
+		case evText:
 			if saveData.IsValid() {
-				data = append(data, t...)
+				data = append(data, ev.data...)
 			}
 
-		case Comment:
+		case evComment:
 			if saveComment.IsValid() {
-				comment = append(comment, t...)
+				comment = append(comment, ev.data...)
 			}
 		}
 	}
@@ -390,6 +393,19 @@ Loop:
 	return nil
 }
 
+// trimmedStringView returns a temporary string view of src with surrounding whitespace removed.
+// The view aliases src and is only passed to strconv, which does not retain it; this avoids one
+// allocation per numeric or boolean field or attribute. |
+// trimmedStringView 返回 src 去掉首尾空白后的临时字符串视图。该视图别名 src，只传给 strconv，
+// strconv 不会保留它；因此每个数值或布尔字段/属性少一次分配。
+func trimmedStringView(src []byte) string {
+	b := bytes.TrimSpace(src)
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
 func copyValue(dst reflect.Value, src []byte) (err error) {
 	dst0 := dst
 	if dst.Kind() == reflect.Pointer {
@@ -406,7 +422,7 @@ func copyValue(dst reflect.Value, src []byte) (err error) {
 			dst.SetInt(0)
 			return nil
 		}
-		itmp, err := strconv.ParseInt(strings.TrimSpace(string(src)), 10, dst.Type().Bits())
+		itmp, err := strconv.ParseInt(trimmedStringView(src), 10, dst.Type().Bits())
 		if err != nil {
 			return errs.Wrap(err, ErrTypeMismatch)
 		}
@@ -416,7 +432,7 @@ func copyValue(dst reflect.Value, src []byte) (err error) {
 			dst.SetUint(0)
 			return nil
 		}
-		utmp, err := strconv.ParseUint(strings.TrimSpace(string(src)), 10, dst.Type().Bits())
+		utmp, err := strconv.ParseUint(trimmedStringView(src), 10, dst.Type().Bits())
 		if err != nil {
 			return errs.Wrap(err, ErrTypeMismatch)
 		}
@@ -426,7 +442,7 @@ func copyValue(dst reflect.Value, src []byte) (err error) {
 			dst.SetFloat(0)
 			return nil
 		}
-		ftmp, err := strconv.ParseFloat(strings.TrimSpace(string(src)), dst.Type().Bits())
+		ftmp, err := strconv.ParseFloat(trimmedStringView(src), dst.Type().Bits())
 		if err != nil {
 			return errs.Wrap(err, ErrTypeMismatch)
 		}
@@ -436,7 +452,7 @@ func copyValue(dst reflect.Value, src []byte) (err error) {
 			dst.SetBool(false)
 			return nil
 		}
-		value, err := strconv.ParseBool(strings.TrimSpace(string(src)))
+		value, err := strconv.ParseBool(trimmedStringView(src))
 		if err != nil {
 			return errs.Wrap(err, ErrTypeMismatch)
 		}
