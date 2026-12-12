@@ -1,4 +1,4 @@
-github.com/shibingli/ydx/buffpool v0.1.6 h1:f6EmcJUBcPvp5Ip/Vs5plnd5A+InTTMKSHQ0CEMt6qY=
-github.com/shibingli/ydx/buffpool v0.1.6/go.mod h1:gDfq71KMonwawV+mw65UZhVfqgGh3e7ssgQdoJzuwNg=
+github.com/shibingli/ydx/buffpool v0.1.7 h1:gYaBsHbuCv8/l0tE7f8i68htPwIYbow8q96v2VPSxCk=
+github.com/shibingli/ydx/buffpool v0.1.7/go.mod h1:Ac9mxoRFefMClWt/DXXh877bGB5C8Jt2A5kOwlYrijc=
 github.com/valyala/bytebufferpool v1.0.0 h1:GqA5TC/0021Y/b9FG4Oi9Mr3q7XYx6KllzawFIhcdPw=
 github.com/valyala/bytebufferpool v1.0.0/go.mod h1:6bBcMArwyJ5K/AmCkWv1jt77kVWyCJ6HpOuEn7z0Csc=

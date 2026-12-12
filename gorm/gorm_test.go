@@ -359,10 +359,13 @@ db:
 
 	got := gorm.OptionsFromConfig(load(t, mem))
 	want := gorm.Options{
-		Driver:        "postgres",
-		DSN:           "postgres://user:pw@127.0.0.1:5432/yd?sslmode=disable",
-		MaxOpenConns:  42,
-		MaxIdleConns:  7,
+		Driver:       "postgres",
+		DSN:          "postgres://user:pw@127.0.0.1:5432/yd?sslmode=disable",
+		MaxOpenConns: 42,
+		MaxIdleConns: 7,
+		// The config default layer supplies the framework table and index prefixes. | 配置默认值层提供框架表前缀与索引前缀。
+		TablePrefix:   "ydx_",
+		IndexPrefix:   "ydx_idx_",
 		SlowThreshold: 350 * time.Millisecond,
 		PrepareStmt:   true,
 		// prepare_stmt appears in the configuration (and the default layer also

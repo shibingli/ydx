@@ -3,7 +3,7 @@ module github.com/shibingli/ydx/afs
 go 1.27.5
 
 require (
-	github.com/shibingli/ydx/errs v0.1.6
+	github.com/shibingli/ydx/errs v0.1.7
 	github.com/spf13/afero v1.15.0
 )
 

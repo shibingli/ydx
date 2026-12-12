@@ -11,10 +11,10 @@ github.com/panjf2000/ants/v2 v2.12.1 h1:BWvU2wHpyXWxhhNXsGB6JXLCNbshyLd1QxvoAmZn
 github.com/panjf2000/ants/v2 v2.12.1/go.mod h1:tSQuaNQ6r6NRhPt+IZVUevvDyFMTs+eS4ztZc52uJTY=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/shibingli/ydx/errs v0.1.6 h1:cFpsRCMMRVOHBNPCLwwih5pxedJWKutfN+03Uh4/LrQ=
-github.com/shibingli/ydx/errs v0.1.6/go.mod h1:UkzIWBtT3x0FbFm4q0iqBuidwUDcwmfoEB7yoVkrDEE=
-github.com/shibingli/ydx/pool v0.1.3 h1:BcX/PGdJM8rR0b7/lRTir1+pfuwRsywjT2bxCoQ4Ctw=
-github.com/shibingli/ydx/pool v0.1.3/go.mod h1:Z/llTroNtUt79kGWw1bdIkGIaLQc+Uljw/phKtkdcsI=
+github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda3/M=
+github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=
+github.com/shibingli/ydx/pool v0.1.4 h1:SFlAUHmCdziF8wWWO09ZI6AoYnZrpOzVFKgGk3WT+b0=
+github.com/shibingli/ydx/pool v0.1.4/go.mod h1:Euz6fbblTlfnpGNSca4HKhnQSxt7yBxUdpSw4K4k7SI=
 github.com/sourcegraph/conc v0.3.0 h1:OQTbbt6P72L20UqAkXXuLOj79LfEanQ+YQFNpLA9ySo=
 github.com/sourcegraph/conc v0.3.0/go.mod h1:Sdozi7LEKbFPqYX2/J+iBAM6HpqSLTASQIKqDmF7Mt0=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=

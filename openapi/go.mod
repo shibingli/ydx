@@ -3,16 +3,16 @@ module github.com/shibingli/ydx/openapi
 go 1.27.5
 
 require (
-	github.com/shibingli/ydx/afs v0.1.8
-	github.com/shibingli/ydx/errs v0.1.6
-	github.com/shibingli/ydx/json v0.1.22
-	github.com/shibingli/ydx/log v0.1.15
-	github.com/shibingli/ydx/sysinfo v0.1.7
+	github.com/shibingli/ydx/afs v0.1.9
+	github.com/shibingli/ydx/errs v0.1.7
+	github.com/shibingli/ydx/json v0.2.1
+	github.com/shibingli/ydx/log v0.1.16
+	github.com/shibingli/ydx/sysinfo v0.1.8
 	github.com/spf13/afero v1.15.0
 	go.yaml.in/yaml/v3 v3.0.6
 )
 
 require (
-	github.com/shibingli/ydx/base64 v0.1.17 // indirect
+	github.com/shibingli/ydx/base64 v0.2.1 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )

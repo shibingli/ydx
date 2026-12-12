@@ -1,4 +1,4 @@
 github.com/klauspost/compress v1.20.4 h1:dD0v/bvxtjCBqQu6sx1TNWkalEY5lNTIe+HY9w8TeNI=
 github.com/klauspost/compress v1.20.4/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-github.com/shibingli/ydx/errs v0.1.6 h1:cFpsRCMMRVOHBNPCLwwih5pxedJWKutfN+03Uh4/LrQ=
-github.com/shibingli/ydx/errs v0.1.6/go.mod h1:UkzIWBtT3x0FbFm4q0iqBuidwUDcwmfoEB7yoVkrDEE=
+github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda3/M=
+github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=

@@ -2,4 +2,4 @@ module github.com/shibingli/ydx/pool
 
 go 1.27.5
 
-require github.com/shibingli/ydx/errs v0.1.6
+require github.com/shibingli/ydx/errs v0.1.7
