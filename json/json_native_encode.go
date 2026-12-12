@@ -849,6 +849,10 @@ func buildStructEncoder(t reflect.Type) encodeFunc {
 			entry.keyLen = uint8(len(key))
 			copy(entry.key[:], key)
 			entry.k = *tt
+			// The generic time path shares entry.k but caches b/n; invalidate it so a later
+			// generic lookup cannot return stale bytes for this time. | 通用时间路径共享 entry.k，
+			// 但缓存的是 b/n；此处使其失效，避免后续通用路径为该时间返回过期字节。
+			entry.n = 0
 			return nil
 		}
 	}

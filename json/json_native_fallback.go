@@ -143,9 +143,12 @@ func (e *encoder) checkFallbackValueNames(raw []byte, names map[string]struct{})
 	return nil
 }
 
-// decodeFallbackMap decodes one unknown object member into an embedded map fallback. |
-// decodeFallbackMap 把一个未知对象成员解码进嵌入 map 回退。
-func (d *decoder) decodeFallbackMap(fb *fieldInfo, v reflect.Value, key string) error {
+// decodeFallbackMap decodes one unknown object member into an embedded map fallback. The caller
+// supplies reusable element and string-key scratch values; SetMapIndex copies both, so the same
+// pair may serve every unknown member. | decodeFallbackMap 把一个未知对象成员解码进嵌入 map 回退。
+// 调用方提供可复用的元素与字符串键暂存值；SetMapIndex 会复制两者，因此同一对暂存值可服务所有
+// 未知成员。
+func (d *decoder) decodeFallbackMap(fb *fieldInfo, v reflect.Value, key string, elem, mapKey reflect.Value) error {
 	fv, ok, err := fieldByIndexAlloc(v, fb.index)
 	if err != nil {
 		return err
@@ -156,12 +159,15 @@ func (d *decoder) decodeFallbackMap(fb *fieldInfo, v reflect.Value, key string) 
 	if fv.IsNil() {
 		fv.Set(reflect.MakeMap(fb.typ))
 	}
-	elem := reflect.New(fb.typ.Elem()).Elem()
+	// A failed value decode returns before SetMapIndex, so the fallback never receives a partial
+	// member; SetZero drops references from the previous member. | 值解码失败会在 SetMapIndex 之前
+	// 返回，回退不会收到部分成员；SetZero 释放上一成员留下的引用。
+	elem.SetZero()
 	d.skipSpace()
 	if err := d.value(elem); err != nil {
 		return err
 	}
-	mapKey := reflect.New(fb.typ.Key()).Elem()
+	mapKey.SetZero()
 	mapKey.SetString(key)
 	fv.SetMapIndex(mapKey, elem)
 	return nil

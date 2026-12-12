@@ -9,6 +9,7 @@ import (
 	stdjson "encoding/json"
 	"encoding/json/jsontext"
 	stdjsonv2 "encoding/json/v2"
+	"errors"
 	"reflect"
 	"strings"
 	"sync"
@@ -250,7 +251,18 @@ func Unmarshal(in []byte, out any, opts ...Options) error {
 			return unmarshalV2(in, out, cfg)
 		}
 	}
-	return unmarshalV1(in, out)
+	err := unmarshalV1(in, out)
+	if err != nil {
+		// An invalid destination is a usage error, not a JSON classification error; preserve
+		// its standard type and ErrTypeMismatch chain exactly. | 非法目标属于用法错误，不是 JSON
+		// 归类错误；原样保留其标准类型与 ErrTypeMismatch 链。
+		var iue *stdjson.InvalidUnmarshalError
+		if errors.As(err, &iue) {
+			return err
+		}
+		return wrapDecodeError(in, out, err)
+	}
+	return nil
 }
 
 // unmarshalV1 is the v1 semantics path. | unmarshalV1 是 v1 语义路径。
@@ -279,10 +291,10 @@ func unmarshalV1(data []byte, v any) error {
 		d.arena = nil
 	}
 	decoderPool.Put(d)
-	// Classify the backend error so errors.Is(ErrSyntax/ErrTypeMismatch) behaves identically on
-	// every backend; the native path used to return it raw. | 对后端错误归类，使
-	// errors.Is(ErrSyntax/ErrTypeMismatch) 在各后端行为一致；原生路径过去直接返回原始错误。
-	return wrapDecodeError(data, v, err)
+	// Return the backend error raw; Unmarshal classifies it only on the failure path, so the
+	// success path never contains a call into the adaptive error machinery. |
+	// 原样返回后端错误；Unmarshal 只在失败路径上归类，因此成功路径不包含对自适应错误逻辑的调用。
+	return err
 }
 
 // unmarshal decodes one top-level value into rv. | unmarshal 把一个顶层值解码进 rv。
@@ -1152,6 +1164,11 @@ func buildStructDecoder(t reflect.Type) decodeFunc {
 		var seenLarge []bool
 		var unknown map[string]struct{}
 		var fbMembers []byte
+		// The embedded map fallback reuses one element and one key scratch value across all
+		// unknown members; they are created on the first unknown member so structs without one pay
+		// nothing. | 嵌入 map 回退在所有未知成员间复用同一个元素与键暂存值；两者在首个未知成员
+		// 时才创建，因此没有未知成员的结构体不承担分配。
+		var fbElem, fbKey reflect.Value
 		if strict && len(fields) > 64 {
 			seenLarge = make([]bool, len(fields))
 		}
@@ -1204,7 +1221,11 @@ func buildStructDecoder(t reflect.Type) decodeFunc {
 			if !ok {
 				switch {
 				case fallback != nil && fallback.typ.Kind() == reflect.Map && fallback.typ.Key().Kind() == reflect.String:
-					if err := d.decodeFallbackMap(fallback, v, key); err != nil {
+					if !fbElem.IsValid() {
+						fbElem = reflect.New(fallback.typ.Elem()).Elem()
+						fbKey = reflect.New(fallback.typ.Key()).Elem()
+					}
+					if err := d.decodeFallbackMap(fallback, v, key, fbElem, fbKey); err != nil {
 						return err
 					}
 				case fallback != nil:

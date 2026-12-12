@@ -11,25 +11,34 @@ import (
 	"encoding/json/jsontext"
 )
 
-// semanticErrorMirror mirrors the leading fields of json.SemanticError so the unexported action
-// field, which selects the error wording, can be set. The exported fields are copied through the
-// real type; only the action string needs this view. | semanticErrorMirror 镜像
-// json.SemanticError 的前导字段，用于设置决定文案的未导出 action。导出字段仍通过真实类型写入，
-// 只有 action 需要这个视图。
-type semanticErrorMirror struct {
-	GoType      reflect.Type
-	Err         error
-	action      string
-	JSONPointer jsontext.Pointer
-	JSONValue   jsontext.Value
-	ByteOffset  int64
-	JSONKind    jsontext.Kind
-}
+// semanticActionField is the unexported action field of json.SemanticError, located by name at
+// startup so a change in the standard library's field order cannot make an unsafe mirror write
+// into an unrelated field (which previously corrupted JSONPointer and could make Error or fmt
+// read an enormous string). A future toolchain that renames or retypes the field leaves it zero,
+// which only selects the generic "handle" wording instead of corrupting the error value. |
+// semanticActionField 是 json.SemanticError 的未导出 action 字段，启动时按名字定位；标准库调整
+// 字段顺序时，不安全的镜像写入不会再落到无关字段上（此前会破坏 JSONPointer，使 Error 或 fmt
+// 读取超大字符串）。若未来工具链重命名或改变字段类型，该字段保持零值，只会退回通用 "handle"
+// 文案，而不会破坏错误值。
+var semanticActionField = func() reflect.StructField {
+	f, ok := reflect.TypeOf(stdjsonv2.SemanticError{}).FieldByName("action")
+	if !ok || f.Type.Kind() != reflect.String {
+		return reflect.StructField{}
+	}
+	return f
+}()
 
-// setSemanticAction sets the unexported action field of a SemanticError. |
-// setSemanticAction 设置 SemanticError 的未导出 action 字段。
+// setSemanticAction sets the unexported action field of a SemanticError. It runs only on error
+// construction, so the reflective write does not affect the success path. |
+// setSemanticAction 设置 SemanticError 的未导出 action 字段。它只在错误构造时执行，因此反射写入
+// 不影响成功路径。
 func setSemanticAction(se *stdjsonv2.SemanticError, action string) {
-	(*semanticErrorMirror)(unsafe.Pointer(se)).action = action
+	if semanticActionField.Name == "" {
+		return
+	}
+	field := reflect.NewAt(semanticActionField.Type,
+		unsafe.Add(unsafe.Pointer(se), semanticActionField.Offset)).Elem()
+	field.SetString(action)
 }
 
 // newMarshalSemanticError builds a v2 marshal error of the standard library's type. |

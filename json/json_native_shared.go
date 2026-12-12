@@ -381,9 +381,9 @@ func isQuotableKind(k reflect.Kind) bool {
 
 // parseJSONTag splits a json struct tag into its member name and the remaining options,
 // matching the encoding/json implemented by this Go toolchain: the name ends before ',',
-// '\'', '"', '\\' or '`', and only a comma starts the option list. Names may contain spaces,
-// punctuation, CJK text and emoji; an empty name falls back to the Go field name. |
-// parseJSONTag 按当前 Go 工具链的 encoding/json 拆分 json 结构体标签：名称在 ','、'\''、'"'、
+// the single quote, '"', '\\' or '`', and only a comma starts the option list. Names may contain
+// spaces, punctuation, CJK text and emoji; an empty name falls back to the Go field name. |
+// parseJSONTag 按当前 Go 工具链的 encoding/json 拆分 json 结构体标签：名称在 ','、单引号、'"'、
 // '\\' 或 '`' 之前结束，只有逗号开始选项列表。名称可以包含空格、标点、CJK 文本与表情符号；
 // 名称为空时回退到 Go 字段名。
 func parseJSONTag(tag string) (name, opts string) {

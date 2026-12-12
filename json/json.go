@@ -38,27 +38,6 @@ func Prewarm(samples ...any) {
 	prewarm(samples...)
 }
 
-// wrapDecodeError performs a one-time cross-backend classification of the parse error returned by a backend on the error path: | wrapDecodeError 在错误路径上对后端返回的解析错误做一次跨后端归类：
-// when the input is not valid JSON it is wrapped as ErrSyntax, otherwise as ErrTypeMismatch. | 输入不是合法 JSON 时包装为 ErrSyntax，否则包装为 ErrTypeMismatch。
-//
-// The classification is based on the shared Valid re-check (performed only on the error path, so normal-path performance is unaffected), | 归类依据是共享的 Valid 复检（仅在出错时执行，不影响正常路径性能），因此不依赖
-// so it depends on no backend-private error type. Both errors are annotated with errs.Wrap, leaving the original backend error intact in the error chain. | 任何后端私有错误类型。两个错误均以 errs.Wrap 注解，原始后端错误保持不变地保留在错误链中。
-//
-// On the error path only, the native backend also recovers the standard library's *SyntaxError
-// or *UnmarshalTypeError form, so errors.As keeps working with the encoding/json error types
-// documented by this package; the target value is not touched again on success. | 仅在错误路径上，
-// 自研后端还会取得标准库的 *SyntaxError 或 *UnmarshalTypeError 形态，使 errors.As 与本包文档所列的
-// encoding/json 错误类型保持兼容；成功路径不会再次触碰目标值。
-func wrapDecodeError(data []byte, v any, err error) error {
-	if err == nil {
-		return nil
-	}
-	if !Valid(data) {
-		return errs.Wrap(standardSyntaxError(data, err), ErrSyntax)
-	}
-	return errs.Wrap(standardTypeError(data, v, err), ErrTypeMismatch)
-}
-
 // standardSyntaxError returns err when it already carries a standard *SyntaxError, otherwise
 // re-validates data with encoding/json to obtain the same error type, message and offset. |
 // standardSyntaxError 在 err 已携带标准 *SyntaxError 时原样返回，否则用 encoding/json 重新校验
@@ -86,8 +65,8 @@ func standardTypeError(data []byte, v any, err error) error {
 	if t == nil || t.Kind() != reflect.Pointer {
 		return err
 	}
-	if probeErr := probeStdUnmarshal(data, t.Elem()); probeErr != nil {
-		return probeErr
+	if probe := probeStdUnmarshal(data, t.Elem()); probe.outcome == stdProbeValidType {
+		return probe.err
 	}
 	return err
 }
@@ -122,23 +101,4 @@ func standardMarshalError(v any, err error) (out error) {
 		}
 	}
 	return err
-}
-
-// probeStdUnmarshal decodes data into a fresh value of type t and returns the error only when it
-// is a standard library type error; any other outcome keeps the caller's original error. |
-// probeStdUnmarshal 把 data 解码进 t 类型的新值，仅当结果是标准库类型错误时返回该错误；其他结果
-// 都保留调用方原有的错误。
-func probeStdUnmarshal(data []byte, t reflect.Type) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = nil
-		}
-	}()
-	if e := stdjson.Unmarshal(data, reflect.New(t).Interface()); e != nil {
-		var ute *stdjson.UnmarshalTypeError
-		if errors.As(e, &ute) {
-			return e
-		}
-	}
-	return nil
 }

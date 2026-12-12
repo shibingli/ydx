@@ -810,6 +810,16 @@ func buildMapDecoder(t reflect.Type) decodeFunc {
 			d.pos++
 			return nil
 		}
+		// One element and one key scratch value serve every member. SetMapIndex copies both, so
+		// reusing them is safe; SetZero before each member drops references left by pointer, map,
+		// slice and interface elements and restores absent-field zeroing for struct elements. |
+		// 一个元素与一个键的暂存值服务所有成员。SetMapIndex 会复制两者，因此复用是安全的；每个成员
+		// 解码前 SetZero 会释放指针、map、切片与接口元素留下的引用，并为结构体元素恢复缺省字段清零。
+		elemValue := reflect.New(t.Elem()).Elem()
+		// The key scratch value is created only after a member value decodes successfully, so a
+		// first-member error allocates no more than the baseline. | 键暂存值只在成员值成功解码后
+		// 创建，因此首个成员出错时不会比基线多分配。
+		var mapKey reflect.Value
 		var seen map[string]struct{}
 		if d.strictDuplicates() {
 			seen = make(map[string]struct{}, 4)
@@ -834,7 +844,7 @@ func buildMapDecoder(t reflect.Type) decodeFunc {
 				return syntaxErr("expected ':' after object key | 对象键之后期望 ':'")
 			}
 			d.pos++
-			elemValue := reflect.New(t.Elem()).Elem()
+			elemValue.SetZero()
 			d.skipSpace()
 			if d.pos >= len(d.data) {
 				return syntaxErr("unexpected end of object | 对象意外结束")
@@ -848,7 +858,11 @@ func buildMapDecoder(t reflect.Type) decodeFunc {
 			if derr != nil {
 				return derr
 			}
-			mapKey := reflect.New(keyType).Elem()
+			if !mapKey.IsValid() {
+				mapKey = reflect.New(keyType).Elem()
+			} else {
+				mapKey.SetZero()
+			}
 			if err := setKey(key, mapKey); err != nil {
 				return err
 			}

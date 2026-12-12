@@ -434,10 +434,13 @@ var shortFloatGrid = [7]float64{1, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6}
 // appendShortFloat formats a float64 with one to six decimal places when the decimal value both
 // rounds back to f and is the nearest decimal with that many fractional digits; otherwise it
 // reports !ok and the caller falls back to strconv. Trailing fractional zeros are trimmed so the
-// result is the same shortest form encoding/json produces. |
+// result is the same shortest form encoding/json produces. One- and two-digit fractions take a
+// dedicated path that skips the generic scale arithmetic; every acceptance rule (integral product,
+// round trip, ulp uniqueness) is the same one the generic loop applies at those precisions. |
 // appendShortFloat 在十进制值既能反解析回 f、又是该小数位数下最接近的十进制值时，用 1-6 位小数
 // 格式化 float64；否则返回 !ok，由调用方回退到 strconv。小数尾零会被去掉，使结果与 encoding/json
-// 生成的最短形式一致。
+// 生成的最短形式一致。一位与两位小数走专用路径，省去通用缩放运算；其接受规则（积为整数、反解析、
+// ulp 唯一性）与通用循环在对应精度上的判定完全相同。
 func appendShortFloat(buf []byte, f float64) ([]byte, bool) {
 	abs := math.Abs(f)
 	if abs < 1e-6 || abs >= 1e15 {
@@ -447,8 +450,71 @@ func appendShortFloat(buf []byte, f float64) ([]byte, bool) {
 	if neg {
 		f = -f
 	}
-	scale := 1.0
-	for prec := 1; prec <= 6; prec++ {
+
+	// One fractional digit. This mirrors prec=1 below: an integral f*10 that divides back to f and
+	// whose one-decimal candidate is closer than the neighbouring decimal. A zero fraction means f
+	// is integral, which prec=1 rejects outright. |
+	// 一位小数。对应下方的 prec=1：f*10 为整数、除以 10 能还原 f，且一位小数候选比相邻十进制更近。
+	// 小数部分为零说明 f 是整数，prec=1 会直接拒绝。
+	g := f * 10
+	if g > 1<<53 {
+		return buf, false
+	}
+	n := int64(g)
+	if float64(n) == g && float64(n)/10 == f {
+		if n%10 == 0 {
+			return buf, false
+		}
+		if math.Float64frombits(math.Float64bits(f)+1)-f < shortFloatGrid[1] {
+			if neg {
+				buf = append(buf, '-')
+			}
+			buf = appendIntFast(buf, n/10)
+			return append(buf, '.', byte('0'+n%10)), true
+		}
+	}
+
+	// Two fractional digits. A trailing zero would be trimmed to a one-digit candidate, which is
+	// exactly what the generic loop does at prec=2, so that shape is handled here with the q=1 ulp
+	// rule; an all-zero fraction is rejected like prec=2 rejects it. |
+	// 两位小数。尾零会被裁剪成一位候选，通用循环在 prec=2 正是这样处理的，因此这里套用 q=1 的 ulp
+	// 规则；小数部分全零时与 prec=2 一样直接拒绝。
+	g = f * 100
+	if g > 1<<53 {
+		return buf, false
+	}
+	n = int64(g)
+	if float64(n) == g && float64(n)/100 == f {
+		frac := n % 100
+		switch {
+		case frac == 0:
+			return buf, false
+		case frac%10 == 0:
+			if math.Float64frombits(math.Float64bits(f)+1)-f < shortFloatGrid[1] {
+				if neg {
+					buf = append(buf, '-')
+				}
+				buf = appendIntFast(buf, n/100)
+				return append(buf, '.', byte('0'+frac/10)), true
+			}
+		default:
+			if math.Float64frombits(math.Float64bits(f)+1)-f < shortFloatGrid[2] {
+				if neg {
+					buf = append(buf, '-')
+				}
+				buf = appendIntFast(buf, n/100)
+				d := dec2[frac]
+				return append(buf, '.', byte(d), byte(d>>8)), true
+			}
+		}
+	}
+
+	// Candidates with three to six fractional digits remain; precisions one and two were fully
+	// decided above, so the generic loop resumes at prec=3 after the two multiplications it would
+	// have performed for those precisions. | 剩下的是三到六位小数候选；一位与两位精度已在上方完全
+	// 判定，通用循环从 prec=3 继续，scale 已完成该精度之前的两轮乘十。
+	scale := 100.0
+	for prec := 3; prec <= 6; prec++ {
 		scale *= 10
 		g := f * scale
 		if g > 1<<53 {
@@ -648,6 +714,11 @@ func appendTimeValue(buf []byte, e *encoder, tt *time.Time) ([]byte, error) {
 		copy(entry.b[:], formatted)
 		entry.n = uint8(len(formatted))
 		entry.k = *tt
+		// The fast struct-field path shares entry.k but caches a different payload (full/key).
+		// Invalidate it so a later fast-path lookup cannot return stale bytes for this time. |
+		// 快速结构体字段路径共享 entry.k，但缓存的是另一份载荷（full/key）。此处使其失效，
+		// 避免后续快速路径为该时间返回过期字节。
+		entry.fullLen = 0
 	}
 	return buf, nil
 }

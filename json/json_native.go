@@ -9,6 +9,7 @@ import (
 	stdjsonv2 "encoding/json/v2"
 	"io"
 	"reflect"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -162,18 +163,32 @@ func Marshal(in any, opts ...Options) ([]byte, error) {
 func marshalMode(v any, cfg *v2Config) ([]byte, error) {
 	rv := reflect.ValueOf(v)
 	// A struct passed by value sits behind a non-addressable reflect.Value, which used to send
-	// the whole encoding through the reflective fallback. Copy it into an addressable value and
-	// hand the pointer-based fast encoder that copy. Do not read the interface data word: Go
-	// stores pointer-free word-sized types directly in that word, so treating it as a pointer
-	// dereferences the value's bits (crash or arbitrary read). | 以值传递的结构体在
-	// reflect.Value 中不可寻址，过去整段编码走反射回退。这里复制到可寻址值后把指针交给快速
-	// 编码器。不得读取接口数据字：Go 会把无指针的字大小类型直接存放在数据字中，把它当指针会
-	// 解引用数值位（崩溃或任意读）。
+	// the whole encoding through the reflective fallback. Hand the pointer-based fast encoder
+	// storage that is valid for the whole call: for structs larger than one pointer word the
+	// interface data word is the address of the boxed copy, so no extra copy is needed; smaller
+	// values may store their bits (or a pointer to a constant table) directly in that word, so
+	// they still get an addressable copy. Reading the data word of a word-sized struct would
+	// treat the value's bits as a pointer (crash or arbitrary read). | 以值传递的结构体在
+	// reflect.Value 中不可寻址，过去整段编码走反射回退。这里把在整个调用期间有效的存储交给快速
+	// 编码器：大于一个指针字的结构体在接口数据字中必然是装箱副本的地址，因此无需再复制；更小的
+	// 值可能把自身的比特（或常量表指针）直接存放在数据字中，仍使用可寻址副本。读取字大小结构体
+	// 的数据字会把数值位当指针（崩溃或任意读）。
 	if rv.IsValid() && rv.Kind() == reflect.Struct && !rv.CanAddr() {
 		if info := fastStructFor(rv.Type()); info != nil && fastStructAllowed(cfg) {
-			pv := reflect.New(rv.Type())
-			pv.Elem().Set(rv)
-			base := pv.UnsafePointer()
+			var base unsafe.Pointer
+			if rv.Type().Size() > unsafe.Sizeof(uintptr(0)) {
+				// The runtime boxes every struct that does not fit in one pointer word, and the
+				// data word addresses that box. Keep the interface (and through it the box)
+				// reachable until the encoding call returns. | 运行时会把所有无法放入一个指针字
+				// 的结构体装箱，数据字指向该装箱副本。保持接口（及其装箱值）可达，直到编码调用
+				// 返回。
+				base = (*emptyInterface)(unsafe.Pointer(&v)).data
+				defer runtime.KeepAlive(v)
+			} else {
+				pv := reflect.New(rv.Type())
+				pv.Elem().Set(rv)
+				base = pv.UnsafePointer()
+			}
 			e := getEncoderMode(cfg)
 			if info.encBuf != nil {
 				buf, err := info.encBuf(e, e.buf, base)
