@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/json
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/base64 v0.1.17

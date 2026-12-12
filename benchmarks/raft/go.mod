@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/raft
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/hashicorp/raft v1.8.0

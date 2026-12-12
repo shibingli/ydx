@@ -7,7 +7,7 @@
 |---|---|
 | 模块路径 | `github.com/shibingli/ydx/repotest` |
 | 包名 | `repotest` |
-| Go 版本 | 1.27.4 |
+| Go 版本 | 1.27.5 |
 | 许可证 | Apache-2.0 |
 
 ## 功能

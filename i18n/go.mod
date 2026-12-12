@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/i18n
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/afs v0.1.8

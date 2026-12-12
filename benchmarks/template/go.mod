@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/template
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/CloudyKit/jet/v6 v6.3.3

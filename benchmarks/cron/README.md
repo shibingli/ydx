@@ -171,7 +171,7 @@ GOWORK=off go test -run TestNextAgreesWithRobfig ./...
 ```bash
 workdir=$(mktemp -d)
 cat > "$workdir/go.work" <<EOF
-go 1.27.4
+go 1.27.5
 use (
 	$(pwd)/../..
 	$(pwd)

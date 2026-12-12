@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/jwt
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/cristalhq/jwt/v5 v5.4.0

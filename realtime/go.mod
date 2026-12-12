@@ -1,14 +1,14 @@
 module github.com/shibingli/ydx/realtime
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/redis/go-redis/v9 v9.23.0
 	github.com/shibingli/ydx/afs v0.1.8
-	github.com/shibingli/ydx/config v0.1.12
+	github.com/shibingli/ydx/config v0.2.0
 	github.com/shibingli/ydx/errs v0.1.6
-	github.com/shibingli/ydx/nodeid v0.1.8
+	github.com/shibingli/ydx/nodeid v0.2.0
 	github.com/shibingli/ydx/sse v0.1.15
 	github.com/shibingli/ydx/websocket v0.1.20
 	github.com/shibingli/ydx/webtransport v0.1.3

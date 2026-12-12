@@ -8,7 +8,7 @@
 |---|---|
 | 模块路径 | `github.com/shibingli/ydx/middleware/accesslog` |
 | 包名 | `accesslog` |
-| Go 版本 | 1.27.4 |
+| Go 版本 | 1.27.5 |
 | 许可证 | Apache-2.0 |
 
 ## 功能

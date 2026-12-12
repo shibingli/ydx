@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/guomi
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/emmansun/gmsm v0.45.2

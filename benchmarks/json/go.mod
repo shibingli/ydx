@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/json
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/bytedance/sonic v1.15.4

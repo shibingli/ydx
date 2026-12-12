@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/middleware/cors
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/middleware/reqlog v0.1.18

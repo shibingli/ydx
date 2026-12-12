@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/workflow
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/glebarez/sqlite v1.11.0

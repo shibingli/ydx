@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/wal/cronbackup
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/cron v0.1.9

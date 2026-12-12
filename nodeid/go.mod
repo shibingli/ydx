@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/nodeid
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/config v0.1.12

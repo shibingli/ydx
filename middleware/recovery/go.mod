@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/middleware/recovery
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/json v0.1.22

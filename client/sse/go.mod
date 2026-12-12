@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/client/sse
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/client v0.1.15

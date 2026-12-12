@@ -46,7 +46,7 @@ GOWORK=off go test -bench '^BenchmarkGET_ShortConn/ydx$' \
 
 - OS：Windows 11 Pro for Workstations 10.0.28000
 - CPU：Intel Core i9-10980HK
-- Go：1.27.4 windows/amd64
+- Go：1.27.5 windows/amd64
 - 客户端库版本见 `go.mod`（当前 `client v0.1.13`）
 
 ## 结果（client v0.1.13）

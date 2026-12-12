@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/rdma
 
-go 1.27.4
+go 1.27.5
 
 require github.com/shibingli/ydx/rdma v0.1.9
 

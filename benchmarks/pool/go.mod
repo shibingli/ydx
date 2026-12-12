@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/pool
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/alitto/pond/v2 v2.7.3

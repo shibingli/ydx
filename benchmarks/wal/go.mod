@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/wal
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/rosedblabs/wal v1.3.8

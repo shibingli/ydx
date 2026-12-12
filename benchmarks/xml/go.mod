@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/xml
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/antchfx/xmlquery v1.4.4

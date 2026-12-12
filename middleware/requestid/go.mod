@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/middleware/requestid
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/shibingli/ydx/regexpx v0.1.14

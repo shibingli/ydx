@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/benchmarks/base64
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/cloudwego/base64x v0.1.7

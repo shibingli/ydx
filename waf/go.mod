@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/waf
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/corazawaf/libinjection-go v0.3.5

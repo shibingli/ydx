@@ -12,7 +12,7 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
 | 源码仓库 | https://github.com/shibingli/ydx |
 | 开源协议 | Apache-2.0（见 `LICENSE`） |
 | 主仓 | https://github.com/shibingli/yd |
-| Go 版本 | 1.27.4（每个模块 `go 1.27.4`） |
+| Go 版本 | 1.27.5（每个模块 `go 1.27.5`） |
 
 ## 2. 仓库结构与命名（强制）
 
@@ -175,18 +175,41 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
 
 ## 6. 测试与基准（强制）
 
+### 协作执行约束（Windows，强制）
+
+Windows 上的调试、运行、构建、测试与脚本一律使用 PowerShell 7.x（`pwsh.exe`），禁止 Git Bash/MSYS/Cygwin/WSL bash；脚本必须显式设置 UTF-8（`[Console]::OutputEncoding`、`$OutputEncoding`、`$PSDefaultParameterValues['*:Encoding']='utf8NoBOM'`），文本读写显式 `utf8`/`utf8NoBOM`，并做中文往返校验；不得依赖 ANSI/UTF-16 默认编码或把 MSYS 路径传给 Go/外部工具。
+
+所有 `.ps1` 脚本必须在顶部包含以下 UTF-8 前置设置：
+
+```powershell
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$PSDefaultParameterValues['*:Encoding'] = 'utf8NoBOM'
+```
+
 - TDD：先写失败测试，再写最小实现；复制迁移的既有组件以原测试为验收。
 - 文件名与被测文件同名加 `_test.go`；涉及并发必须 `-race` 通过。
 - Windows 上没有 gcc 时用 `CGO_ENABLED=1 CC=clang go test ./... -race`；不得因未指定
   编译器就宣称 `-race` 不可用。
 - 每个模块单独验证：
 
+```powershell
+# Windows（PowerShell 7.x）
+$env:GOWORK = 'off'
+go build ./...
+go vet ./...
+$env:CGO_ENABLED = '1'; $env:CC = 'clang'
+go test ./... -race
+```
+
 ```bash
+# POSIX（Linux / macOS / CI）
 GOWORK=off go build ./... && GOWORK=off go vet ./...
 GOWORK=off CGO_ENABLED=1 CC=clang go test ./... -race
 ```
 
-- 全仓验证：`scripts/test-all.sh` / `scripts/test-all.ps1`。
+- 全仓验证：Windows 使用 PowerShell 7.x（`pwsh ./scripts/test-all.ps1`）；POSIX 使用
+  `./scripts/test-all.sh`。
 - CI 分层：`ci.yml` 是发布主线，在 Linux 上并行运行产品模块的 `go vet` / `go test`
   并对基准模块做编译检查；`ci-extra.yml` 异步运行 Windows/macOS 测试、六目标交叉编译、
   基准测试与手动 arm64，不阻塞主线。
@@ -231,7 +254,23 @@ Co-Authored-By: Eric Shi <shibingli@sina.com>
 
 ## 10. 常用命令
 
+```powershell
+# Windows（PowerShell 7.x；禁止 Git Bash/MSYS/Cygwin/WSL bash）
+$env:GOWORK = 'off'
+
+# 单个模块
+go build ./...; go vet ./...
+go test ./... -race
+
+# 仓库守卫
+Push-Location repotest; go test ./...; Pop-Location
+
+# 全模块
+pwsh ./scripts/test-all.ps1
+```
+
 ```bash
+# POSIX（Linux / macOS / CI）
 # 单个模块
 GOWORK=off go build ./... && GOWORK=off go vet ./...
 GOWORK=off go test ./... -race
@@ -240,6 +279,5 @@ GOWORK=off go test ./... -race
 cd repotest && GOWORK=off go test ./...
 
 # 全模块
-./scripts/test-all.sh          # POSIX
-pwsh ./scripts/test-all.ps1    # Windows
+./scripts/test-all.sh
 ```

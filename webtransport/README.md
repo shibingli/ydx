@@ -9,7 +9,7 @@ WebTransport 会话。
 |---|---|
 | 模块路径 | `github.com/shibingli/ydx/webtransport` |
 | 包名 | `webtransport` |
-| Go 版本 | 1.27.4 |
+| Go 版本 | 1.27.5 |
 | 许可证 | Apache-2.0 |
 | 默认消息上限 | 1 MiB（`DefaultMaxMessageSize`） |
 

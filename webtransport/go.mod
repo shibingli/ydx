@@ -1,6 +1,6 @@
 module github.com/shibingli/ydx/webtransport
 
-go 1.27.4
+go 1.27.5
 
 require (
 	// quic-go v0.65.0 changes http3.HTTPStreamer.HTTPStream to return (*Stream, error);

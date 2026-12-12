@@ -40,25 +40,44 @@
 
 任何修改都必须以如下闭环收尾，**最多 3 轮**；3 轮未收敛则停止并输出诊断报告，不得继续盲改。
 
-```bash
-# 1. 受影响模块编译
-cd <module>
-GOWORK=off go build ./...
+### 协作执行约束（Windows，强制）
 
-# 2. 静态检查
-GOWORK=off go vet ./...
+Windows 上的调试、运行、构建、测试与脚本一律使用 PowerShell 7.x（`pwsh.exe`），禁止 Git Bash/MSYS/Cygwin/WSL bash；脚本必须显式设置 UTF-8（`[Console]::OutputEncoding`、`$OutputEncoding`、`$PSDefaultParameterValues['*:Encoding']='utf8NoBOM'`），文本读写显式 `utf8`/`utf8NoBOM`，并做中文往返校验；不得依赖 ANSI/UTF-16 默认编码或把 MSYS 路径传给 Go/外部工具。
 
-# 3. 单元测试（竞态检测）
-GOWORK=off CGO_ENABLED=1 CC=clang go test ./... -race
-# Windows 上没有 gcc 时用 clang；不得因未指定 CC 就跳过 -race。
+所有 `.ps1` 脚本必须在顶部包含以下 UTF-8 前置设置：
 
-# 4. 仓库守卫
-cd repotest && GOWORK=off go test ./...
-
-# 5. 全模块（发布前必须）
-./scripts/test-all.sh          # POSIX
-pwsh ./scripts/test-all.ps1    # Windows
+```powershell
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$PSDefaultParameterValues['*:Encoding'] = 'utf8NoBOM'
 ```
+
+```powershell
+# Windows（PowerShell 7.x；在仓库根目录执行，禁止 Git Bash/MSYS/Cygwin/WSL bash）
+$env:GOWORK = 'off'
+
+Push-Location <module>
+go build ./...
+go vet ./...
+$env:CGO_ENABLED = '1'; $env:CC = 'clang'; go test ./... -race
+Pop-Location
+
+Push-Location repotest
+go test ./...
+Pop-Location
+
+pwsh ./scripts/test-all.ps1
+```
+
+```bash
+# POSIX（Linux / macOS / CI；在仓库根目录执行）
+( cd <module> && GOWORK=off go build ./... && GOWORK=off go vet ./... )
+( cd <module> && GOWORK=off CGO_ENABLED=1 CC=clang go test ./... -race )
+( cd repotest && GOWORK=off go test ./... )
+./scripts/test-all.sh
+```
+
+Windows 上没有 gcc 时用 clang；不得因未指定 CC 就跳过 `-race`。
 
 自愈规则：
 
@@ -96,7 +115,7 @@ pwsh ./scripts/test-all.ps1    # Windows
 5. 为每个模块打子目录标签：`<module>/vX.Y.Z`（如 `errs/v0.1.0`）。
 6. 推送 `main` 与全部标签：
 
-```bash
+```
 git push origin main
 git push origin --tags
 ```

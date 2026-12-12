@@ -8,7 +8,7 @@
 |---|---|
 | 模块路径 | `github.com/shibingli/ydx/config` |
 | 包名 | `config` |
-| Go 版本 | 1.27.4 |
+| Go 版本 | 1.27.5 |
 | 许可证 | Apache-2.0 |
 | 默认前缀 | `YDX`（`YDX_DB_MAXCONN` → `db.maxconn`）；旧 `YD_` 前缀不再读取 |
 
