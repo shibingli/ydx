@@ -1,10 +1,10 @@
 github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
 github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
-github.com/shibingli/ydx/base64 v0.2.1 h1:c6au7CscykItXkyZQ1H3xK27S9+pJPqqkBfty7qulyU=
-github.com/shibingli/ydx/base64 v0.2.1/go.mod h1:41MsnD8zAm8hGme8Eht3zfxX1P2wqqg6EPBI/fa57c4=
+github.com/shibingli/ydx/base64 v0.3.0 h1:LSSxBMTnNbIFIAohKo+VcTwYWQyEqSJUdwAhjM0cl0I=
+github.com/shibingli/ydx/base64 v0.3.0/go.mod h1:Rg47G8shCfBMKAlSRaxM6xib6hDwQn0gujeGYtYDTxY=
 github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda3/M=
 github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=
-github.com/shibingli/ydx/json v0.2.1 h1:V9v2qtQ7W7nXosXtXNE1qRybd8PVKH3aVpybSaG83N4=
-github.com/shibingli/ydx/json v0.2.1/go.mod h1:RZMRBkYKKsvnnLL+A+qDe4gyEIl8V4DFEt0ag2tJKGo=
+github.com/shibingli/ydx/json v0.3.1 h1:xV9PzpvliK1MNcCVkspbN+VLmExzutiC9ZHIbbjSozY=
+github.com/shibingli/ydx/json v0.3.1/go.mod h1:v1Js6cJeFqDxcnakT9cV5ibd88q7VVudqs+17WZcZ54=
 github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WLqz8By8=
 github.com/shibingli/ydx/sysinfo v0.1.8/go.mod h1:C7Kf+u1Gn82t6+x2CGUOw94qTcxdiruQb0viOdBKas4=

@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/hashicorp/raft v1.8.0
 	github.com/lni/dragonboat/v4 v4.0.0-20250723143628-076c7f6497dc
-	github.com/shibingli/ydx/raft v0.1.23
+	github.com/shibingli/ydx/raft v0.1.24
 	go.etcd.io/raft/v3 v3.7.0
 	google.golang.org/protobuf v1.36.12
 )
@@ -50,15 +50,15 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/rogpeppe/go-internal v1.8.1 // indirect
 	github.com/sean-/seed v0.0.0-20170313163322-e2103e2c3529 // indirect
-	github.com/shibingli/ydx/base64 v0.2.1 // indirect
+	github.com/shibingli/ydx/base64 v0.3.0 // indirect
 	github.com/shibingli/ydx/buffpool v0.1.7 // indirect
 	github.com/shibingli/ydx/errs v0.1.7 // indirect
-	github.com/shibingli/ydx/guomi v0.1.6 // indirect
-	github.com/shibingli/ydx/json v0.2.1 // indirect
-	github.com/shibingli/ydx/log v0.1.16 // indirect
-	github.com/shibingli/ydx/rdma v0.1.12 // indirect
+	github.com/shibingli/ydx/guomi v0.1.7 // indirect
+	github.com/shibingli/ydx/json v0.3.1 // indirect
+	github.com/shibingli/ydx/log v0.1.17 // indirect
+	github.com/shibingli/ydx/rdma v0.1.13 // indirect
 	github.com/shibingli/ydx/sysinfo v0.1.8 // indirect
-	github.com/shibingli/ydx/wal v0.3.9 // indirect
+	github.com/shibingli/ydx/wal v0.3.10 // indirect
 	github.com/valyala/fastrand v1.1.0 // indirect
 	github.com/valyala/histogram v1.2.0 // indirect
 	golang.org/x/crypto v0.58.0 // indirect

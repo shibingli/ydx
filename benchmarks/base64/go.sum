@@ -11,8 +11,8 @@ github.com/klauspost/cpuid/v2 v2.2.9 h1:66ze0taIn2H33fBvCkXuv9BmCwDfafmiIVpKV9kK
 github.com/klauspost/cpuid/v2 v2.2.9/go.mod h1:rqkxqrZ1EhYM9G+hXH7YdowN5R5RGN6NK4QwQ3WMXF8=
 github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
 github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
-github.com/shibingli/ydx/base64 v0.2.1 h1:c6au7CscykItXkyZQ1H3xK27S9+pJPqqkBfty7qulyU=
-github.com/shibingli/ydx/base64 v0.2.1/go.mod h1:41MsnD8zAm8hGme8Eht3zfxX1P2wqqg6EPBI/fa57c4=
+github.com/shibingli/ydx/base64 v0.3.0 h1:LSSxBMTnNbIFIAohKo+VcTwYWQyEqSJUdwAhjM0cl0I=
+github.com/shibingli/ydx/base64 v0.3.0/go.mod h1:Rg47G8shCfBMKAlSRaxM6xib6hDwQn0gujeGYtYDTxY=
 github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda3/M=
 github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=
 github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WLqz8By8=

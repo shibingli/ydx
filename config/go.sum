@@ -16,8 +16,8 @@ github.com/rogpeppe/go-internal v1.9.0 h1:73kH8U+JUqXU8lRuOHeVHaa/SZPifC7BkcraZV
 github.com/rogpeppe/go-internal v1.9.0/go.mod h1:WtVeX8xhTBvf0smdhujwtBcq4Qrzq/fJaraNFVN+nFs=
 github.com/sagikazarmark/locafero v0.12.0 h1:/NQhBAkUb4+fH1jivKHWusDYFjMOOKU88eegjfxfHb4=
 github.com/sagikazarmark/locafero v0.12.0/go.mod h1:sZh36u/YSZ918v0Io+U9ogLYQJ9tLLBmM4eneO6WwsI=
-github.com/shibingli/ydx/afs v0.1.9 h1:9P/adf5662vx3X7owo930jzbmnVMeMDBVOn4Pu3P91U=
-github.com/shibingli/ydx/afs v0.1.9/go.mod h1:jUvU3c4sFPqh4tZiKqYfUkBhBCOIniEF/FqIPW3+8gg=
+github.com/shibingli/ydx/afs v0.1.10 h1:42lxRfXfaOBOm6F9YXKU7XD7CDfR7qylaFpAlcIZDGk=
+github.com/shibingli/ydx/afs v0.1.10/go.mod h1:t2WYj52/byI0YYTAVAetcpmxVTKG6m2HY+u4n0nCV5M=
 github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda3/M=
 github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=
 github.com/spf13/afero v1.15.0 h1:b/YBCLWAJdFWJTN9cLhiXXcD7mzKn9Dm86dNnfyQw1I=

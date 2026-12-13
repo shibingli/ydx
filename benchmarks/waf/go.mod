@@ -4,8 +4,8 @@ go 1.27.5
 
 require (
 	github.com/corazawaf/coraza/v3 v3.8.1
-	github.com/shibingli/ydx/log v0.1.16
-	github.com/shibingli/ydx/waf v0.1.15
+	github.com/shibingli/ydx/log v0.1.17
+	github.com/shibingli/ydx/waf v0.1.16
 )
 
 require (
@@ -18,15 +18,15 @@ require (
 	github.com/kaptinlin/jsonschema v0.4.6 // indirect
 	github.com/magefile/mage v1.17.0 // indirect
 	github.com/petar-dambovaliev/aho-corasick v0.0.0-20250424160509-463d218d4745 // indirect
-	github.com/shibingli/ydx/afs v0.1.9 // indirect
-	github.com/shibingli/ydx/base64 v0.2.1 // indirect
+	github.com/shibingli/ydx/afs v0.1.10 // indirect
+	github.com/shibingli/ydx/base64 v0.3.0 // indirect
 	github.com/shibingli/ydx/errs v0.1.7 // indirect
-	github.com/shibingli/ydx/json v0.2.1 // indirect
+	github.com/shibingli/ydx/json v0.3.1 // indirect
 	github.com/shibingli/ydx/protocol v0.1.8 // indirect
-	github.com/shibingli/ydx/regexpx v0.1.15 // indirect
-	github.com/shibingli/ydx/router v0.1.20 // indirect
+	github.com/shibingli/ydx/regexpx v0.1.16 // indirect
+	github.com/shibingli/ydx/router v0.1.21 // indirect
 	github.com/shibingli/ydx/sysinfo v0.1.8 // indirect
-	github.com/shibingli/ydx/xml v0.2.1 // indirect
+	github.com/shibingli/ydx/xml v0.3.0 // indirect
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/tetratelabs/wazero v1.12.0 // indirect
 	github.com/tidwall/gjson v1.18.0 // indirect
