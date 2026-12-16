@@ -6,8 +6,8 @@ github.com/shibingli/ydx/base64 v0.3.0 h1:LSSxBMTnNbIFIAohKo+VcTwYWQyEqSJUdwAhjM
 github.com/shibingli/ydx/base64 v0.3.0/go.mod h1:Rg47G8shCfBMKAlSRaxM6xib6hDwQn0gujeGYtYDTxY=
 github.com/shibingli/ydx/buffpool v0.1.7 h1:gYaBsHbuCv8/l0tE7f8i68htPwIYbow8q96v2VPSxCk=
 github.com/shibingli/ydx/buffpool v0.1.7/go.mod h1:Ac9mxoRFefMClWt/DXXh877bGB5C8Jt2A5kOwlYrijc=
-github.com/shibingli/ydx/client v0.1.17 h1:Il93JWfecSmoBFajG8Ak6scK+HJeVgwjPl/Qw5BMIb0=
-github.com/shibingli/ydx/client v0.1.17/go.mod h1:DZTMs/zbxRQzc4IJjrZlHP/Z7V42HEP8zeqzdBK1T44=
+github.com/shibingli/ydx/client v0.1.20 h1:OOQ0k3s6kE2d6irR91NChP1tG57EKTuSnw2TTouKeDg=
+github.com/shibingli/ydx/client v0.1.20/go.mod h1:pb1hnA1T4Pw7X4UI/msA8mSKIcg8yv+4Q9oyEGrkhS0=
 github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda3/M=
 github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=
 github.com/shibingli/ydx/json v0.3.1 h1:xV9PzpvliK1MNcCVkspbN+VLmExzutiC9ZHIbbjSozY=

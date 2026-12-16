@@ -3,7 +3,7 @@ module github.com/shibingli/ydx/client/sse
 go 1.27.5
 
 require (
-	github.com/shibingli/ydx/client v0.1.17
+	github.com/shibingli/ydx/client v0.1.20
 	github.com/shibingli/ydx/errs v0.1.7
 	github.com/shibingli/ydx/sse v0.1.17
 )
