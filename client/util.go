@@ -81,7 +81,7 @@ var defaultHopByHop = map[string]bool{
 
 // hopByHopSet returns the hop-by-hop headers plus Connection-listed tokens. | hopByHopSet 返回逐跳头以及 Connection 列出的令牌。
 func hopByHopSet(header http.Header) map[string]bool {
-	connection := header.Values("Connection")
+	connection := header["Connection"]
 	if len(connection) == 0 {
 		return defaultHopByHop
 	}
@@ -100,12 +100,21 @@ func hopByHopSet(header http.Header) map[string]bool {
 	return set
 }
 
+// firstHeader returns the first canonical header value without canonicalizing. | firstHeader 无规范化地返回首个规范头值。
+func firstHeader(header http.Header, key string) string {
+	values := header[key]
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
+}
+
 // isEventStream reports whether the header names an SSE response. | isEventStream 报告响应头是否表示 SSE。
 func isEventStream(header http.Header) bool {
 	if header == nil {
 		return false
 	}
-	value := header.Get("Content-Type")
+	value := firstHeader(header, "Content-Type")
 	if value == "" {
 		return false
 	}

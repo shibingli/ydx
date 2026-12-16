@@ -15,6 +15,16 @@ import (
 	"github.com/shibingli/ydx/errs"
 )
 
+// forwardFlagsKey carries all Forward request flags in one context allocation. | forwardFlagsKey 用一次上下文分配携带全部 Forward 请求标志。
+type forwardFlagsKey struct{}
+
+// forwardFlags is the immutable flag set attached to a forwarded request. | forwardFlags 是附加到转发请求的不可变标志集。
+type forwardFlags struct {
+	noRetry         bool
+	preserveHost    bool
+	useDefaultHosts bool
+}
+
 // forwardNoRetryKey marks a forwarded request that keeps its body streaming. | forwardNoRetryKey 标记保持正文流式的转发请求。
 type forwardNoRetryKey struct{}
 
@@ -38,6 +48,9 @@ func forwardNoDefaultRetry(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
+	if flags, ok := ctx.Value(forwardFlagsKey{}).(forwardFlags); ok {
+		return flags.noRetry
+	}
 	value, _ := ctx.Value(forwardNoRetryKey{}).(bool)
 	return value
 }
@@ -46,6 +59,9 @@ func forwardNoDefaultRetry(ctx context.Context) bool {
 func forwardPreserveHost(ctx context.Context) bool {
 	if ctx == nil {
 		return false
+	}
+	if flags, ok := ctx.Value(forwardFlagsKey{}).(forwardFlags); ok {
+		return flags.preserveHost
 	}
 	value, _ := ctx.Value(forwardPreserveHostKey{}).(bool)
 	return value
@@ -260,9 +276,11 @@ func (c *Client) forwardRequest(ctx context.Context, r *http.Request, cfg Forwar
 	if cfg.AddForwardedFor {
 		addForwardedHeaders(out, r, scheme)
 	}
-	ctx = context.WithValue(out.Context(), useDefaultHostsKey{}, true)
-	ctx = context.WithValue(ctx, forwardNoRetryKey{}, true)
-	ctx = context.WithValue(ctx, forwardPreserveHostKey{}, cfg.PreserveHost)
+	ctx = context.WithValue(out.Context(), forwardFlagsKey{}, forwardFlags{
+		noRetry:         true,
+		preserveHost:    cfg.PreserveHost,
+		useDefaultHosts: true,
+	})
 	out = out.WithContext(ctx)
 	resp, err := c.engine.RoundTrip(out)
 	if err != nil {
@@ -324,31 +342,35 @@ func addForwardedHeaders(out, in *http.Request, scheme string) {
 		clientIP = host
 	}
 	if clientIP != "" {
-		prior := out.Header.Values("X-Forwarded-For")
-		parts := make([]string, 0, len(prior))
-		for _, value := range prior {
-			if strings.TrimSpace(value) != "" {
-				parts = append(parts, value)
+		prior := out.Header["X-Forwarded-For"]
+		if len(prior) == 0 {
+			out.Header["X-Forwarded-For"] = []string{clientIP}
+		} else {
+			parts := make([]string, 0, len(prior))
+			for _, value := range prior {
+				if strings.TrimSpace(value) != "" {
+					parts = append(parts, value)
+				}
+			}
+			if len(parts) == 0 {
+				out.Header["X-Forwarded-For"] = []string{clientIP}
+			} else {
+				out.Header["X-Forwarded-For"] = []string{strings.Join(parts, ", ") + ", " + clientIP}
 			}
 		}
-		if len(parts) > 0 {
-			out.Header.Set("X-Forwarded-For", strings.Join(parts, ", ")+", "+clientIP)
-		} else {
-			out.Header.Set("X-Forwarded-For", clientIP)
-		}
 	} else {
-		out.Header.Del("X-Forwarded-For")
+		delete(out.Header, "X-Forwarded-For")
 	}
 	// Overwrite client-supplied forwarding metadata so the upstream cannot be
 	// tricked into trusting a spoofed proxy hop. | 覆盖客户端提供的转发元数据，
 	// 避免上游信任伪造的代理跳。
-	out.Header.Set("X-Forwarded-Proto", scheme)
+	out.Header["X-Forwarded-Proto"] = []string{scheme}
 	if in.Host != "" {
-		out.Header.Set("X-Forwarded-Host", in.Host)
+		out.Header["X-Forwarded-Host"] = []string{in.Host}
 	} else {
-		out.Header.Del("X-Forwarded-Host")
+		delete(out.Header, "X-Forwarded-Host")
 	}
-	out.Header.Del("Forwarded")
+	delete(out.Header, "Forwarded")
 }
 
 // Handler returns a reverse-proxy http.Handler using the client engine. | Handler 返回使用客户端引擎的反向代理 http.Handler。
@@ -382,18 +404,21 @@ func (c *Client) writeForwardResponse(w http.ResponseWriter, r *http.Request, re
 	skip := hopByHopSet(resp.Header)
 	header := w.Header()
 	for key, values := range resp.Header {
-		canonical := http.CanonicalHeaderKey(key)
-		if skip[canonical] {
+		// net/http canonicalizes parsed response header keys; copy directly to
+		// avoid canonicalizing every header again on the response hot path.
+		// net/http 已规范化响应头键；直接复制，避免响应热路径重复规范化。
+		if skip[key] {
 			continue
 		}
-		for _, value := range values {
-			header.Add(key, value)
-		}
+		header[key] = append(header[key], values...)
 	}
-	announced := make(map[string]bool, len(resp.Trailer))
-	for key := range resp.Trailer {
-		announced[key] = true
-		header.Add("Trailer", key)
+	var announced map[string]bool
+	if len(resp.Trailer) > 0 {
+		announced = make(map[string]bool, len(resp.Trailer))
+		for key := range resp.Trailer {
+			announced[key] = true
+			header.Add("Trailer", key)
+		}
 	}
 	w.WriteHeader(resp.StatusCode)
 	if !responseHasBody(r.Method, resp.StatusCode) {

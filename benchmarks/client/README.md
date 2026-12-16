@@ -13,6 +13,7 @@
 - `BenchmarkGET_ShortConn`：`Connection: close` 短连接。
 - `BenchmarkGET_TLS`：TLS keep-alive GET。
 - `BenchmarkPipeline_Parallel10`：ydx/client Pipeline 10 路并发。
+- `BenchmarkForwardHandler`：`Handler` 反向代理完整请求路径（请求改目标、上游请求、响应复制）。
 
 扩展路径：
 
@@ -41,6 +42,12 @@ GOWORK=off go test -bench '^BenchmarkGET_ShortConn/ydx$' \
 ```
 
 结果使用 benchstat 比较，至少 `-count=5`。Windows 上并发 `fasthttp` 子基准可能耗尽临时端口，可单独运行或排除该子基准。
+
+## Forward 处理路径
+
+`BenchmarkForwardHandler`（本地 `go.work` 指向优化后的 `client`，真实 `httptest` 上游，64 并发）在当前开发机测得约 **23–28 µs/op、104–105 allocs/op、约 14.1–15.0 KiB/op**。该场景包含请求净化、Host 池选择、上游 HTTP 请求与响应复制；优化后 `Forward` 对单 Host、无规则头/重写/基准路径偏移的请求复用请求副本，避免第二次 `Request.Clone` 与 `Header.Clone`。
+
+下游 GPF 反向代理在 8 核、64 并发、4 KiB 响应下的交替 A/B：发布版 `client v0.1.18` 为 204.8k/207.7k RPS，本地优化版为 214.3k/215.6k RPS，约提升 4.4%；p99 从 1.001/1.019 ms 降至 0.988/0.993 ms，CPU 核数基本不变。
 
 ## 环境
 

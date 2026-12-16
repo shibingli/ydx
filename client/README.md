@@ -56,6 +56,8 @@ r.HandleRaw(http.MethodGet, "/gateway", c.Handler().ServeHTTP)
 http.Handle("/gateway/", http.StripPrefix("/gateway", c.Handler()))
 ```
 
+> 性能说明：`Forward`/`Handler` 在单 Host、未命中带规则头/重写/Host 保留的规则、Host 无基准路径偏移且无重试的场景下，会复用已经净化的请求副本并就地改写目标 URL，避免第二次 `Request.Clone` 与 `Header.Clone`；行为与保留 Host、请求头、正文和重定向语义保持不变。
+
 SSE 转发/镜像：
 
 ```go

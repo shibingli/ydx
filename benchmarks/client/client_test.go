@@ -372,3 +372,35 @@ func BenchmarkPipeline_Parallel10(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkForwardHandler measures the reverse-proxy Forward hot path, including request retargeting and response copying. | BenchmarkForwardHandler 测量反向代理 Forward 热路径（含请求改目标与响应复制）。
+func BenchmarkForwardHandler(b *testing.B) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(smallBody)
+	}))
+	defer upstream.Close()
+
+	client, err := ydxclient.New(
+		ydxclient.WithHosts(upstream.URL),
+		ydxclient.WithoutCookieJar(),
+	)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer client.Close()
+	handler := client.Handler(ydxclient.WithForwardPreserveHost(false))
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			request := httptest.NewRequest(http.MethodGet, "http://logical.example/small", nil)
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusOK {
+				b.Errorf("status %d", recorder.Code)
+				return
+			}
+		}
+	})
+}

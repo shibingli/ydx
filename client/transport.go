@@ -169,6 +169,9 @@ func useDefaultHosts(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
+	if flags, ok := ctx.Value(forwardFlagsKey{}).(forwardFlags); ok {
+		return flags.useDefaultHosts
+	}
 	value, _ := ctx.Value(useDefaultHostsKey{}).(bool)
 	return value
 }
@@ -806,6 +809,14 @@ func (e *engine) roundTripHosts(req *http.Request, rule *Rule, meta *Meta, hosts
 			lastErr = transportErr
 			break
 		}
+		if !canPassThroughHost(host, rule, logical, req) && canRewriteForwardTarget(host, rule, req) {
+			// Forward already owns a sanitized clone, and its no-retry context marks it as
+			// safe to retarget in place. This avoids a second Request.Clone + Header.Clone
+			// on every reverse-proxy request. | Forward 已持有净化后的独立副本，且 no-retry
+			// 上下文标记其可安全原地改目标；避免反向代理每请求再 Clone 一次 URL/Header。
+			req.URL.Scheme = host.URL.Scheme
+			req.URL.Host = host.URL.Host
+		}
 		if sp == nil && attempt == 1 && attempts == 1 && policy.PerAttemptTimeout <= 0 && canPassThroughHost(host, rule, logical, req) {
 			if e.hooks.OnAttempt != nil {
 				e.fireAttempt(req.Context(), AttemptInfo{Attempt: 1, Host: host, Method: req.Method, URL: safeURL(logical)})
@@ -1122,6 +1133,27 @@ func canPassThroughHost(host *Host, rule *Rule, logical *url.URL, req *http.Requ
 		return false
 	}
 	return host.URL.Scheme == logical.Scheme && host.URL.Host == logical.Host
+}
+
+// canRewriteForwardTarget reports whether a cloned Forward request can be retargeted to host in place without changing headers, body, or retry semantics. | canRewriteForwardTarget 报告克隆的 Forward 请求能否在不改变头、正文或重试语义的前提下原地改写到 host。
+func canRewriteForwardTarget(host *Host, rule *Rule, req *http.Request) bool {
+	if host == nil || host.URL == nil || req == nil || req.URL == nil || rule != nil {
+		return false
+	}
+	if !forwardNoDefaultRetry(req.Context()) || !useDefaultHosts(req.Context()) {
+		return false
+	}
+	if req.URL.User != nil || req.URL.Opaque != "" || req.URL.Scheme == "" || req.URL.Host == "" {
+		return false
+	}
+	if len(host.Headers) > 0 || host.URL.RawPath != "" || host.URL.RawQuery != "" || host.URL.ForceQuery ||
+		host.URL.Fragment != "" || host.URL.User != nil || host.URL.Opaque != "" {
+		return false
+	}
+	if host.URL.Path != "" && host.URL.Path != "/" {
+		return false
+	}
+	return host.URL.Scheme != "" && host.URL.Host != ""
 }
 
 // rewriteRedirectLocation maps a wire-space Location back to logical space
