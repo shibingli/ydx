@@ -11,37 +11,40 @@ import (
 
 // options is the mutable accumulator behind functional options. | options 是函数式选项背后的可变累加器。
 type options struct {
-	Hooks             Hooks
-	Transport         http.RoundTripper
-	Jar               http.CookieJar
-	CacheStore        Store
-	Guard             Guard
-	Logger            *log.Logger
-	CheckRedirect     func(*http.Request, []*http.Request) error
-	BaseURL           *url.URL
-	HostSet           *HostSet
-	Retry             *RetryPolicy
-	Cache             *CachePolicy
-	Coalesce          *CoalescePolicy
-	Mirror            *MirrorPolicy
-	AccessPolicy      *AccessPolicy
-	TLSConfig         *TLSConfig
-	HostTLS           map[string]TLSConfig
-	UserAgent         *UAPolicy
-	ConnMode          ConnMode
-	Rules             []Rule
-	Hosts             []Host
-	Timeout           time.Duration
-	MaxParallel       int
-	SpoolLimit        int64
-	SpoolMaxBytes     int64
-	MaxMirrorInflight int
-	MaxAsync          int
-	SpoolToDisk       bool
-	H2C               bool
-	DisableCookieJar  bool
-	Trace             bool
-	RewriteAll        bool
+	Hooks               Hooks
+	Transport           http.RoundTripper
+	Jar                 http.CookieJar
+	CacheStore          Store
+	Guard               Guard
+	Logger              *log.Logger
+	CheckRedirect       func(*http.Request, []*http.Request) error
+	BaseURL             *url.URL
+	HostSet             *HostSet
+	Retry               *RetryPolicy
+	Cache               *CachePolicy
+	Coalesce            *CoalescePolicy
+	Mirror              *MirrorPolicy
+	AccessPolicy        *AccessPolicy
+	TLSConfig           *TLSConfig
+	HostTLS             map[string]TLSConfig
+	UserAgent           *UAPolicy
+	ConnMode            ConnMode
+	Rules               []Rule
+	Hosts               []Host
+	Timeout             time.Duration
+	MaxParallel         int
+	MaxIdleConns        int
+	MaxIdleConnsPerHost int
+	idleConnsConfigured bool
+	SpoolLimit          int64
+	SpoolMaxBytes       int64
+	MaxMirrorInflight   int
+	MaxAsync            int
+	SpoolToDisk         bool
+	H2C                 bool
+	DisableCookieJar    bool
+	Trace               bool
+	RewriteAll          bool
 }
 
 // Option mutates the client configuration during New. | Option 在 New 期间修改客户端配置。
@@ -50,11 +53,13 @@ type Option func(*options) error
 // defaultOptions returns the defaults used when New receives no option. | defaultOptions 返回 New 未收到选项时使用的默认值。
 func defaultOptions() options {
 	return options{
-		MaxParallel:   32,
-		SpoolLimit:    1 << 20,
-		SpoolMaxBytes: 64 << 20,
-		MaxAsync:      1024,
-		ConnMode:      ConnLong,
+		MaxParallel:         32,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 32,
+		SpoolLimit:          1 << 20,
+		SpoolMaxBytes:       64 << 20,
+		MaxAsync:            1024,
+		ConnMode:            ConnLong,
 	}
 }
 
@@ -81,6 +86,25 @@ func WithTimeout(d time.Duration) Option {
 			return errs.Detail(ErrInvalidConfig, "negative timeout | 超时为负")
 		}
 		o.Timeout = d
+		return nil
+	}
+}
+
+// WithTransportIdleConns configures the default *http.Transport idle pool.
+// Values <= 0 keep the corresponding default (100 total / 32 per host).
+// WithTransportIdleConns 配置默认 *http.Transport 的空闲连接池；值 <=0 保持对应默认值（总量 100 / 每 Host 32）。
+func WithTransportIdleConns(maxIdle, maxIdlePerHost int) Option {
+	return func(o *options) error {
+		if maxIdle < 0 || maxIdlePerHost < 0 {
+			return errs.Detail(ErrInvalidConfig, "idle connection limits must not be negative | 空闲连接上限不能为负")
+		}
+		if maxIdle > 0 {
+			o.MaxIdleConns = maxIdle
+		}
+		if maxIdlePerHost > 0 {
+			o.MaxIdleConnsPerHost = maxIdlePerHost
+		}
+		o.idleConnsConfigured = true
 		return nil
 	}
 }

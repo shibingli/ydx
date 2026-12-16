@@ -21,7 +21,7 @@
 | 编排 | Pipeline：Serial/Parallel/Step/Func/Vars，JSON/Header/Status/Regexp/Func 提取，FailFast 取消 |
 | 元数据 | `Meta.Timings`（`WithTrace`）、`Meta.Mirrors`（同步快照）、`Meta.MirrorResults.Snapshot()`（异步）、Hops、Attempts、BytesSent/Read；规则级 `Rule.UA` |
 | 观测 | Hooks、原子 Stats、HostStats、请求/重试/响应元数据、ydx/log 结构化日志 |
-| 连接 | Long/Short、h2c（HTTPS 不受影响）、连接预热、连接池参数、响应排空复用、`CloseIdleConnections` |
+| 连接 | Long/Short、h2c（HTTPS 不受影响）、连接预热、连接池参数（`WithTransportIdleConns`）、响应排空复用、`CloseIdleConnections` |
 | 绝对 URL | 默认直连；`WithRewriteAll(true)` 强制走默认 Host 池；规则 Hosts 始终优先；Forward 绝对形式目标默认拒绝，需 `WithForwardAllowAbsoluteURLs(true)` |
 
 ## 设计边界

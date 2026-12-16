@@ -71,8 +71,8 @@ func newEngine(o options, rules *RuleSet) (*engine, error) {
 			Proxy:                 http.ProxyFromEnvironment,
 			DialContext:           dialer.DialContext,
 			ForceAttemptHTTP2:     true,
-			MaxIdleConns:          100,
-			MaxIdleConnsPerHost:   32,
+			MaxIdleConns:          o.MaxIdleConns,
+			MaxIdleConnsPerHost:   o.MaxIdleConnsPerHost,
 			IdleConnTimeout:       90 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: time.Second,
@@ -81,6 +81,12 @@ func newEngine(o options, rules *RuleSet) (*engine, error) {
 		ipGuard = true
 		base = baseTransport
 	} else if tr, ok := base.(*http.Transport); ok {
+		if o.idleConnsConfigured {
+			tr = tr.Clone()
+			tr.MaxIdleConns = o.MaxIdleConns
+			tr.MaxIdleConnsPerHost = o.MaxIdleConnsPerHost
+			base = tr
+		}
 		if guardNeeded {
 			if tr.Dial != nil || tr.DialContext != nil || tr.DialTLS != nil || tr.DialTLSContext != nil {
 				return nil, errs.Detail(ErrInvalidConfig, "custom dialers cannot enforce the IP guard | 自定义拨号器无法执行 IP 守卫")
@@ -97,6 +103,8 @@ func newEngine(o options, rules *RuleSet) (*engine, error) {
 		baseTransport = tr
 	} else if guardNeeded {
 		return nil, errs.Detail(ErrInvalidConfig, "IP guard requires an *http.Transport | IP 守卫需要 *http.Transport")
+	} else if o.idleConnsConfigured {
+		return nil, errs.Detail(ErrInvalidConfig, "idle connection options require an *http.Transport | 空闲连接配置需要 *http.Transport")
 	}
 	var h2cTransport *http.Transport
 	if o.H2C {
