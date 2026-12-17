@@ -265,7 +265,7 @@ func TestCheckpointSidecarDoesNotHideSealedTail(t *testing.T) {
 	if seg == nil {
 		t.Fatal("segment 1 missing")
 	}
-	w2.ensureSparse(seg)
+	w2.ensureSparse(ctx, seg)
 	seg.metaMu.RLock()
 	_, hasTail := seg.keyIndex["b"]
 	seg.metaMu.RUnlock()

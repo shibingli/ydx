@@ -23,10 +23,12 @@
 // and must not be called concurrently with Append, AppendBatch, Sync, Rotate,
 // Truncate, SetActiveKey, or Close. A SyncNever caller that also wants to skip
 // the rotation flush can opt out with WithSyncOnRotate(false); that trades
-// crash durability for throughput. | AppendDirect 绕过追加队列，在调用方协程
-// 完成提交。它面向已自行串行化全部 WAL 变更的集成，不得与 Append、AppendBatch、
-// Sync、Rotate、Truncate、SetActiveKey 或 Close 并发调用。SyncNever 调用方若还
-// 想跳过轮转刷新，可用 WithSyncOnRotate(false) 显式关闭；这会以崩溃持久性换吞吐。
+// crash durability for throughput, but a later Sync/Close still flushes the
+// sealed segments it skipped. | AppendDirect 绕过追加队列，在调用方协程完成
+// 提交。它面向已自行串行化全部 WAL 变更的集成，不得与 Append、AppendBatch、Sync、
+// Rotate、Truncate、SetActiveKey 或 Close 并发调用。SyncNever 调用方若还想跳过轮转
+// 刷新，可用 WithSyncOnRotate(false) 显式关闭；这会以崩溃持久性换吞吐，但之后的
+// Sync/Close 仍会补刷被跳过的已封段。
 //
 // WithWriteBuffer collects un-synced appends in a userspace buffer so small
 // batches do not pay one write syscall each. Opening a reader flushes the
@@ -105,14 +107,15 @@
 // # Operational notes | 运维说明
 //
 // The WAL is a single directory with no external service. It uses a directory
-// lock so one writer owns the directory; read-only opens take a shared lock
-// when the lock file already exists and never create it. Write workers start on
-// first admission, so an opened-but-never-written WAL starts no goroutines.
-// Use multiple WAL instances for horizontal scaling; there is no cross-instance
-// global LSN ordering. | WAL 是单目录、零外部服务的。目录锁保证单写者；只读打开
-// 在锁文件已存在时使用共享锁，且从不创建锁文件。写 worker 在首次准入时启动，
-// 打开后从未写入的 WAL 不启动协程。水平扩展请使用多个 WAL 实例；不提供跨实例
-// 的全局 LSN 排序。
+// lock so one writer owns the directory; read-only opens take a shared lock and
+// create the empty lock file (the reader/writer rendezvous) when it is absent,
+// unless WithNoLock is set. Write workers start on first admission, so an
+// opened-but-never-written WAL starts no goroutines. Use multiple WAL instances
+// for horizontal scaling; there is no cross-instance global LSN ordering. |
+// WAL 是单目录、零外部服务的。目录锁保证单写者；只读打开使用共享锁，并在锁文件
+// 缺失时创建空锁文件（读写双方的汇合点），除非设置 WithNoLock。写 worker 在首次
+// 准入时启动，打开后从未写入的 WAL 不启动协程。水平扩展请使用多个 WAL 实例；不提供
+// 跨实例的全局 LSN 排序。
 //
 // Encryption and compression are record-level. Unencrypted, uncompressed writes
 // reference caller bytes directly on Unix. | 加密与压缩均为记录级。未加密、
@@ -133,9 +136,20 @@
 //
 // BackupNow publishes a restore-complete BackupSet containing metadata and all
 // referenced segment summaries; RestoreDir/RestoreBackup restore it atomically.
-// FlushBackups remains the segment-only drain API. | BackupNow 发布包含元数据与
-// 全部引用分段摘要的完整恢复集；RestoreDir/RestoreBackup 原子还原。
-// FlushBackups 仍是仅排空分段的 API。
+// FlushBackups remains the segment-only drain API. A BackupVerifier that also
+// implements VerifyBatcher shares verification results between the verify and
+// snapshot phases of one BackupNow, so each referenced target is read at most
+// once per call. Cross-call verification reuse is off by default: only a full
+// CRC re-read detects in-place corruption that keeps a target's size and
+// modification time. WithBackupVerifyCacheTTL explicitly trades that detection
+// window for fewer target reads; Stats exposes BackupVerifyCRCReads and
+// BackupVerifyCacheHits. | BackupNow 发布包含元数据与全部引用分段摘要的完整
+// 恢复集；RestoreDir/RestoreBackup 原子还原。FlushBackups 仍是仅排空分段的 API。
+// 同时实现 VerifyBatcher 的 BackupVerifier 会在单次 BackupNow 的校验与快照阶段
+// 共享校验结果，因此每次调用对每个引用目标最多读取一次。跨调用校验复用默认关闭：
+// 只有完整重读 CRC 才能检测保持目标大小与修改时间的就地损坏。
+// WithBackupVerifyCacheTTL 显式以该检测窗口换取更少的目标读取；Stats 暴露
+// BackupVerifyCRCReads 与 BackupVerifyCacheHits。
 //
 // # Limits | 限制
 //
@@ -148,16 +162,64 @@
 // 继续写入可能复用已确认 LSN。若所有元数据副本与侧车全部丢失，段扫描无法重建
 // 最后一次存活锚点写入之后发生的截断水位。
 //
-// A damaged record followed by a self-CRC-valid commit marker is reported as
-// ErrCorrupt instead of being truncated, even when the damage lies beyond a
-// checkpoint prefix. Only damage with no later valid marker is treated as an
-// unconfirmed torn tail. Verify re-checks every record and proves each segment
-// summary describes its file. Zero RPO is promised for crashes on storage that
-// honors flush semantics, not for arbitrary media corruption. | 损坏记录之后若
-// 存在自身 CRC 有效的提交标记，即使损坏位于检查点前缀之后也返回 ErrCorrupt，
-// 而不是截断；只有其后没有任何有效标记时才按未确认撕裂尾处理。Verify 会重新
+// A damaged record followed by a commit marker is reported as ErrCorrupt when
+// the opener expects rotation-time syncing (the default) or when durable
+// evidence (META/anchor high-water, a synced segment summary) covers the
+// marker; under the default policy every self-consistent marker in the file is
+// acknowledged, so META's rotation-time nextLSN never turns fsynced batches
+// into a torn tail. Only an explicit NoSync segment without synced-seal
+// evidence treats an uncovered marker, including one from the same torn batch,
+// as an unconfirmed tail to truncate. A checkpoint-prefix scan first rescans
+// the prefix so damaged prefix bytes can never masquerade as a torn tail.
+// Verify re-checks every record and proves each segment summary describes its
+// file. Zero RPO is promised for crashes on storage that honors flush
+// semantics, not for arbitrary media corruption. | 损坏记录之后的提交标记在打开方
+// 要求轮转同步（默认）或持久证据（META/锚点高水位、已同步封段摘要）覆盖该标记时
+// 返回 ErrCorrupt；默认策略下文件中任何自洽标记都属于已确认数据，因此 META 的
+// 轮转时 nextLSN 绝不会把已 fsync 的批次当作撕裂尾。只有无同步封印证据的显式
+// NoSync 分段才会把未覆盖的标记（包括同一撕裂批次中的标记）当作未确认尾部截断。
+// 检查点前缀扫描会先重扫前缀，损坏的前缀字节绝不能伪装成撕裂尾。Verify 会重新
 // 校验每条记录，并证明每个分段摘要描述的就是该文件。零 RPO 承诺针对遵守 flush
 // 语义的存储上的崩溃，不针对任意介质位腐。
+//
+// Sealed metadata carries a durable synced-at-seal marker (MANIFEST flag and
+// sidecar flag). With WithSyncOnRotate(false), Open rescans sealed segments that
+// lack the marker, truncating an unsynchronized tail and recording it as gap
+// evidence rather than trusting bytes that may never have reached the disk.
+// Old WALs without the marker stay safe: the default SyncOnRotate=true open
+// keeps the historical fast trust, while any NoSync open rescans them. Open
+// also stats every live sealed segment so a deleted file becomes
+// ErrMissingSegment (or accepted gap evidence with WithAllowLSNGaps) instead of
+// a silently unreadable live LSN range; the lossy path also covers a
+// MANIFEST-only directory whose META and anchor are gone. Losing a segment that
+// durable sealed evidence proves empty (lastLSN=base-1) loses no data and is
+// adopted. Every missing sealed segment is reported through ErrorHandler;
+// accepted losses add gap intervals, and Stats.RecoveryMissingSegments counts
+// detected ghosts. A strict Open flushes queued recovery reports before
+// returning its error, so the sequence and exact LSN range stay observable. |
+// 封段元数据携带持久化的“封印已同步”标记（MANIFEST 标志与侧车标志）。
+// WithSyncOnRotate(false) 打开时，缺少该标记的封段会被重扫，未同步尾部被截断并记为
+// 缺口证据，而不是信任可能从未落盘的字节。没有标记的旧 WAL 仍然安全：默认
+// SyncOnRotate=true 打开保留历史上的快速信任，任何 NoSync 打开都会重扫。Open 还会对
+// 每个存活封段做 stat，使文件被删除时返回 ErrMissingSegment（WithAllowLSNGaps 下
+// 转为已接受缺口证据），而不是留下静默不可读的存活 LSN 区间；有损路径同样覆盖
+// META 与锚点都已丢失、只剩 MANIFEST 的目录。持久封段证据证明为空
+// （lastLSN=base-1）的分段丢失不丢数据，会被接受。每个缺失封段都会通过
+// ErrorHandler 上报；已接受损失写入缺口区间，Stats.RecoveryMissingSegments 统计
+// 检测到的幽灵段。严格 Open 在返回错误前会投递排队的恢复报告，使序号与精确 LSN
+// 区间保持可观测。
+//
+// Sidecars are versioned: readers accept v1 (sparse/key index only) and v2
+// (dense per-record offsets plus the synced-at-seal flag). Exact-key queries use
+// the dense table when present so a hit is one positional read; a missing or
+// unusable sidecar is negatively cached per segment so random reads do not
+// repeat open/stat/decode. Pinned Scan/Query readers keep the segment view and
+// FirstLSN captured at creation, so a concurrent Truncate cannot omit records
+// that existed when the read started. | 侧车带版本：读取方接受 v1（仅稀疏/Key
+// 索引）与 v2（每条记录的稠密偏移加“封印已同步”标志）。精确 Key 查询在稠密表可用时
+// 每次命中只需一次位置读；缺失或不可用的侧车按分段负缓存，随机读不会重复
+// open/stat/decode。固定范围的 Scan/Query 读者保留创建时捕获的分段视图与
+// FirstLSN，并发 Truncate 不会跳过读取开始时仍存在的记录。
 //
 // Append returns ErrTooLarge before the LSN or segment-sequence counter can
 // wrap to zero. | Append 在 LSN 或分段序号计数器回绕为零之前返回 ErrTooLarge。

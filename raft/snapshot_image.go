@@ -21,6 +21,9 @@ type snapshotImage interface {
 	Seal() error
 	Finalize() error
 	Abort()
+	// TempName returns the temporary path while the image is uncommitted. |
+	// TempName 返回镜像未提交时的临时路径。
+	TempName() string
 }
 
 // streamingSnapshotStorage opens a streaming snapshot image. | streamingSnapshotStorage
@@ -30,42 +33,34 @@ type streamingSnapshotStorage interface {
 }
 
 // snapshotHeaderSize returns the fixed header plus configuration size for the
-// selected checksum layout. | snapshotHeaderSize 返回所选校验布局的固定头部加
-// 配置字节数。
-func snapshotHeaderSize(confLen int, useSHA bool) int {
-	size := 8 + 1 + 8 + 8 + 4 + confLen + 8 + 4 + 32
-	if useSHA {
-		return size
-	}
-	return size + 1
+// current plaintext layout. | snapshotHeaderSize 返回当前明文布局的固定头部加配置
+// 字节数。
+func snapshotHeaderSize(confLen int, _ bool) int {
+	return 8 + 1 + 8 + 8 + 4 + confLen + 8 + 4 + 1 + 32 + snapshotHeaderDigestSize
 }
 
-// encodeSnapshotFileHeader serializes the snapshot header. A CRC-only image uses
-// version 2 with a flags byte and keeps the 32-byte hash field zeroed. |
-// encodeSnapshotFileHeader 序列化快照头部。仅 CRC 镜像使用版本 2、带标志字节，
-// 并将 32 字节哈希字段置零。
+// encodeSnapshotFileHeader serializes the plaintext snapshot header. The flags
+// byte selects the payload digest and the trailing header digest covers every
+// preceding header byte. | encodeSnapshotFileHeader 序列化明文快照头部。标志字节
+// 选择负载摘要，尾部头部摘要覆盖此前所有头部字节。
 func encodeSnapshotFileHeader(dst []byte, conf []byte, index, term, dataLen uint64, crc uint32, sum []byte, useSHA bool) []byte {
-	version := snapshotVersion
-	if !useSHA {
-		version = snapshotVersionCRCOnly
-	}
+	start := len(dst)
 	dst = append(dst, snapshotMagic...)
-	dst = append(dst, version)
+	dst = append(dst, snapshotVersion)
 	dst = binary.LittleEndian.AppendUint64(dst, index)
 	dst = binary.LittleEndian.AppendUint64(dst, term)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(conf)))
 	dst = append(dst, conf...)
 	dst = binary.LittleEndian.AppendUint64(dst, dataLen)
 	dst = binary.LittleEndian.AppendUint32(dst, crc)
-	if !useSHA {
-		dst = append(dst, 0)
-	}
+	dst = append(dst, snapshotChecksumFlag(useSHA))
 	if useSHA {
 		dst = append(dst, sum...)
 	} else {
 		dst = append(dst, make([]byte, 32)...)
 	}
-	return dst
+	digest := sha256.Sum256(dst[start:])
+	return append(dst, digest[:]...)
 }
 
 // fileSnapshotImage streams one local image into a temporary file. The file is
@@ -154,23 +149,31 @@ func (s *FileStorage) NewSnapshotImage(snap *Snapshot, conf ConfState) (snapshot
 	}
 	if encrypted {
 		key := s.cipher.activeKey()
+		if key == nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+			return nil, errs.Detail(ErrInvalidKey, "snapshot encryption key is unavailable | 快照加密密钥不可用")
+		}
 		salt, err := snapshotSalt()
 		if err != nil {
 			_ = tmp.Close()
 			_ = os.Remove(tmp.Name())
 			return nil, err
 		}
+		kcv := key.kcv()
 		img.enc = &snapshotCrypto{
 			cipher:    s.cipher,
 			keyID:     key.id,
 			suite:     key.suite,
 			salt:      salt,
+			kcv:       kcv,
 			chunkSize: s.cipher.chunkSize,
 			index:     snap.Index,
 			term:      snap.Term,
 			headerLen: int64(header),
-			prefixHash: snapshotPrefixHash(snap.Index, snap.Term, key.id, key.suite,
-				snapshotChecksumFlag(useSHA), salt, s.cipher.chunkSize, confBytes),
+			hasKCV:    true,
+			prefixHash: snapshotPrefixHash(snapshotVersionEncrypted, snap.Index, snap.Term, key.id,
+				key.suite, snapshotChecksumFlag(useSHA), salt, s.cipher.chunkSize, kcv, true, confBytes),
 		}
 		img.seal, err = newSnapshotSealWriter(tmp, img.enc)
 		if err != nil {
@@ -271,7 +274,7 @@ func (w *fileSnapshotImage) Finalize() error {
 		w.enc.headerLen = int64(w.header)
 		w.enc.cipher = w.storage.cipher
 		header = encodeEncryptedSnapshotHeader(nil, conf, index, term,
-			uint64(w.size), w.crc.Sum32(), sum, w.useSHA, w.enc.keyID, w.enc.suite, w.enc.salt, w.enc.chunkSize)
+			uint64(w.size), w.crc.Sum32(), sum, w.useSHA, w.enc.keyID, w.enc.suite, w.enc.salt, w.enc.chunkSize, w.enc.kcv)
 	} else {
 		header = encodeSnapshotFileHeader(nil, conf, index, term,
 			uint64(w.size), w.crc.Sum32(), sum, w.useSHA)
@@ -321,9 +324,96 @@ func (w *fileSnapshotImage) Finalize() error {
 	return nil
 }
 
+// TempName returns the current temporary path. | TempName 返回当前临时路径。
+func (w *fileSnapshotImage) TempName() string { return w.tmpName }
+
+// StageSnapshotImage starts an inbound chunked snapshot as a complete encrypted
+// image. Each chunk is sealed immediately, so the stage file never holds
+// plaintext; Commit fsyncs and renames the image and registers it with the
+// storage so the following snapshot marker does not rewrite it. |
+// StageSnapshotImage 把入站分块快照直接写为完整的加密镜像。每个分块立即封装，暂存
+// 文件从不保存明文；Commit 会 fsync 并重命名镜像，并在存储中登记，使随后的快照标记
+// 不再重写镜像。
+func (s *FileStorage) StageSnapshotImage(snap *Snapshot) (SnapshotImageStage, error) {
+	if snap == nil {
+		return nil, errs.Detail(ErrInvalidConfig, "nil snapshot | 快照为空")
+	}
+	image, err := s.NewSnapshotImage(snap, snap.ConfState)
+	if err != nil {
+		return nil, err
+	}
+	return &imageSnapshotStage{storage: s, img: image, snap: snap}, nil
+}
+
+// SnapshotImagesEncrypted reports whether new snapshot images are encrypted. |
+// SnapshotImagesEncrypted 报告新快照镜像是否加密。
+func (s *FileStorage) SnapshotImagesEncrypted() bool {
+	return s != nil && s.cipher.encrypts(EncryptSnapshots)
+}
+
+// imageSnapshotStage adapts a streaming image writer to SnapshotStage. | imageSnapshotStage
+// 把流式镜像写入器适配为 SnapshotStage。
+type imageSnapshotStage struct {
+	storage   *FileStorage
+	img       snapshotImage
+	snap      *Snapshot
+	committed bool
+}
+
+// Write appends one plaintext chunk; the image writer seals it immediately. |
+// Write 追加一个明文分块；镜像写入器会立即封装。
+func (s *imageSnapshotStage) Write(p []byte) (int, error) {
+	return s.img.Write(p)
+}
+
+// Name returns the temporary stage path for crash cleanup. | Name 返回用于崩溃清理的
+// 临时暂存路径。
+func (s *imageSnapshotStage) Name() string {
+	return s.img.TempName()
+}
+
+// Close aborts an uncommitted stage. | Close 中止未提交的暂存。
+func (s *imageSnapshotStage) Close() error {
+	s.Abort()
+	return nil
+}
+
+// Abort discards the temporary or uncommitted image. | Abort 丢弃临时或未提交的镜像。
+func (s *imageSnapshotStage) Abort() {
+	if s.committed {
+		return
+	}
+	s.img.Abort()
+}
+
+// Commit finalizes the encrypted image and registers it for the marker write.
+// It performs the header write, fsync, rename and directory sync, so it may
+// block for a long time; the consensus layer must call it from a worker
+// goroutine rather than the Raft event loop and deliver the returned snapshot
+// through its asynchronous persistence channel. It is safe to call off the
+// event loop and idempotent after the first success. | Commit 定稿加密镜像并将其登记
+// 给标记写入。它会执行头部写入、fsync、重命名与目录同步，可能长时间阻塞；共识层必须从
+// 工作协程而非 Raft 事件循环调用，并通过异步持久化通道交付返回的快照。可在事件循环外
+// 安全调用，首次成功后幂等。
+func (s *imageSnapshotStage) Commit() (*Snapshot, error) {
+	if s.committed {
+		return s.snap, nil
+	}
+	if err := s.img.Finalize(); err != nil {
+		s.img.Abort()
+		return nil, err
+	}
+	s.storage.registerStagedImage(s.snap.file)
+	s.committed = true
+	return s.snap, nil
+}
+
 // Abort removes any temporary or uncommitted final image. | Abort 删除临时或尚未提交
 // 的最终镜像。
 func (w *fileSnapshotImage) Abort() {
+	if w.seal != nil {
+		w.seal.wipeBuf()
+	}
 	if w.tmp != nil {
 		_ = w.tmp.Close()
 		w.tmp = nil

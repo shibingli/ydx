@@ -21,7 +21,8 @@ import (
 // AppendOnce、异步写、Reader、Scan、Query、备份与截断调用；Reader 与 Tx 不能被
 // 多个协程并发使用。
 type WAL struct {
-	reqPool sync.Pool
+	reqPool  sync.Pool
+	ctrlPool sync.Pool
 
 	readBufPool     sync.Pool
 	readScratchPool sync.Pool
@@ -71,6 +72,8 @@ type WAL struct {
 	backupCh          chan struct{}
 	backupCancel      context.CancelFunc
 	backupItems       map[uint64]*backupItem
+	backupQ           backupHeap
+	backupPendingN    int
 	retentionCancel   context.CancelFunc
 	retentionStop     chan struct{}
 	retentionTrigger  chan struct{}
@@ -81,6 +84,7 @@ type WAL struct {
 
 	segments      []*segment
 	aadScratch    []byte
+	txnCtrlBuf    []byte
 	preparedArena []preparedRecord
 	planArena     []reqPlan
 	planPtrs      []*reqPlan
@@ -89,6 +93,12 @@ type WAL struct {
 	partBuf       [][]byte
 	batchBuf      []*appendRequest
 	cleanerQ      []*segment
+	// unsyncedSealed records sealed segment files whose data was not synced
+	// because SyncOnRotate is disabled. A later Sync/Close must flush them before
+	// reporting durability. Writer/control goroutine only. | unsyncedSealed 记录因
+	// 关闭轮转同步而未 fsync 的已封段文件；之后的 Sync/Close 必须先刷新它们才能报告
+	// 持久性。仅写协程/控制路径访问。
+	unsyncedSealed []string
 
 	opts options
 
@@ -152,6 +162,10 @@ type WAL struct {
 	cleanerMu sync.Mutex
 
 	backupMu sync.Mutex
+	// backupNowMu serializes the full BackupNow capture/publish sequence so a
+	// later capture cannot publish an older set after an earlier one. | backupNowMu
+	// 串行化完整 BackupNow 捕获/发布流程，避免后捕获的较旧集合覆盖已发布的新集合。
+	backupNowMu sync.Mutex
 
 	readMu sync.Mutex
 	// idxWriteMu serializes on-demand sidecar upgrades with Close. A Query may
@@ -165,15 +179,23 @@ type WAL struct {
 	// anchor write. Clean open/close without writes then avoids all anchor I/O.
 	// | stateDirty 表示自上次锚点写入后 nextLSN/commitSeq/nextSeq 已变化；
 	// 无写入的干净打开/关闭因此完全不触碰锚点。
-	stateDirty  atomic.Bool
-	closedFlag  atomic.Bool
-	activeKeyID uint32
-	syncedCRC   uint32
-	walID       [16]byte
+	stateDirty atomic.Bool
+	// manifestNeedsRewrite requests a full MANIFEST rebuild after recovery
+	// truncated or re-sealed a segment whose old summary is now larger. |
+	// manifestNeedsRewrite 表示恢复截断或重封了分段、旧摘要偏大，需要完整重建 MANIFEST。
+	manifestNeedsRewrite atomic.Bool
+	closedFlag           atomic.Bool
+	activeKeyID          uint32
+	syncedCRC            uint32
+	walID                [16]byte
 
 	recoveredFromAnchor bool
 	autoRepaired        bool
 	anchorPersisted     bool
+	// metaRollback records a sanctioned NoSync high-water rollback; the anchor
+	// must be clamped instead of max-merged on the next persist. | metaRollback
+	// 记录被允许的 NoSync 水位回退；后续持久化锚点时必须收窄而不是取最大值合并。
+	metaRollback        bool
 	closed              bool
 	encrypted           bool
 	serializableDurable bool
@@ -204,6 +226,21 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 	}
 	if err := o.normalize(); err != nil {
 		return nil, err
+	}
+	// A directory-backup target may reuse verifications across calls only when
+	// the caller explicitly configured a positive TTL. | 仅当调用方显式配置正
+	// TTL 时，目录备份目标才可跨调用复用校验结果。
+	if b, ok := o.backup.(*dirBackup); ok {
+		b.setCacheTTL(o.backupVerifyCacheTTL)
+	}
+	// A backup target equal to the WAL directory is not a backup: retention
+	// would delete the only copy and verify against the live segment. | 备份目标等于
+	// WAL 目录时不构成备份：保留策略会删除唯一副本，并向活动分段自校验。
+	if b, ok := o.backup.(*dirBackup); ok {
+		if abs, err := filepath.Abs(dir); err == nil && filepath.Clean(abs) == filepath.Clean(b.dir) {
+			return nil, errs.Detail(ErrInvalidOptions,
+				"backup directory must differ from the WAL directory | 备份目录不得与 WAL 目录相同")
+		}
 	}
 	if !o.readOnly {
 		if err := ensureDir(dir, o.dirMode); err != nil {
@@ -319,6 +356,11 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 // rewriting META or compacting MANIFEST. | abortOpen 在 Open 失败时释放已获取的
 // 资源，且不重写 META、不压缩 MANIFEST。
 func (w *WAL) abortOpen() {
+	// Deliver recovery evidence queued before the failure, so a strict Open that
+	// refuses a ghost or damaged segment still reports its exact sequence/LSN
+	// range through the configured ErrorHandler. | 投递失败前排队的恢复证据，
+	// 使拒绝幽灵或损坏分段的严格 Open 仍通过 ErrorHandler 报告精确的序号/LSN 区间。
+	w.flushRecoveryReports()
 	if w.active != nil {
 		w.active.closeWriter()
 		w.active = nil
@@ -358,7 +400,7 @@ func (w *WAL) abortOpen() {
 // metaCurrent reports whether persisted META already matches the in-memory
 // state. | metaCurrent 报告已持久化 META 是否已与内存状态一致。
 func (w *WAL) metaCurrent() bool {
-	if w.meta == nil || !w.meta.hasState || w.meta.upgrade {
+	if w.meta == nil || !w.meta.hasState || w.meta.upgrade || w.meta.forceRewrite {
 		return false
 	}
 	cur := w.metaSnapshot()
@@ -379,9 +421,13 @@ func (w *WAL) relaxNoSyncMetaBaseline() {
 	}
 	if w.meta.state.nextLSN > w.nextLSN {
 		w.meta.state.nextLSN = w.nextLSN
+		w.meta.forceRewrite = true
+		w.metaRollback = true
 	}
 	if w.meta.state.commitSeq > w.commitSeq {
 		w.meta.state.commitSeq = w.commitSeq
+		w.meta.forceRewrite = true
+		w.metaRollback = true
 	}
 }
 
@@ -393,7 +439,11 @@ func (w *WAL) persistMetaIfChanged() error {
 	if w.metaCurrent() {
 		return nil
 	}
-	if err := w.meta.write(w.metaSnapshot()); err != nil {
+	if w.meta.forceRewrite {
+		if err := w.meta.writeBoth(w.metaSnapshot()); err != nil {
+			return err
+		}
+	} else if err := w.meta.write(w.metaSnapshot()); err != nil {
 		return err
 	}
 	// A META rewrite means the durable state changed; make sure Close mirrors
@@ -510,6 +560,9 @@ func (w *WAL) Stats() Stats {
 	entries, indexBytes := w.idxcache.stats()
 	s.IndexCacheEntries = uint64(entries)
 	s.IndexCacheBytes = uint64(indexBytes)
+	if vs, ok := w.opts.backup.(VerifyStats); ok {
+		s.BackupVerifyCRCReads, s.BackupVerifyCacheHits = vs.VerifyStats()
+	}
 	s.BackupPending = w.backupPendingCount()
 	if w.gaps != nil {
 		s.RecoveryGapIntervals = w.gaps.count()
@@ -732,8 +785,13 @@ func (w *WAL) AppendAsync(rec Record) (*AppendFuture, error) {
 		return nil, err
 	}
 	future := newAppendFuture()
-	req := &appendRequest{kind: kindData, recs: []Record{rec}, async: true, future: future}
+	req := w.acquireRequest(kindData)
+	req.one[0] = rec
+	req.recs = req.one[:1]
+	req.async = true
+	req.future = future
 	if err := w.admit(nil, req, true); err != nil {
+		w.releaseRequest(req)
 		return nil, err
 	}
 	return future, nil
@@ -817,8 +875,8 @@ func (w *WAL) acquireRequest(kind reqKind) *appendRequest {
 	if req == nil {
 		return &appendRequest{kind: kind, done: make(chan appendResult, 1)}
 	}
-	done, dedupBuf := req.done, req.dedupBuf
-	*req = appendRequest{kind: kind, done: done, dedupBuf: dedupBuf}
+	done, dedupBuf, timestamps := req.done, req.dedupBuf, req.timestamps
+	*req = appendRequest{kind: kind, done: done, dedupBuf: dedupBuf, timestamps: timestamps}
 	return req
 }
 
@@ -843,17 +901,50 @@ func (w *WAL) releaseRequest(req *appendRequest) {
 	if cap(req.dedupBuf) > 4096 {
 		req.dedupBuf = nil
 	}
+	if cap(req.timestamps) > 4096 {
+		req.timestamps = nil
+	}
 	w.reqPool.Put(req)
 }
 
 // control enqueues a control request and waits for the writer. | control 入队控制请求并等待写入协程。
 func (w *WAL) control(ctx context.Context, kind reqKind) (appendResult, error) {
-	req := &appendRequest{kind: kind, done: make(chan appendResult, 1)}
+	req := w.acquireControlRequest(kind)
 	if err := w.admit(ctx, req, false); err != nil {
+		w.releaseControlRequest(req)
 		return appendResult{}, err
 	}
 	res := <-req.done
+	w.releaseControlRequest(req)
 	return res, res.err
+}
+
+// acquireControlRequest returns a pooled one-shot control request. The caller
+// must release it after receiving exactly one result (or after admit fails). |
+// acquireControlRequest 返回池化的一次性控制请求；调用方在收到恰好一个结果
+// （或 admit 失败）后必须归还。
+func (w *WAL) acquireControlRequest(kind reqKind) *appendRequest {
+	v, _ := w.ctrlPool.Get().(*appendRequest)
+	if v == nil {
+		return &appendRequest{kind: kind, done: make(chan appendResult, 1)}
+	}
+	done := v.done
+	*v = appendRequest{kind: kind, done: done}
+	return v
+}
+
+// releaseControlRequest returns a drained control request to the pool. |
+// releaseControlRequest 把已排空的控制请求归还池。
+func (w *WAL) releaseControlRequest(req *appendRequest) {
+	if req == nil || req.done == nil {
+		return
+	}
+	req.keyID = 0
+	req.beforeLSN = 0
+	req.recs = nil
+	req.txn = nil
+	req.future = nil
+	w.ctrlPool.Put(req)
 }
 
 // Sync flushes pending writes and returns after they are durable. | Sync 刷新待同步写入并在持久化后返回。
@@ -880,11 +971,14 @@ func (w *WAL) SetActiveKey(id uint32) error {
 	if w.opts.readOnly {
 		return ErrReadOnly
 	}
-	req := &appendRequest{kind: kindSetActiveKey, keyID: id, done: make(chan appendResult, 1)}
+	req := w.acquireControlRequest(kindSetActiveKey)
+	req.keyID = id
 	if err := w.admit(nil, req, false); err != nil {
+		w.releaseControlRequest(req)
 		return err
 	}
 	res := <-req.done
+	w.releaseControlRequest(req)
 	return res.err
 }
 
@@ -895,11 +989,14 @@ func (w *WAL) Truncate(beforeLSN uint64) (int, error) {
 	if w.opts.readOnly {
 		return 0, ErrReadOnly
 	}
-	req := &appendRequest{kind: kindTruncate, beforeLSN: beforeLSN, done: make(chan appendResult, 1)}
+	req := w.acquireControlRequest(kindTruncate)
+	req.beforeLSN = beforeLSN
 	if err := w.admit(nil, req, false); err != nil {
+		w.releaseControlRequest(req)
 		return 0, err
 	}
 	res := <-req.done
+	w.releaseControlRequest(req)
 	return res.segments, res.err
 }
 
@@ -955,9 +1052,15 @@ func (w *WAL) doClose() error {
 			}
 		} else if w.active != nil {
 			// No worker was ever started, so no writer drained the active
-			// segment. Recovery only leaves an empty segment here; close it. |
-			// 从未启动 worker 时没有 writer 排空活动段；恢复在此只会留下空段，
-			// 直接关闭句柄。
+			// segment. Recovery only leaves an empty segment here; seal it so
+			// losing the file later is provably harmless. | 从未启动 worker 时
+			// 没有 writer 排空活动段；恢复在此只会留下空段，直接封存，使之后
+			// 丢失该文件可证明无害。
+			if !w.opts.readOnly {
+				if err := w.sealSegment(w.active, true); err != nil {
+					w.setWriterErr(err)
+				}
+			}
 			w.active.closeWriter()
 			w.active = nil
 		}
@@ -970,6 +1073,11 @@ func (w *WAL) doClose() error {
 		firstErr = w.writerErr
 	}
 	w.writerErrMu.Unlock()
+	// A poisoned WAL must not report a successful final durability barrier. |
+	// 已 poison 的 WAL 不得把最终持久性屏障报告为成功。
+	if firstErr == nil {
+		firstErr = w.poisonedErr()
+	}
 	if w.poisonedErr() == nil && firstErr == nil && !w.opts.readOnly {
 		if err := w.persistMetaIfChanged(); err != nil {
 			firstErr = err

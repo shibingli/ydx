@@ -54,6 +54,78 @@ func TestWaitAppliedAfterClose(t *testing.T) {
 	}
 }
 
+// TestForwardedReadBound verifies an active read round rejects forwarded reads
+// beyond the parked-read limit instead of retaining unbounded contexts. |
+// TestForwardedReadBound 验证活动读轮次在超过暂存读上限时拒绝转发读，而不是保留
+// 无界上下文。
+func TestForwardedReadBound(t *testing.T) {
+	n := &Node{
+		id:               1,
+		state:            StateLeader,
+		term:             3,
+		leader:           1,
+		cfg:              Config{DisableLeaseRead: true, DisableCheckQuorum: true},
+		metrics:          newMetrics(),
+		pendingReadLimit: 1,
+		readRound:        &readRound{id: 7, acks: map[NodeID]bool{}},
+		progress:         map[NodeID]*progress{},
+	}
+	n.answerForwardedRead(2, encodeRemoteReadContext(1, 1))
+	if len(n.readRound.remote) != 1 {
+		t.Fatalf("pending forwarded reads = %d, want 1", len(n.readRound.remote))
+	}
+	n.answerForwardedRead(2, encodeRemoteReadContext(1, 2))
+	if len(n.readRound.remote) != 1 {
+		t.Fatalf("bound exceeded: pending forwarded reads = %d, want 1", len(n.readRound.remote))
+	}
+	if len(n.outBuf) != 1 || n.outBuf[0].Type != MsgReadIndexResp || !n.outBuf[0].Reject {
+		t.Fatalf("outbound = %+v, want one read-index rejection", n.outBuf)
+	}
+}
+
+// TestFutureStoreFailAllCount verifies the failure count matches the number of
+// registered futures so futures_failed is per future, not per event. |
+// TestFutureStoreFailAllCount 验证失败计数与已注册 Future 数量一致，使
+// futures_failed 按 Future 而非按事件计数。
+func TestFutureStoreFailAllCount(t *testing.T) {
+	store := newFutureStore()
+	store.add(newFuture(1, 1))
+	store.add(newFuture(2, 1))
+	if got := store.failAll(ErrLeadershipLost); got != 2 {
+		t.Fatalf("failAll counted %d, want 2", got)
+	}
+	if got := store.failAll(ErrLeadershipLost); got != 0 {
+		t.Fatalf("second failAll counted %d, want 0", got)
+	}
+}
+
+// TestFuturesFailedIncludesQueuedProposals verifies the shutdown counter covers
+// queued proposals and an in-flight membership future in addition to the
+// registered store. | TestFuturesFailedIncludesQueuedProposals 验证停机计数除已注册
+// 存储外还覆盖排队提案与在途成员变更 Future。
+func TestFuturesFailedIncludesQueuedProposals(t *testing.T) {
+	queue := newProposalQueue(64)
+	if err := queue.push(newProposalWithFuture(nil, true, newFuture(0, 0))); err != nil {
+		t.Fatalf("queue proposal: %v", err)
+	}
+	store := newFutureStore()
+	store.add(newFuture(1, 1))
+	membershipFuture := newFuture(0, 0)
+	n := &Node{
+		id:             1,
+		metrics:        newMetrics(),
+		proposals:      queue,
+		futures:        store,
+		remoteReads:    newRemoteReadStore(),
+		snapshotDoneCh: make(chan struct{}, 1),
+		pendingConf:    &pendingConf{future: membershipFuture},
+	}
+	n.failWaiters(ErrStopped)
+	if got := n.metrics.snapshot().FuturesFailed; got != 3 {
+		t.Fatalf("futures_failed = %d, want 3 (queued, stored, membership)", got)
+	}
+}
+
 // TestInvalidTransportDoesNotBootstrap verifies a failed New leaves storage
 // untouched. | TestInvalidTransportDoesNotBootstrap 验证失败的 New 不修改存储。
 func TestInvalidTransportDoesNotBootstrap(t *testing.T) {

@@ -1,8 +1,13 @@
 package raft
 
 import (
+	"crypto/hkdf"
+	"crypto/sha256"
+	"strconv"
 	"sync"
 	"time"
+
+	"github.com/shibingli/ydx/errs"
 )
 
 // Frame freshness metadata is optional and HMAC-covered. A frame carries a
@@ -20,6 +25,35 @@ type frameAuth struct {
 	counter     uint64
 	incarnation uint64
 }
+
+// Inner frame versions. Version 1 is the original header without group
+// binding; version 2 adds an eight-byte group ID that is covered by both the
+// CRC and the transport HMAC. Version 2 is only produced and accepted when a
+// transport opts into DerivePerGroupKeys, so the default wire format stays
+// byte-for-byte compatible. | 内层帧版本。版本 1 是无组绑定的原始帧头；版本 2 增加
+// 八字节组 ID，并由 CRC 与传输层 HMAC 双重覆盖。只有传输显式启用
+// DerivePerGroupKeys 时才会生成或接受版本 2，因此默认线格式保持逐字节兼容。
+const (
+	// httpFrameVersionLegacy is the original frame header: magic, version,
+	// flags, CRC and payload. | httpFrameVersionLegacy 是原始帧头：magic、版本、
+	// 标志、CRC 与负载。
+	httpFrameVersionLegacy = byte(1)
+	// httpFrameVersionGroupKey binds the group ID into the authenticated header.
+	// | httpFrameVersionGroupKey 将组 ID 绑定到被认证的帧头中。
+	httpFrameVersionGroupKey = byte(2)
+	// httpFlagGroupKey marks a version 2 frame carrying a group ID. |
+	// httpFlagGroupKey 标记携带组 ID 的版本 2 帧。
+	httpFlagGroupKey = byte(1 << 2)
+	// groupKeyInfoPrefix is the HKDF info prefix for one group subkey. |
+	// groupKeyInfoPrefix 是单组子密钥的 HKDF info 前缀。
+	groupKeyInfoPrefix = "raft/group/"
+	// maxDerivedGroupKeys bounds the per-transport subkey cache. Only shared
+	// secret holders can reach derivation, but an authenticated peer could name
+	// arbitrary groups; the bound keeps memory flat. | maxDerivedGroupKeys 限制
+	// 每个传输的子密钥缓存。只有共享密钥持有者能到达派生路径，但已认证对端可以声明任意
+	// 组；该上限保持内存恒定。
+	maxDerivedGroupKeys = 1024
+)
 
 const (
 	// flagFrameAuth marks a frame whose payload starts with timestamp, counter
@@ -40,6 +74,204 @@ const (
 	maxRetiredInvocations = 32
 )
 
+// frameKeyring selects the HMAC key for one frame. Without per-group keys every
+// frame uses the shared secret directly and the wire format is the original
+// version 1. With DerivePerGroupKeys each Raft group without an explicit secret
+// gets an independent HKDF-SHA256 subkey derived from the shared secret and the
+// info string "raft/group/<group>"; the group ID is carried in the
+// authenticated version 2 header. Groups listed in GroupSecrets use their own
+// secret directly, which is true isolation: a peer that holds only group A's
+// secret cannot derive or forge group B's key. A receiver reads the claimed
+// group, selects that group's key and verifies the HMAC over the header and
+// payload. Because the group ID is inside the MAC, a frame signed for one group
+// cannot be relabelled for another group.
+//
+// DerivePerGroupKeys and GroupSecrets are wire-format changes and must be
+// enabled on every peer serving the affected groups at once: a version 1 frame
+// received by a group-bound transport, or a version 2 frame received by a
+// legacy transport, is rejected with a corrupt-frame error instead of being
+// reinterpreted. With GroupSecrets, listed groups use the explicit secret,
+// unlisted groups fall back to HKDF(SharedSecret), and a group with neither
+// fails closed with ErrKeyNotFound. | frameKeyring 为单个帧选择 HMAC 密钥。未启用
+// 按组密钥时所有帧直接使用共享密钥，线格式保持原始版本 1。启用 DerivePerGroupKeys 后，
+// 没有显式密钥的组使用由共享密钥与 info 字符串 "raft/group/<group>" 经 HKDF-SHA256
+// 派生的独立子密钥；组 ID 位于被认证的版本 2 帧头中。GroupSecrets 中列出的组直接使用
+// 自己的密钥，这是真正的隔离：只持有 A 组密钥的对端无法派生或伪造 B 组的密钥。接收方
+// 读取声明的组、选择该组密钥并校验覆盖帧头与负载的 HMAC。由于组 ID 在 MAC 覆盖范围内，
+// 为某个组签发的帧无法改标为另一个组。
+//
+// DerivePerGroupKeys 与 GroupSecrets 是线格式变更，必须对所有服务这些组的对端同时
+// 启用：组绑定传输收到版本 1 帧，或旧传输收到版本 2 帧，都会以帧损坏错误拒绝，而不会
+// 重新解释。启用 GroupSecrets 后，列出的组使用显式密钥，未列出的组回退到
+// HKDF(SharedSecret)，两者都没有的组以 ErrKeyNotFound 直接拒绝。
+type frameKeyring struct {
+	master       []byte
+	perGroup     bool
+	groupSecrets map[GroupID][]byte
+
+	mu      sync.Mutex
+	derived map[GroupID][]byte
+}
+
+// newFrameKeyring copies one shared secret and optionally enables HKDF
+// per-group subkeys. | newFrameKeyring 复制共享密钥，并可选启用 HKDF 按组子密钥。
+func newFrameKeyring(secret []byte, perGroup bool) *frameKeyring {
+	kr := &frameKeyring{perGroup: perGroup}
+	if len(secret) > 0 {
+		kr.master = append([]byte(nil), secret...)
+	}
+	if perGroup {
+		kr.derived = make(map[GroupID][]byte, 8)
+	}
+	return kr
+}
+
+// newFrameKeyringSecrets copies one shared secret and an explicit per-group
+// secret map. Every group secret must be non-empty and at least 16 bytes;
+// GroupSecrets implies the version 2 group-bound wire format. The caller's map
+// and slices are copied, so later caller mutations cannot change frame keys. |
+// newFrameKeyringSecrets 复制共享密钥与显式的按组密钥表。每个组密钥必须非空且至少
+// 16 字节；GroupSecrets 隐含版本 2 组绑定线格式。调用方的 map 与切片都会被复制，
+// 之后的修改不会改变帧密钥。
+func newFrameKeyringSecrets(secret []byte, derive bool, groupSecrets map[GroupID][]byte) (*frameKeyring, error) {
+	kr := newFrameKeyring(secret, derive)
+	if len(groupSecrets) == 0 {
+		return kr, nil
+	}
+	kr.groupSecrets = make(map[GroupID][]byte, len(groupSecrets))
+	for group, groupSecret := range groupSecrets {
+		if len(groupSecret) == 0 {
+			return nil, errs.Detail(ErrInvalidConfig, "group %d secret is empty", group)
+		}
+		if len(groupSecret) < 16 {
+			return nil, errs.Detail(ErrInvalidConfig, "group %d secret must be at least 16 bytes", group)
+		}
+		kr.groupSecrets[group] = append([]byte(nil), groupSecret...)
+	}
+	// GroupSecrets always selects the authenticated version 2 header, even when
+	// DerivePerGroupKeys is off. | GroupSecrets 始终选择被认证的版本 2 帧头，即使
+	// DerivePerGroupKeys 未启用。
+	kr.perGroup = true
+	if kr.derived == nil {
+		kr.derived = make(map[GroupID][]byte, 8)
+	}
+	return kr, nil
+}
+
+// secured reports whether frames carry a MAC. | secured 报告帧是否携带 MAC。
+func (k *frameKeyring) secured() bool {
+	return k != nil && (len(k.master) > 0 || len(k.groupSecrets) > 0)
+}
+
+// groupBound reports whether frames must use the version 2 group header. |
+// groupBound 报告帧是否必须使用版本 2 组头。
+func (k *frameKeyring) groupBound() bool { return k != nil && k.perGroup }
+
+// key returns the MAC key for one group. An explicit group secret wins; an
+// unlisted group uses the shared secret directly in legacy mode or its HKDF
+// subkey in group-bound mode. A group with neither fails closed with
+// ErrKeyNotFound. | key 返回某个组的 MAC 密钥。显式组密钥优先；未列出的组在旧模式
+// 直接使用共享密钥，在组绑定模式使用其 HKDF 子密钥。两者都没有的组以
+// ErrKeyNotFound 直接拒绝。
+func (k *frameKeyring) key(group GroupID) ([]byte, error) {
+	if k == nil {
+		return nil, nil
+	}
+	if secret, ok := k.groupSecrets[group]; ok {
+		return secret, nil
+	}
+	if len(k.master) == 0 {
+		if !k.secured() {
+			return nil, nil
+		}
+		return nil, errs.Detail(ErrKeyNotFound,
+			"no frame key for group %d | 组 %d 没有帧密钥", group, group)
+	}
+	if !k.perGroup {
+		return k.master, nil
+	}
+	return k.derive(group)
+}
+
+// checkGroup reports whether a frame for group can be authenticated before any
+// queueing happens. Insecure transports allow every group; group-bound
+// transports without a key for the group fail closed with ErrKeyNotFound. |
+// checkGroup 在入队前报告某个组的帧能否被认证。不加密传输允许所有组；组绑定传输
+// 缺少该组密钥时以 ErrKeyNotFound 直接拒绝。
+func (k *frameKeyring) checkGroup(group GroupID) error {
+	if k == nil || !k.secured() {
+		return nil
+	}
+	if _, ok := k.groupSecrets[group]; ok {
+		return nil
+	}
+	if len(k.master) > 0 {
+		return nil
+	}
+	return errs.Detail(ErrKeyNotFound,
+		"no frame key for group %d | 组 %d 没有帧密钥", group, group)
+}
+
+// derive returns the cached HKDF-SHA256 subkey for one group. |
+// derive 返回某个组缓存的 HKDF-SHA256 子密钥。
+func (k *frameKeyring) derive(group GroupID) ([]byte, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if key, ok := k.derived[group]; ok {
+		return key, nil
+	}
+	info := groupKeyInfoPrefix + strconv.FormatUint(uint64(group), 10)
+	key, err := hkdf.Key(sha256.New, k.master, nil, info, sha256.Size)
+	if err != nil {
+		return nil, errs.Wrap(err, ErrInvalidConfig)
+	}
+	if len(k.derived) >= maxDerivedGroupKeys {
+		// Reset instead of evicting one entry: the map stays bounded and a
+		// legitimate cluster has far fewer groups than the bound. | 直接重置而非
+		// 逐项淘汰：map 保持有界，而真实集群的组数远低于该上限。
+		k.derived = make(map[GroupID][]byte, 8)
+	}
+	k.derived[group] = key
+	return key, nil
+}
+
+// keyForFrame selects the MAC key for an encoded frame. The group ID used for
+// version 2 frames is read from the unauthenticated header and is only trusted
+// after the HMAC over the whole header and payload verifies. The function
+// rejects mixed configurations explicitly so a legacy and a per-group peer can
+// never silently reinterpret each other's frames. | keyForFrame 为已编码帧选择
+// MAC 密钥。版本 2 帧的组 ID 来自尚未认证的帧头，只有在覆盖整个帧头与负载的 HMAC
+// 校验通过后才可信。该函数显式拒绝混合配置，使旧对端与按组对端永远不会静默地重新
+// 解释彼此的帧。
+func (k *frameKeyring) keyForFrame(frame []byte) ([]byte, error) {
+	meta, err := parseFrameMeta(frame)
+	if err != nil {
+		return nil, err
+	}
+	if k.groupBound() && !k.secured() {
+		return nil, errs.Detail(ErrInvalidConfig, "per-group frame keys require a shared secret")
+	}
+	if !k.secured() {
+		if meta.version != httpFrameVersionLegacy {
+			return nil, errs.Detail(ErrCorrupt, "frame version %d requires per-group keys", meta.version)
+		}
+		return nil, nil
+	}
+	if k.perGroup {
+		if meta.version != httpFrameVersionGroupKey {
+			return nil, errs.Detail(ErrCorrupt,
+				"per-group keys require frame version %d, got %d",
+				httpFrameVersionGroupKey, meta.version)
+		}
+		return k.key(meta.group)
+	}
+	if meta.version != httpFrameVersionLegacy {
+		return nil, errs.Detail(ErrCorrupt,
+			"frame version %d requires DerivePerGroupKeys", meta.version)
+	}
+	return k.master, nil
+}
+
 // frameWatermark is the highest accepted counter for one sender incarnation. |
 // frameWatermark 是一个发送方 incarnation 已接受的最高计数器。
 type frameWatermark struct {
@@ -52,9 +284,24 @@ type frameWatermark struct {
 // replayGuard enforces the freshness window and counter monotonicity per
 // sender incarnation. State is O(1) per sender plus a small retired-incarnation
 // ring, so a sender restart cannot be confused with a replay and a clock step
-// can never lower the ordering watermark. | replayGuard 按发送方 incarnation 强制
+// can never lower the ordering watermark.
+//
+// State is per transport instance and keyed by the claimed sender ID. A member
+// that runs one TCP, HTTP and RDMA transport keeps three independent guards and
+// three independent counter sequences, which is correct because each transport
+// is a separate receive path. Two different processes must not send on the same
+// transport under one NodeID with FrameMaxAge enabled: their incarnation IDs
+// would retire each other's watermarks. A stream connection additionally binds
+// the first frame's sender (see streamTransport.readLoop), so a single
+// connection cannot switch identities. | replayGuard 按发送方 incarnation 强制
 // 新鲜度窗口与计数器单调性。每个发送方 O(1) 状态加一个小的旧 incarnation 环，使
 // 发送方重启不会被误判为重放，时钟回拨也不会降低顺序水位。
+//
+// 状态按传输实例隔离并以声明的发送方 ID 为键。同一成员运行 TCP、HTTP 与 RDMA
+// 三个传输时各有独立守卫与独立计数器序列，这是正确的，因为每条传输是独立的接收
+// 路径。启用 FrameMaxAge 时，不得有两个不同进程在同一传输上使用同一 NodeID 发送：
+// 它们的 incarnation 会互相淘汰对方的水位。流式连接还会把首帧的发送方绑定到连接
+// （见 streamTransport.readLoop），因此单条连接不能在帧之间切换身份。
 type replayGuard struct {
 	mu      sync.Mutex
 	maxAge  time.Duration

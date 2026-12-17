@@ -9,15 +9,21 @@ import (
 )
 
 // ProposeAsync appends data to the log and returns a Future. It copies data, so
-// the caller may reuse its buffer immediately. | ProposeAsync 将 data 追加到日志并
-// 返回 Future。它会复制 data，调用方可立即复用原缓冲。
+// the caller may reuse its buffer immediately. The Future's Index and Term are
+// assigned atomically when the proposal enters the leader's log, so they may
+// read as zero until then; Wait returns the final values on success. | ProposeAsync
+// 将 data 追加到日志并返回 Future。它会复制 data，调用方可立即复用原缓冲。提案进入
+// 领导者日志时以原子方式分配 Future 的 Index 与 Term，因此在此之前可能读到零；
+// Wait 成功时返回最终值。
 func (n *Node) ProposeAsync(ctx context.Context, data []byte) (*Future, error) {
 	return n.propose(ctx, data, false)
 }
 
 // ProposeOwned is ProposeAsync without the defensive copy. The caller transfers
-// ownership of data and must not modify it afterwards. | ProposeOwned 是免防御性
-// 复制的 ProposeAsync。调用方转移 data 所有权，之后不得修改。
+// ownership of data and must not modify it afterwards, including while the
+// returned Future is still pending. Index/Term validity matches ProposeAsync.
+// | ProposeOwned 是免防御性复制的 ProposeAsync。调用方转移 data 所有权，之后不得
+// 修改，包括返回的 Future 仍在等待期间。Index/Term 的有效性与 ProposeAsync 相同。
 func (n *Node) ProposeOwned(ctx context.Context, data []byte) (*Future, error) {
 	return n.propose(ctx, data, true)
 }
@@ -59,9 +65,12 @@ func (n *Node) proposeWithFuture(ctx context.Context, data []byte, owned bool, f
 
 // Propose appends data and waits until it is committed and applied. Synchronous
 // proposals reuse their Future object after a completed wait, removing one
-// channel allocation per proposal from the hot path. | Propose 追加 data，并等待其
-// 被提交与应用。同步提案在等待完成后复用 Future 对象，从热路径移除每个提案一次的
-// 通道分配。
+// channel allocation per proposal from the hot path. On ErrLeadershipLost the
+// command may or may not have committed; retrying is safe for idempotent
+// commands. A successful Result carries the committed Index and Term. | Propose
+// 追加 data，并等待其被提交与应用。同步提案在等待完成后复用 Future 对象，从热路径
+// 移除每个提案一次的通道分配。返回 ErrLeadershipLost 时命令可能已提交也可能没有；
+// 对幂等命令可安全重试。成功的 Result 携带已提交的 Index 与 Term。
 func (n *Node) Propose(ctx context.Context, data []byte) (Result, error) {
 	f := n.getFuture()
 	p, err := n.proposeWithFuture(ctx, data, false, f, true)
@@ -77,10 +86,18 @@ func (n *Node) Propose(ctx context.Context, data []byte) (Result, error) {
 	return res, err
 }
 
-// ReadIndex returns a committed index that is linearizable with respect to the
+// ReadIndex returns a read index that is linearizable with respect to the
 // caller's invocation. Callers must wait for Applied >= index (use WaitApplied)
-// before reading the state machine. | ReadIndex 返回与调用时刻线性一致的已提交
-// 索引。调用方必须等待 Applied >= index（可用 WaitApplied）后再读取状态机。
+// before reading the state machine. On a leader the call joins the active
+// heartbeat round or is served from the lease; on a follower it forwards one
+// MsgReadIndex carrying only a 16-byte epoch/sequence context and waits for the
+// leader's answer. The caller's context bounds the wait and is never retained
+// beyond the call; parked forwarded contexts are bounded by MaxPendingReads.
+// | ReadIndex 返回与调用时刻线性一致的读索引。调用方必须等待 Applied >= index
+// （可用 WaitApplied）后再读取状态机。在领导者上，该调用加入活动心跳轮次或由租约
+// 直接服务；在跟随者上，它转发一条仅携带 16 字节纪元/序号上下文的 MsgReadIndex，
+// 并等待领导者应答。调用方上下文只约束等待时长，绝不会在调用结束后被保留；暂存的
+// 转发上下文受 MaxPendingReads 限制。
 func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 	if n.stopped.Load() {
 		return 0, ErrStopped
@@ -159,9 +176,13 @@ func (n *Node) WaitApplied(ctx context.Context, index uint64) error {
 	}
 }
 
-// Barrier performs a linearizable read barrier: it confirms leadership and
-// waits until every entry committed before the call is applied locally. | Barrier
-// 执行线性一致读屏障：确认领导权，并等待调用前提交的所有日志项在本地应用。
+// Barrier performs a linearizable read barrier: it confirms leadership with the
+// same rules as ReadIndex (lease, heartbeat round, or forwarding on a follower)
+// and waits until every entry committed before the call is applied locally. It
+// returns only the error; use ReadIndex when the index itself is needed. |
+// Barrier 执行线性一致读屏障：按与 ReadIndex 相同的规则确认领导权（租约、心跳轮次，
+// 或在跟随者上转发），并等待调用前提交的所有日志项在本地应用。它只返回错误；需要
+// 索引本身时使用 ReadIndex。
 func (n *Node) Barrier(ctx context.Context) error {
 	index, err := n.ReadIndex(ctx)
 	if err != nil {

@@ -265,6 +265,92 @@ func TestCorruptAcknowledgedFinalMarkerIsCorrupt(t *testing.T) {
 	}
 }
 
+// TestMiddleCorruptionIsCorruptForActiveSyncAlways verifies the fail-safe
+// marker corroboration for the unsealed active segment: META.nextLSN is stale
+// there, so a self-consistent marker after damage must still be confirmed
+// corruption under the default SyncAlways/syncOnRotate policy. Truncating at
+// LastLSN=1 would silently lose later fsynced batches. Read-only recovery must
+// reach the same verdict. | 验证未封活动段的失败安全标记佐证：该段的 META.nextLSN
+// 是陈旧的，默认 SyncAlways/syncOnRotate 下损坏后的自洽标记仍必须被认定为已确认
+// 损坏；截断到 LastLSN=1 会静默丢失后续已 fsync 批次。只读恢复必须得出相同结论。
+func TestMiddleCorruptionIsCorruptForActiveSyncAlways(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if _, err := w.Append(ctx, Record{Data: bytes.Repeat([]byte{byte('a' + i)}, 64)}); err != nil {
+			_ = w.Close()
+			t.Fatal(err)
+		}
+	}
+	// Copy the crash state before Close writes META/MANIFEST/seal metadata. |
+	// 在 Close 写入 META/MANIFEST/封段元数据前复制崩溃状态。
+	crash := copyWALDirForTest(t, dir)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := segmentPath(crash, 1)
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	var target int64 = -1
+	users := 0
+	for off := int64(segmentHeaderSize); off < info.Size(); {
+		var raw [recordHeaderSize]byte
+		if err := readAtFull(f, raw[:], off); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		hdr, err := parseRecordHeader(raw[:])
+		if err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if hdr.flags&recordFlagCommitMark == 0 && hdr.codec != codecTxnControl {
+			users++
+			if users == 2 {
+				target = off + int64(hdr.headerLen) + 1
+				break
+			}
+		}
+		off += int64(hdr.size)
+	}
+	if target < 0 {
+		_ = f.Close()
+		t.Fatal("second user record not found")
+	}
+	var one [1]byte
+	if err := readAtFull(f, one[:], target); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	one[0] ^= 0xff
+	if _, err := f.WriteAt(one[:], target); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if _, err := Open(copyWALDirForTest(t, crash)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("Open with middle corruption err = %v, want ErrCorrupt (not truncation)", err)
+	}
+	if _, err := Open(copyWALDirForTest(t, crash), WithReadOnly(true)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("read-only Open with middle corruption err = %v, want ErrCorrupt", err)
+	}
+}
+
 // TestGarbageTailAfterLastMarkerIsTruncated verifies that a long tail of
 // repetitive garbage after the last commit marker is discarded as an
 // unacknowledged tail and that the committed prefix remains readable. |

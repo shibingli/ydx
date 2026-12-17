@@ -120,8 +120,8 @@ func TestFileStorageEncryptedHardStateWrongKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if _, err := reopened.Load(); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("wrong hard-state key error = %v, want ErrCorrupt", err)
+	if _, err := reopened.Load(); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("wrong hard-state key error = %v, want ErrInvalidKey", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,7 +210,7 @@ func TestFileStorageSeparateSnapshotDir(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || rec.Snapshot.Index != 4 || string(rec.Snapshot.Data) != "four" {
+	if rec.Snapshot == nil || rec.Snapshot.Index != 4 || string(snapshotPayloadBytes(t, rec.Snapshot)) != "four" {
 		t.Fatalf("snapshot = %+v", rec.Snapshot)
 	}
 }
@@ -250,7 +251,7 @@ func TestFileStorageMergedSnapshotMarkerRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || rec.Snapshot.Index != 10 || string(rec.Snapshot.Data) != "ten" {
+	if rec.Snapshot == nil || rec.Snapshot.Index != 10 || string(snapshotPayloadBytes(t, rec.Snapshot)) != "ten" {
 		t.Fatalf("snapshot = %+v", rec.Snapshot)
 	}
 	if len(rec.Entries) != 2 || rec.Entries[0].Index != 11 || rec.Entries[1].Index != 12 {
@@ -258,5 +259,29 @@ func TestFileStorageMergedSnapshotMarkerRecovery(t *testing.T) {
 	}
 	if rec.HardState.Commit != 12 {
 		t.Fatalf("hard state = %+v", rec.HardState)
+	}
+}
+
+// TestPersistErrorFailsPendingActions verifies a failed durable batch resolves
+// its deferred callbacks with the error, and a later success cannot run them.
+// | TestPersistErrorFailsPendingActions 验证失败的持久批次以错误结束其延迟回调，
+// 后续成功也不得再运行它们。
+func TestPersistErrorFailsPendingActions(t *testing.T) {
+	n := &Node{term: 1, metrics: newMetrics(), fatalCh: make(chan error, 1)}
+	var got error
+	calls := 0
+	n.pending = []deferredAction{{seq: 1, fn: func(err error) {
+		calls++
+		got = err
+	}}}
+	n.handlePersistAck(persistAck{maxSeq: 1, err: ErrStorage})
+	if calls != 1 || !errors.Is(got, ErrStorage) {
+		t.Fatalf("pending callback calls=%d err=%v", calls, got)
+	}
+	// A late success ack must not run the already-failed callback again. |
+	// 迟到的成功确认不得再次运行已失败的回调。
+	n.handlePersistAck(persistAck{maxSeq: 2})
+	if calls != 1 {
+		t.Fatalf("late success ran the failed callback: %d", calls)
 	}
 }

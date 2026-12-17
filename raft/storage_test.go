@@ -117,7 +117,7 @@ func TestFileStorageSnapshotKeepsTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || rec.Snapshot.Index != 10 || string(rec.Snapshot.Data) != "state" {
+	if rec.Snapshot == nil || rec.Snapshot.Index != 10 || string(snapshotPayloadBytes(t, rec.Snapshot)) != "state" {
 		t.Fatalf("snapshot = %+v", rec.Snapshot)
 	}
 	if len(rec.Entries) != 2 || rec.Entries[0].Index != 11 {
@@ -520,7 +520,7 @@ func TestFileStorageWritesSnapshotFromStagedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || !bytes.Equal(rec.Snapshot.Data, payload) {
+	if rec.Snapshot == nil || !bytes.Equal(snapshotPayloadBytes(t, rec.Snapshot), payload) {
 		t.Fatalf("recovered snapshot = %+v", rec.Snapshot)
 	}
 }
@@ -568,7 +568,7 @@ func TestFileStorageWritesEncryptedSnapshotFromStagedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || !bytes.Equal(rec.Snapshot.Data, payload) {
+	if rec.Snapshot == nil || !bytes.Equal(snapshotPayloadBytes(t, rec.Snapshot), payload) {
 		t.Fatalf("recovered encrypted snapshot = %+v", rec.Snapshot)
 	}
 }

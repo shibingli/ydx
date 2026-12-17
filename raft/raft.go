@@ -13,9 +13,11 @@ import (
 
 // Node is one Raft replica. Create it with New; it starts immediately. All
 // exported methods are safe for concurrent use except Close, which must not be
-// called from a callback running on the Raft event loop. | Node 是一个 Raft 副本。
-// 用 New 创建后立即启动。除 Close 外所有导出方法都可并发使用；Close 不得在 Raft
-// 事件循环的回调中调用。
+// called from a callback running on the Raft event loop. A successfully created
+// Node owns its Storage and Transport: Close releases both exactly once. | Node
+// 是一个 Raft 副本。用 New 创建后立即启动。除 Close 外所有导出方法都可并发使用；
+// Close 不得在 Raft 事件循环的回调中调用。成功创建的 Node 拥有其 Storage 与
+// Transport：Close 恰好释放两者一次。
 type Node struct {
 	futurePool   sync.Pool
 	proposalPool sync.Pool
@@ -44,6 +46,7 @@ type Node struct {
 	snapshotReadyCh chan snapshotReady
 	snapshotFileCh  chan snapshotFileResult
 	snapshotConfCh  chan *snapshotConfRequest
+	snapshotLoadCh  chan snapshotLoadRequest
 	snapshotCh      chan *snapshotRequest
 	campaignCh      chan *campaignRequest
 	transferCh      chan *transferRequest
@@ -112,6 +115,23 @@ type Node struct {
 	committed      uint64
 	sentApplied    uint64
 	persistedIndex uint64
+	// logEpoch increments whenever the log is replaced by a snapshot. Persist
+	// callbacks captured before that replacement must not advance persistedIndex
+	// or acknowledge entries the snapshot discarded. | logEpoch 在日志被快照替换时
+	// 递增。替换前捕获的持久化回调不得推进 persistedIndex，也不得确认已被快照丢弃
+	// 的日志项。
+	logEpoch uint64
+	// durableSnapshotIndex is the highest snapshot base whose image and marker
+	// are durable locally. A retried InstallSnapshot may be acknowledged from
+	// this index without another write. | durableSnapshotIndex 是本地镜像与标记
+	// 已持久化的最高快照基点；重试的 InstallSnapshot 可在该索引以内直接确认而无需
+	// 再次写入。
+	durableSnapshotIndex uint64
+	// installingSnapshotIndex is the base of a snapshot whose image/marker write
+	// is still in flight. Duplicate MsgSnap must wait for that write's response
+	// instead of acknowledging the base early. | installingSnapshotIndex 是镜像/
+	// 标记仍在写入的快照基点；重复 MsgSnap 必须等待该写入的响应，而不是提前确认。
+	installingSnapshotIndex uint64
 	// persistPendingIndex is the highest log index covered by an append
 	// persistence request already queued for the persist loop. A leader retries
 	// an append when its acknowledgement is delayed; those retries are already
@@ -150,12 +170,24 @@ type Node struct {
 	snapshotAutoChunkBytes int
 	maxSnapshotReceive     int64
 	persistLatency         atomic.Int64
+	// snapshotChunkPlan caches the fixed header/configuration overhead and chunk
+	// limit for the image being transferred. | snapshotChunkPlan 缓存正在传输镜像的
+	// 固定头部/配置开销与分块上限。
+	snapshotChunkPlan snapshotChunkPlan
+	// snapshotChunkOverhead optionally overrides the per-transfer overhead
+	// computation; tests use it to count ConfState encodings. | snapshotChunkOverhead
+	// 可选地覆盖每次传输的开销计算；测试用它统计 ConfState 编码次数。
+	snapshotChunkOverhead func(ConfState) int
+	// snapshotLoadPending tracks peers whose whole-image file load is in flight.
+	// | snapshotLoadPending 跟踪整镜像文件加载仍在进行的对端。
+	snapshotLoadPending map[NodeID]snapshotLoadKey
 
-	electionRank int
-	closeOnce    sync.Once
-	stopOnce     sync.Once
-	persistMu    sync.Mutex
-	fatalMu      sync.Mutex
+	electionRank  int
+	closeOnce     sync.Once
+	stopOnce      sync.Once
+	persistMu     sync.Mutex
+	fatalMu       sync.Mutex
+	persistFailed atomic.Bool
 
 	stopped atomic.Bool
 
@@ -286,8 +318,21 @@ func controlQueueSize(messageQueue int) int {
 }
 
 // New creates and starts a node. Recovery, bootstrap and FSM restore happen
-// before the first caller receives the node. | New 创建并启动节点。恢复、引导与 FSM
-// 还原都在返回节点前完成。
+// before the first caller receives the node.
+//
+// Ownership: New takes ownership of cfg.Storage and cfg.Transport only when it
+// returns a non-nil Node. On every error path the caller retains ownership and
+// must Close both values itself, even though New may already have mutated the
+// storage through Load, bootstrap or a partial recovery. New never closes a
+// caller-supplied Storage or Transport on failure; only a transport it built
+// internally (RDMA) is closed. Node.Close closes the owned storage and
+// transport exactly once. | New 创建并启动节点。恢复、引导与 FSM 还原都在返回节点前
+// 完成。
+//
+// 所有权：New 仅在返回非空 Node 时取得 cfg.Storage 与 cfg.Transport 的所有权。任何
+// 错误路径下调用方保留所有权，必须自行 Close 两者，即使 New 可能已通过 Load、引导或
+// 部分恢复修改了存储。New 在失败时绝不关闭调用方提供的 Storage 或 Transport；只关闭
+// 它内部构建的 RDMA 传输。Node.Close 恰好关闭一次已取得所有权的存储与传输。
 func New(cfg Config) (*Node, error) {
 	cfg.defaults()
 	if err := cfg.validate(); err != nil {
@@ -345,6 +390,7 @@ func New(cfg Config) (*Node, error) {
 		persistAckCh:           make(chan persistAck, 256),
 		snapshotReadyCh:        make(chan snapshotReady, 16),
 		snapshotFileCh:         make(chan snapshotFileResult, 16),
+		snapshotLoadCh:         make(chan snapshotLoadRequest, 16),
 		snapshotConfCh:         make(chan *snapshotConfRequest, 16),
 		snapshotCh:             make(chan *snapshotRequest, 16),
 		campaignCh:             make(chan *campaignRequest, 16),
@@ -358,6 +404,7 @@ func New(cfg Config) (*Node, error) {
 		applyDoneCh:            make(chan struct{}),
 		snapshotDoneCh:         make(chan struct{}, 1),
 		progress:               make(map[NodeID]*progress),
+		snapshotLoadPending:    make(map[NodeID]snapshotLoadKey),
 		votes:                  make(map[NodeID]bool),
 		preVotes:               make(map[NodeID]bool),
 		scratch:                make([]uint64, 0, 16),
@@ -390,7 +437,9 @@ func New(cfg Config) (*Node, error) {
 		}
 	}()
 	if err := n.recover(rec); err != nil {
-		_ = n.storage.Close()
+		// Caller-supplied storage/transport stay owned by the caller on failure.
+		// Only the internally built RDMA transport is released. | 失败时调用方提供的
+		// 存储/传输仍归调用方所有；只释放内部构建的 RDMA 传输。
 		if builtTransport != nil {
 			_ = builtTransport.Close()
 		}
@@ -398,7 +447,6 @@ func New(cfg Config) (*Node, error) {
 	}
 	if n.cfg.Transport == nil {
 		if !n.singleVoter() {
-			_ = n.storage.Close()
 			return nil, errs.Detail(ErrInvalidConfig, "Transport is required for a multi-node cluster")
 		}
 		n.cfg.Transport = noopTransport{}
@@ -425,16 +473,22 @@ func New(cfg Config) (*Node, error) {
 		startErr = n.transport.Start(n.Step)
 	}
 	if startErr != nil {
-		_ = n.transport.Close()
-		_ = n.storage.Close()
+		// A failed Start leaves ownership with the caller, which must Close a
+		// caller-supplied transport; an internally built RDMA transport is ours. |
+		// Start 失败后所有权仍归调用方，调用方必须关闭自己提供的传输；内部构建的
+		// RDMA 传输由 New 关闭。
+		if builtTransport != nil {
+			_ = builtTransport.Close()
+		}
 		return nil, errs.Wrap(startErr, ErrInvalidConfig)
 	}
 	n.autoCampaign = n.singleVoter() && !cfg.Join
-	n.wg.Add(5)
+	n.wg.Add(6)
 	go n.applyLoop()
 	go n.persistLoop()
 	go n.senderLoop()
 	go n.tickerLoop()
+	go n.snapshotLoaderLoop()
 	success = true
 	go n.run()
 	return n, nil
@@ -461,12 +515,13 @@ func (n *Node) recover(rec Recovery) error {
 	}
 	var snap *Snapshot
 	if rec.Snapshot != nil {
-		// Storage.Load returns an immutable image owned by this recovery; keep it
-		// without a full payload copy. | Storage.Load 返回的镜像不可变且归本次恢复
-		// 所有；无需复制完整负载。
+		// Storage.Load returns an image owned by this recovery. FileStorage keeps
+		// it file-backed and streams the payload, so no whole local image is
+		// materialized here. | Storage.Load 返回归本次恢复所有的镜像。FileStorage
+		// 保持其文件支持并流式读取负载，因此这里不物化整份本地镜像。
 		snap = rec.Snapshot
-		if err := n.fsm.Restore(snap.Data); err != nil {
-			return errs.Wrap(err, ErrFSMPanic)
+		if err := n.restoreSnapshot(snap); err != nil {
+			return err
 		}
 	}
 	// Storage.Load hands over fresh slices (see the Storage contract), so the
@@ -511,6 +566,7 @@ func (n *Node) recover(rec Recovery) error {
 	applied := uint64(0)
 	if snap != nil {
 		applied = snap.Index
+		n.durableSnapshotIndex = applied
 	}
 	n.applied.Store(applied)
 	n.lastSnapshot.Store(applied)
@@ -970,8 +1026,10 @@ func (n *Node) Err() error {
 }
 
 // Close stops the node, closes its transport and storage, and waits for all
-// internal goroutines. The FSM must not block Apply forever. | Close 停止节点，关闭
-// 传输与存储，并等待所有内部协程。FSM 不得永久阻塞 Apply。
+// internal goroutines. It is idempotent and closes the owned transport and
+// storage exactly once. The FSM must not block Apply forever. | Close 停止节点，
+// 关闭传输与存储，并等待所有内部协程。它幂等，且恰好关闭一次已取得所有权的传输与
+// 存储。FSM 不得永久阻塞 Apply。
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
 		n.stopped.Store(true)
@@ -996,6 +1054,19 @@ func (n *Node) Close() error {
 // convenient for clients that start together with the cluster. | WaitReady 阻塞到
 // 节点已知领导者或 ctx 到期，适用于与集群一同启动的客户端。
 func (n *Node) WaitReady(ctx context.Context) error {
+	interval := n.tickInterval
+	if interval <= 0 {
+		interval = n.cfg.TickInterval
+	}
+	if interval <= 0 {
+		interval = 100 * time.Millisecond
+	}
+	// One reusable timer replaces a time.After allocation per poll, so a client
+	// that starts before the cluster elects its first leader does not churn the
+	// runtime timer heap. | 用一个可复用定时器替代每次轮询的 time.After 分配，使早于
+	// 集群首次选主启动的客户端不会反复搅动运行时定时器堆。
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
 	for {
 		if n.Leader() != 0 || n.State() == StateLeader {
 			return nil
@@ -1005,7 +1076,14 @@ func (n *Node) WaitReady(ctx context.Context) error {
 			return ctx.Err()
 		case <-n.stopCh:
 			return ErrStopped
-		case <-time.After(n.tickInterval):
+		case <-timer.C:
 		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(interval)
 	}
 }

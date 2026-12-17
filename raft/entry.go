@@ -151,7 +151,13 @@ func (s *Snapshot) clone() *Snapshot {
 	}
 	out := *s
 	if s.Data != nil {
-		out.Data = append([]byte(nil), s.Data...)
+		// A non-nil empty image is meaningful: it distinguishes an FSM snapshot
+		// that returned no bytes from a metadata-only snapshot. append([]byte(nil),
+		// empty...) would collapse it to nil, so allocate exactly. | 非空切片但长度为零
+		// 的镜像是语义化的：它区分返回零字节的 FSM 快照与仅含元数据的快照。
+		// append([]byte(nil), empty...) 会把前者折叠为 nil，因此按精确长度分配。
+		out.Data = make([]byte, len(s.Data))
+		copy(out.Data, s.Data)
 	}
 	out.ConfState = s.ConfState.clone()
 	return &out

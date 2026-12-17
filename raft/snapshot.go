@@ -1,6 +1,9 @@
 package raft
 
 import (
+	"bytes"
+	"io"
+	"math"
 	"os"
 	"time"
 
@@ -40,8 +43,15 @@ func (n *Node) handleSnapshot(m *Message) {
 	}
 	stagedFile := stagedPath(snap)
 	stagedOwned := stagedFile != ""
+	// A raw staged payload starts at offset zero; an encrypted image stage has
+	// already written the final on-disk layout, so only its marker is missing. |
+	// 原始暂存负载从偏移零开始；加密镜像暂存已写好最终磁盘布局，只差标记。
+	rawStaged := stagedFile != "" && snap.dataOffset == 0
 	defer func() {
 		if stagedOwned {
+			if store, ok := n.storage.(*FileStorage); ok {
+				store.unregisterStagedImage(stagedFile)
+			}
 			_ = os.Remove(stagedFile)
 		}
 	}()
@@ -83,11 +93,24 @@ func (n *Node) handleSnapshot(m *Message) {
 		n.resetElection()
 	}
 	if snap.Index <= n.committed {
+		// A duplicate of the install currently being persisted must not be
+		// acknowledged before that image and marker are durable. The original
+		// callback will send MsgSnapResp; a retry after it completes takes the
+		// safe branch below. | 正在持久化的安装的重复请求不得在镜像与标记持久化前
+		// 被确认。原回调会发送 MsgSnapResp；其完成后的重试会走下方安全分支。
+		if snap.Index == n.installingSnapshotIndex && snap.Index > n.durableSnapshotIndex {
+			return
+		}
 		n.sendAfterTerm(termSeq, m.Term, Message{Type: MsgSnapResp, To: m.From,
 			Term: n.term, Index: n.committed, LogIndex: snap.Index})
 		return
 	}
+	n.installingSnapshotIndex = snap.Index
 	n.log.restore(snap)
+	// Invalidate append-persist callbacks queued before this replacement: their
+	// ack must not resurrect entries the snapshot just discarded. | 使快照替换前
+	// 排队的追加持久化回调失效：它们的确认不得让快照刚丢弃的日志项复活。
+	n.logEpoch++
 	// Entries beyond the snapshot are not durable locally until their own
 	// persist completes; an older persistedIndex must not authorize applying
 	// them early. | 快照之后的日志项在自身持久化完成前并非本地持久化；旧的
@@ -127,8 +150,20 @@ func (n *Node) handleSnapshot(m *Message) {
 		n.cfg.OnConfChange(n.conf.confState())
 	}
 	ready := make(chan struct{})
-	n.applyQueue.push(applyTask{snapshot: snap, snapshotReady: ready, snapshotFile: stagedFile})
+	task := applyTask{snapshot: snap, snapshotReady: ready}
+	if rawStaged {
+		task.snapshotFile = stagedFile
+	}
+	n.applyQueue.push(task)
 	stagedOwned = false
+	if snap.Data == nil && snap.file != "" && !rawStaged {
+		// The encrypted stage already produced the final image; the durability
+		// callback publishes these fields after the marker is durable. | 加密暂存已
+		// 生成最终镜像；持久化回调在标记持久后发布这些字段。
+		snap.finalFile = snap.file
+		snap.finalOffset = snap.dataOffset
+		snap.finalCrypto = snap.crypto
+	}
 	// m is a pooled message released when this handler returns; capture the
 	// sender before the asynchronous snapshot persistence callback runs. |
 	// m 是处理函数返回后即被释放的池化消息；在异步快照持久化回调运行前捕获发送者。
@@ -139,6 +174,18 @@ func (n *Node) handleSnapshot(m *Message) {
 	n.persistSnapshot(snap, true, func(err error) {
 		if err != nil {
 			return
+		}
+		// The image and its marker are durable: the snapshot base is now a
+		// persisted prefix, so retries up to this index need no new write. |
+		// 镜像与标记已持久化：快照基点成为已持久前缀，该索引以内的重试无需再写。
+		if n.persistedIndex < snap.Index {
+			n.persistedIndex = snap.Index
+		}
+		if snap.Index > n.durableSnapshotIndex {
+			n.durableSnapshotIndex = snap.Index
+		}
+		if n.installingSnapshotIndex == snap.Index {
+			n.installingSnapshotIndex = 0
 		}
 		if snap.finalFile != "" {
 			snap.file = snap.finalFile
@@ -219,9 +266,20 @@ func (n *Node) handleSnapshotResp(m *Message) {
 	if m.Index > n.log.lastIndex {
 		m.Index = n.log.lastIndex
 	}
+	wasProbing := pr.probeBelowMatch
 	pr.snapshotDone(m.Index)
+	if wasProbing && !pr.probeBelowMatch {
+		// An installed base at or above the old match is a valid recovery even
+		// without a later AppendEntries acknowledgement. | 安装基点达到或超过旧
+		// match 时，即使没有后续 AppendEntries 确认也构成有效恢复。
+		n.metrics.probeBelowRecoveries.Add(1)
+	}
 	n.maybeCommit()
-	if n.leadTransferee == m.From && !n.transferSent && pr.match >= n.log.lastIndex {
+	// A below-match re-probe keeps the old match as an upper bound, not as proof
+	// of the current tail; the follower must not be told to campaign yet. | match
+	// 之下的重新探测把旧 match 当作上界而非当前尾部证明；此时不得通知跟随者竞选。
+	if n.leadTransferee == m.From && !n.transferSent && !pr.probeBelowMatch &&
+		pr.match >= n.log.lastIndex {
 		n.sendTimeoutNow()
 	}
 	n.maybeSendAppend(m.From)
@@ -239,8 +297,12 @@ func (n *Node) snapshotData(snap *Snapshot) ([]byte, error) {
 		return snap.Data, nil
 	}
 	if snap.file == "" {
-		return nil, errs.Detail(ErrCorrupt,
-			"snapshot %d/%d has no image data | 快照缺少镜像数据", snap.Index, snap.Term)
+		// An FSM may return (nil, nil): Snapshot{Index, Term} with neither Data nor
+		// a backing file is the legacy empty image, not corruption. Return a
+		// non-nil empty slice so it serializes as a real zero-length payload. |
+		// FSM 可能返回 (nil, nil)：既无 Data 也无文件的 Snapshot{Index, Term} 是旧式
+		// 空镜像，而不是损坏。返回非空切片，使其序列化为真正的零长度负载。
+		return []byte{}, nil
 	}
 	var cipher *dataCipher
 	if snap.crypto != nil {
@@ -260,11 +322,176 @@ func (n *Node) snapshotData(snap *Snapshot) ([]byte, error) {
 	return loaded.Data, nil
 }
 
+// snapshotPayload is a decrypted or plaintext payload reader backed by one
+// image file. | snapshotPayload 是一个由镜像文件支持的解密或明文负载读取器。
+type snapshotPayload struct {
+	io.Reader
+	chunk *snapshotChunkReader
+	file  *os.File
+}
+
+// Close releases the file and wipes any buffered plaintext. | Close 释放文件并清零
+// 缓存的明文。
+func (p *snapshotPayload) Close() error {
+	if p.chunk != nil {
+		_ = p.chunk.Close()
+	}
+	if p.file != nil {
+		return p.file.Close()
+	}
+	return nil
+}
+
+// openSnapshotPayload opens the payload region of a file-backed snapshot and
+// wraps encrypted images in an authenticating reader. | openSnapshotPayload 打开
+// 文件支持快照的负载区域，并把加密镜像包装为认证读取器。
+func openSnapshotPayload(snap *Snapshot) (*snapshotPayload, error) {
+	if snap == nil || snap.file == "" {
+		return nil, errs.Detail(ErrCorrupt, "snapshot has no backing file | 快照没有底层文件")
+	}
+	if snap.dataOffset < 0 || snap.dataSize < 0 {
+		return nil, errs.Detail(ErrCorrupt, "snapshot offset %d size %d | 快照偏移 %d 大小 %d",
+			snap.dataOffset, snap.dataSize, snap.dataOffset, snap.dataSize)
+	}
+	f, err := os.Open(snap.file)
+	if err != nil {
+		return nil, errs.Wrap(err, ErrStorage)
+	}
+	if _, err := f.Seek(snap.dataOffset, io.SeekStart); err != nil {
+		_ = f.Close()
+		return nil, errs.Wrap(err, ErrStorage)
+	}
+	if meta := snap.crypto; meta != nil {
+		if meta.dataLen != snap.dataSize {
+			_ = f.Close()
+			return nil, errs.Detail(ErrCorrupt,
+				"snapshot metadata length %d, file metadata %d | 快照元数据长度 %d，文件元数据 %d",
+				meta.dataLen, snap.dataSize, meta.dataLen, snap.dataSize)
+		}
+		reader, err := newSnapshotChunkReader(f, meta)
+		if err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+		return &snapshotPayload{Reader: reader, chunk: reader, file: f}, nil
+	}
+	return &snapshotPayload{Reader: io.LimitReader(f, snap.dataSize), file: f}, nil
+}
+
+// restoreSnapshot restores a snapshot image into the FSM. A file-backed image is
+// streamed to a StreamingRestoreFSM or read through a bounded heap fallback; the
+// whole image is never loaded for a streaming FSM. | restoreSnapshot 把快照镜像还原
+// 到状态机。文件镜像会流式交给 StreamingRestoreFSM，或经有界堆回退读取；流式状态机
+// 从不加载整份镜像。
+func (n *Node) restoreSnapshot(snap *Snapshot) error {
+	if snap == nil {
+		return nil
+	}
+	if snap.Data != nil {
+		return errs.Wrap(n.restoreSafe(snap.Data), ErrFSMPanic)
+	}
+	if snap.file == "" {
+		// Legacy empty image: an FSM Snapshot that returned (nil, nil) has no
+		// backing file and no payload. Restore it as an empty image instead of
+		// rejecting a valid restart. | 旧式空镜像：返回 (nil, nil) 的 FSM 快照既无
+		// 底层文件也无负载。按空镜像还原，而不是拒绝一次合法重启。
+		return errs.Wrap(n.restoreSafe(nil), ErrFSMPanic)
+	}
+	payload, err := openSnapshotPayload(snap)
+	if err != nil {
+		return err
+	}
+	defer payload.Close()
+	if _, ok := n.fsm.(StreamingRestoreFSM); ok {
+		return errs.Wrap(n.restoreFromSafe(payload), ErrFSMPanic)
+	}
+	if snap.dataSize > int64(math.MaxInt) {
+		return errs.Detail(ErrTooLarge, "snapshot %d is %d bytes | 快照 %d 为 %d 字节",
+			snap.Index, snap.dataSize, snap.Index, snap.dataSize)
+	}
+	data := make([]byte, int(snap.dataSize))
+	if _, err := io.ReadFull(payload, data); err != nil {
+		return errs.WrapDetail(err, ErrCorrupt, "short snapshot payload | 快照负载过短")
+	}
+	var extra [1]byte
+	if n, err := payload.Read(extra[:]); n != 0 || (err != nil && err != io.EOF) {
+		return errs.Detail(ErrCorrupt, "snapshot payload has trailing data | 快照负载存在多余数据")
+	}
+	return errs.Wrap(n.restoreSafe(data), ErrFSMPanic)
+}
+
+// OpenPayload returns a reader over the snapshot's logical state-machine image.
+// It works for both in-memory and file-backed snapshots: file-backed images are
+// read in place and encrypted images are authenticated and decrypted chunk by
+// chunk. The caller must Close the reader. A snapshot with neither Data nor a
+// backing file (the legacy empty image) yields an empty reader. The reader
+// aliases Data for in-memory snapshots and must not be used after mutating it.
+// | OpenPayload 返回快照逻辑状态机镜像的读取器。内存与文件支持快照均可用：文件镜像
+// 就地读取，加密镜像逐块认证并解密。调用方必须 Close。既无 Data 也无底层文件的旧式
+// 空镜像返回空读取器。内存快照的读取器别名 Data，修改 Data 后不得继续使用。
+func (s *Snapshot) OpenPayload() (io.ReadCloser, error) {
+	if s == nil {
+		return nil, errs.Detail(ErrInvalidConfig, "nil snapshot | 快照为空")
+	}
+	if s.Data != nil {
+		return io.NopCloser(bytes.NewReader(s.Data)), nil
+	}
+	if s.file == "" {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	return openSnapshotPayload(s)
+}
+
+// Bytes returns the complete logical payload of the snapshot. It is a
+// convenience over OpenPayload for exported consumers; file-backed images are
+// decrypted or read in place, and the result is an independent copy that the
+// caller may mutate. | Bytes 返回快照完整逻辑负载。它是面向导出调用方的
+// OpenPayload 便捷封装；文件镜像就地解密或读取，结果是一份调用方可修改的独立副本。
+func (s *Snapshot) Bytes() ([]byte, error) {
+	if s == nil {
+		return nil, errs.Detail(ErrInvalidConfig, "nil snapshot | 快照为空")
+	}
+	if s.Data != nil {
+		out := make([]byte, len(s.Data))
+		copy(out, s.Data)
+		return out, nil
+	}
+	if s.file == "" {
+		return []byte{}, nil
+	}
+	payload, err := openSnapshotPayload(s)
+	if err != nil {
+		return nil, err
+	}
+	defer payload.Close()
+	size := s.dataSize
+	if size < 0 || size > int64(math.MaxInt) {
+		return nil, errs.Detail(ErrCorrupt, "snapshot size %d | 快照大小 %d", size, size)
+	}
+	out := make([]byte, int(size))
+	if _, err := io.ReadFull(payload, out); err != nil {
+		return nil, errs.WrapDetail(err, ErrCorrupt, "short snapshot payload | 快照负载过短")
+	}
+	var extra [1]byte
+	if n, err := payload.Read(extra[:]); n != 0 || (err != nil && err != io.EOF) {
+		return nil, errs.Detail(ErrCorrupt, "snapshot payload has trailing data | 快照负载存在多余数据")
+	}
+	return out, nil
+}
+
 // validateConfState rejects a configuration that cannot form a cluster. | validateConfState
 // 拒绝无法组成集群的配置。
 func validateConfState(cs ConfState) error {
 	if len(cs.Voters) == 0 && len(cs.VotersOutgoing) == 0 {
 		return errs.Detail(ErrCorrupt, "snapshot has no voters")
+	}
+	// The snapshot writer has a 4 MiB configuration budget. Reject an oversized
+	// peer-supplied configuration here instead of letting the persist path raise
+	// a fatal storage error. | 快照写入方有 4 MiB 配置预算。在此拒绝过大的对端配置，
+	// 而不是让持久化路径触发致命的存储错误。
+	if encoded := appendConfState(nil, cs); len(encoded) > maxConfBytes {
+		return errs.Detail(ErrTooLarge, "snapshot configuration %d bytes exceeds limit %d | 快照配置 %d 字节超过上限 %d",
+			len(encoded), maxConfBytes, len(encoded), maxConfBytes)
 	}
 	return nil
 }

@@ -207,6 +207,7 @@ func NewEncryptor(opts EncryptionOptions) (*Encryptor, error) {
 	}
 	chunkSize, err := encryptionChunkSize(opts.ChunkSize)
 	if err != nil {
+		ring.wipe()
 		return nil, err
 	}
 	return &Encryptor{ring: ring, active: active, chunkSize: chunkSize}, nil

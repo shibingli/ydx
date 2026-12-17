@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"hash"
 	"hash/crc32"
 	"io"
 	"math"
@@ -16,16 +17,33 @@ import (
 )
 
 const (
-	// snapshotVersionEncrypted adds AEAD-encrypted, independently authenticated
-	// chunks to the snapshot file format. | snapshotVersionEncrypted 在快照文件格式
-	// 中增加逐块独立认证的 AEAD 加密。
-	snapshotVersionEncrypted = byte(3)
-	// encryptedSnapshotBaseHeader is the version 3 header without the
+	// snapshotVersionEncryptedLegacy adds AEAD-encrypted, independently
+	// authenticated chunks without a key check value or header digest. It remains
+	// readable. | snapshotVersionEncryptedLegacy 增加逐块独立认证的 AEAD 加密，但没有
+	// 密钥校验值或头部摘要；该格式仍可读取。
+	snapshotVersionEncryptedLegacy = byte(3)
+	// snapshotVersionEncrypted adds a key check value and a header digest to the
+	// legacy encrypted layout. | snapshotVersionEncrypted 在旧加密布局上增加密钥校验值
+	// 与头部摘要。
+	snapshotVersionEncrypted = byte(5)
+	// encryptedSnapshotBaseHeader is the legacy version 3 header without the
 	// configuration bytes: magic, version, index, term, conf length, data length,
 	// CRC, flags, key ID, suite, salt, chunk size and SHA-256. |
-	// encryptedSnapshotBaseHeader 是不含配置字节的版本 3 头部：魔数、版本、索引、
+	// encryptedSnapshotBaseHeader 是不含配置字节的旧版本 3 头部：魔数、版本、索引、
 	// 任期、配置长度、数据长度、CRC、标志、密钥 ID、套件、salt、分块大小与 SHA-256。
 	encryptedSnapshotBaseHeader = 99
+	// snapshotKCVSize is the key check value length in new encrypted headers. |
+	// snapshotKCVSize 是新加密头部中密钥校验值的长度。
+	snapshotKCVSize = 4
+	// snapshotHeaderDigestSize is the header digest length in new plaintext and
+	// encrypted headers. | snapshotHeaderDigestSize 是新明文与加密头部中头部摘要的
+	// 长度。
+	snapshotHeaderDigestSize = 32
+	// encryptedSnapshotHeaderBase is the version 5 header without configuration
+	// bytes: the legacy fields plus the key check value and header digest. |
+	// encryptedSnapshotHeaderBase 是不含配置字节的版本 5 头部：旧字段再加密钥校验值
+	// 与头部摘要。
+	encryptedSnapshotHeaderBase = encryptedSnapshotBaseHeader + snapshotKCVSize + snapshotHeaderDigestSize
 	// snapshotChunkHeaderSize is the plaintext and ciphertext length prefix. |
 	// snapshotChunkHeaderSize 是明文与密文长度前缀的长度。
 	snapshotChunkHeaderSize = 8
@@ -45,13 +63,17 @@ type snapshotCrypto struct {
 	headerLen  int64
 	chunkSize  int
 	keyID      uint32
+	kcv        [snapshotKCVSize]byte
 	suite      EncryptionSuite
 	salt       [streamSaltSize]byte
+	hasKCV     bool
 	once       sync.Once
 }
 
-// chunkAEAD derives and caches the per-file AEAD. | chunkAEAD 派生并缓存每个文件
-// 专用的 AEAD。
+// chunkAEAD derives and caches the per-file AEAD. When the header carries a key
+// check value, a key that does not match it is reported as ErrInvalidKey before
+// any ciphertext is opened. | chunkAEAD 派生并缓存每个文件专用的 AEAD。头部带密钥
+// 校验值时，不匹配的密钥会在打开任何密文前报告 ErrInvalidKey。
 func (c *snapshotCrypto) chunkAEAD() (cipher.AEAD, error) {
 	c.once.Do(func() {
 		if c.cipher == nil {
@@ -70,6 +92,14 @@ func (c *snapshotCrypto) chunkAEAD() (cipher.AEAD, error) {
 				c.keyID, key.suite, c.suite, c.keyID, key.suite, c.suite)
 			return
 		}
+		if c.hasKCV {
+			want := key.kcv()
+			if !bytes.Equal(c.kcv[:], want[:]) {
+				c.err = errs.Detail(ErrInvalidKey,
+					"snapshot key %d check value mismatch | 快照密钥 %d 校验值不匹配", c.keyID, c.keyID)
+				return
+			}
+		}
 		c.aead, c.err = key.deriveAEAD(c.salt[:], infoSnapshot)
 	})
 	return c.aead, c.err
@@ -77,37 +107,43 @@ func (c *snapshotCrypto) chunkAEAD() (cipher.AEAD, error) {
 
 // headerDigest returns the digest of the header bytes bound into every chunk
 // AAD. It covers the magic, version, index, term, key ID, suite, flags, salt,
-// chunk size and configuration, so tampering with any of them fails
-// authentication without copying a potentially large configuration per chunk.
-// | headerDigest 返回绑定进每个分块 AAD 的头部摘要，覆盖魔数、版本、索引、任期、
-// 密钥 ID、套件、标志、salt、分块大小与配置；篡改其中任何一项都会认证失败，且无需
-// 为每个分块复制可能很大的配置。
+// chunk size, key check value and configuration, so tampering with any of them
+// fails authentication without copying a potentially large configuration per
+// chunk. | headerDigest 返回绑定进每个分块 AAD 的头部摘要，覆盖魔数、版本、索引、
+// 任期、密钥 ID、套件、标志、salt、分块大小、密钥校验值与配置；篡改其中任何一项都会
+// 认证失败，且无需为每个分块复制可能很大的配置。
 func (c *snapshotCrypto) headerDigest() []byte {
 	return c.prefixHash[:]
 }
 
-// snapshotPrefix builds the authenticated snapshot header prefix. |
-// snapshotPrefix 构建参与认证的快照头部前缀。
-func snapshotPrefix(index, term uint64, keyID uint32, suite EncryptionSuite,
-	flags byte, salt [streamSaltSize]byte, chunkSize int, conf []byte) []byte {
+// snapshotPrefix builds the authenticated snapshot header prefix. The key check
+// value participates only in the version 5 layout. | snapshotPrefix 构建参与认证的
+// 快照头部前缀；密钥校验值仅参与版本 5 布局。
+func snapshotPrefix(version byte, index, term uint64, keyID uint32, suite EncryptionSuite,
+	flags byte, salt [streamSaltSize]byte, chunkSize int, kcv [snapshotKCVSize]byte,
+	withKCV bool, conf []byte) []byte {
 	prefix := make([]byte, 0, 55+len(conf))
 	prefix = append(prefix, snapshotMagic...)
-	prefix = append(prefix, snapshotVersionEncrypted)
+	prefix = append(prefix, version)
 	prefix = binary.LittleEndian.AppendUint64(prefix, index)
 	prefix = binary.LittleEndian.AppendUint64(prefix, term)
 	prefix = binary.LittleEndian.AppendUint32(prefix, keyID)
 	prefix = append(prefix, byte(suite), flags)
 	prefix = append(prefix, salt[:]...)
 	prefix = binary.LittleEndian.AppendUint32(prefix, uint32(chunkSize))
+	if withKCV {
+		prefix = append(prefix, kcv[:]...)
+	}
 	prefix = binary.LittleEndian.AppendUint32(prefix, uint32(len(conf)))
 	return append(prefix, conf...)
 }
 
 // snapshotPrefixHash returns the SHA-256 of the authenticated header prefix. |
 // snapshotPrefixHash 返回参与认证的头部前缀的 SHA-256。
-func snapshotPrefixHash(index, term uint64, keyID uint32, suite EncryptionSuite,
-	flags byte, salt [streamSaltSize]byte, chunkSize int, conf []byte) [sha256.Size]byte {
-	return sha256.Sum256(snapshotPrefix(index, term, keyID, suite, flags, salt, chunkSize, conf))
+func snapshotPrefixHash(version byte, index, term uint64, keyID uint32, suite EncryptionSuite,
+	flags byte, salt [streamSaltSize]byte, chunkSize int, kcv [snapshotKCVSize]byte,
+	withKCV bool, conf []byte) [sha256.Size]byte {
+	return sha256.Sum256(snapshotPrefix(version, index, term, keyID, suite, flags, salt, chunkSize, kcv, withKCV, conf))
 }
 
 // snapshotChecksumFlag maps the checksum selection onto the header flags byte.
@@ -119,18 +155,28 @@ func snapshotChecksumFlag(useSHA bool) byte {
 	return 0
 }
 
-// encryptedSnapshotHeaderSize returns the version 3 header length. |
-// encryptedSnapshotHeaderSize 返回版本 3 头部长度。
+// encryptedSnapshotHeaderSize returns the version 5 header length. |
+// encryptedSnapshotHeaderSize 返回版本 5 头部长度。
 func encryptedSnapshotHeaderSize(confLen int) int {
+	return encryptedSnapshotHeaderBase + confLen
+}
+
+// encryptedSnapshotLegacyHeaderSize returns the version 3 header length. |
+// encryptedSnapshotLegacyHeaderSize 返回版本 3 头部长度。
+func encryptedSnapshotLegacyHeaderSize(confLen int) int {
 	return encryptedSnapshotBaseHeader + confLen
 }
 
-// encodeEncryptedSnapshotHeader serializes a version 3 header. The SHA-256 field
-// is zeroed when useSHA is false. | encodeEncryptedSnapshotHeader 序列化版本 3
-// 头部；useSHA 为假时 SHA-256 字段置零。
+// encodeEncryptedSnapshotHeader serializes a version 5 header. The SHA-256 field
+// is zeroed when useSHA is false; the trailing digest covers every preceding
+// header byte, including the key check value and the payload checksums. |
+// encodeEncryptedSnapshotHeader 序列化版本 5 头部；useSHA 为假时 SHA-256 字段置零，
+// 尾部摘要覆盖此前所有头部字节，包括密钥校验值与负载校验和。
 func encodeEncryptedSnapshotHeader(dst []byte, conf []byte, index, term, dataLen uint64, crc uint32,
-	sum []byte, useSHA bool, keyID uint32, suite EncryptionSuite, salt [streamSaltSize]byte, chunkSize int) []byte {
+	sum []byte, useSHA bool, keyID uint32, suite EncryptionSuite, salt [streamSaltSize]byte,
+	chunkSize int, kcv [snapshotKCVSize]byte) []byte {
 	flags := snapshotChecksumFlag(useSHA)
+	start := len(dst)
 	dst = append(dst, snapshotMagic...)
 	dst = append(dst, snapshotVersionEncrypted)
 	dst = binary.LittleEndian.AppendUint64(dst, index)
@@ -149,12 +195,17 @@ func encodeEncryptedSnapshotHeader(dst []byte, conf []byte, index, term, dataLen
 	} else {
 		dst = append(dst, make([]byte, 32)...)
 	}
-	return dst
+	dst = append(dst, kcv[:]...)
+	digest := sha256.Sum256(dst[start:])
+	return append(dst, digest[:]...)
 }
 
 // snapshotSealWriter buffers plaintext into fixed-size chunks and seals each one
-// into the snapshot file. | snapshotSealWriter 把明文缓存为固定大小分块并逐块封装
-// 写入快照文件。
+// into the snapshot file. Plaintext buffers are wiped as soon as a chunk is
+// sealed and on close, so a completed or aborted image leaves no reusable
+// plaintext in the writer. | snapshotSealWriter 把明文缓存为固定大小分块并逐块封装
+// 写入快照文件。分块封装完成及关闭时会清零明文缓冲，已完成或中止的镜像不会在写入器
+// 中留下可复用的明文。
 type snapshotSealWriter struct {
 	w         io.Writer
 	aead      cipher.AEAD
@@ -197,9 +248,10 @@ func (w *snapshotSealWriter) Write(p []byte) (int, error) {
 		if len(w.buf) == w.chunkSize {
 			if err := w.writeChunk(w.buf, false, 0); err != nil {
 				w.err = err
+				w.wipeBuf()
 				return written, err
 			}
-			w.buf = w.buf[:0]
+			w.wipeBuf()
 		}
 		n := w.chunkSize - len(w.buf)
 		if n > len(p) {
@@ -220,6 +272,7 @@ func (w *snapshotSealWriter) Close(dataLen uint64) error {
 		return w.err
 	}
 	w.closed = true
+	defer w.wipeBuf()
 	if w.err != nil {
 		return w.err
 	}
@@ -228,13 +281,20 @@ func (w *snapshotSealWriter) Close(dataLen uint64) error {
 			w.err = err
 			return err
 		}
-		w.buf = w.buf[:0]
+		w.wipeBuf()
 	}
 	if err := w.writeChunk(nil, true, dataLen); err != nil {
 		w.err = err
 		return err
 	}
 	return nil
+}
+
+// wipeBuf zeroes buffered plaintext and restarts the buffer at its capacity. |
+// wipeBuf 清零缓存的明文并把缓冲重置到原容量。
+func (w *snapshotSealWriter) wipeBuf() {
+	zero(w.buf)
+	w.buf = w.buf[:0]
 }
 
 // writeChunk seals and writes one chunk. | writeChunk 封装并写出一个分块。
@@ -269,56 +329,120 @@ func snapshotChunkAAD(dst, prefix []byte, index uint32, plainLen int, final bool
 	return append(dst, 0)
 }
 
-// decryptSnapshotPayload reads and authenticates every chunk of a version 3
-// image. The file offset must already point at the first chunk. |
-// decryptSnapshotPayload 读取并认证版本 3 镜像的每个分块；文件偏移必须已指向第一个
-// 分块。
-func decryptSnapshotPayload(f *os.File, size int64, meta *snapshotCrypto) ([]byte, error) {
-	aead, err := meta.chunkAEAD()
-	if err != nil {
-		return nil, err
-	}
+// validateEncryptedSnapshotSize verifies the record count and total ciphertext
+// length implied by the header before allocating or reading any chunk. |
+// validateEncryptedSnapshotSize 在分配或读取任何分块前校验头部隐含的记录数与密文总长。
+func validateEncryptedSnapshotSize(size int64, meta *snapshotCrypto) error {
 	dataLen := meta.dataLen
 	if dataLen < 0 || uint64(dataLen) > uint64(size) {
-		return nil, errs.Detail(ErrCorrupt, "snapshot data length %d | 快照数据长度 %d 非法", dataLen, dataLen)
+		return errs.Detail(ErrCorrupt, "snapshot data length %d | 快照数据长度 %d 非法", dataLen, dataLen)
 	}
 	if uint64(dataLen) > uint64(math.MaxInt) {
-		return nil, errs.Detail(ErrCorrupt, "snapshot data length %d | 快照数据长度 %d 溢出", dataLen, dataLen)
+		return errs.Detail(ErrCorrupt, "snapshot data length %d | 快照数据长度 %d 溢出", dataLen, dataLen)
 	}
 	chunks := uint64(0)
 	if dataLen > 0 {
 		chunks = (uint64(dataLen) + uint64(meta.chunkSize) - 1) / uint64(meta.chunkSize)
 	}
 	if chunks > math.MaxUint32 {
-		return nil, errs.Detail(ErrCorrupt, "snapshot chunk count %d | 快照分块数量 %d 溢出", chunks, chunks)
+		return errs.Detail(ErrCorrupt, "snapshot chunk count %d | 快照分块数量 %d 溢出", chunks, chunks)
 	}
 	expected := uint64(meta.headerLen) + uint64(dataLen) +
 		chunks*uint64(snapshotChunkHeaderSize+encryptionTagSize) +
 		uint64(snapshotChunkHeaderSize+encryptionTagSize)
 	if uint64(size) != expected {
-		return nil, errs.Detail(ErrCorrupt,
+		return errs.Detail(ErrCorrupt,
 			"encrypted snapshot size %d, want %d | 加密快照长度 %d，期望 %d", size, expected, size, expected)
 	}
-	payload := make([]byte, int(dataLen))
-	offset := 0
-	var index uint32
-	for offset < len(payload) {
-		plainLen := meta.chunkSize
-		if remaining := len(payload) - offset; remaining < plainLen {
-			plainLen = remaining
-		}
-		plain, err := readSnapshotChunk(f, meta, aead, index, plainLen, false, 0)
-		if err != nil {
-			return nil, err
-		}
-		copy(payload[offset:], plain)
-		offset += plainLen
-		index++
-	}
-	if _, err := readSnapshotChunk(f, meta, aead, index, 0, true, uint64(dataLen)); err != nil {
+	return nil
+}
+
+// snapshotChunkReader decrypts and authenticates a version 3/5 payload chunk by
+// chunk. It returns io.EOF only after the authenticated end marker. Plaintext is
+// wiped as it is consumed and on close. | snapshotChunkReader 逐块解密并认证版本 3/5
+// 负载，只有通过认证的结束标记之后才返回 io.EOF。明文在消费与关闭时被清零。
+type snapshotChunkReader struct {
+	r         io.Reader
+	meta      *snapshotCrypto
+	aead      cipher.AEAD
+	buf       []byte
+	remaining int64
+	index     uint32
+	done      bool
+	err       error
+}
+
+// newSnapshotChunkReader creates a decrypting reader for a payload that starts
+// at the first chunk record. | newSnapshotChunkReader 为一个从首个分块记录开始的
+// 负载创建解密读取器。
+func newSnapshotChunkReader(r io.Reader, meta *snapshotCrypto) (*snapshotChunkReader, error) {
+	aead, err := meta.chunkAEAD()
+	if err != nil {
 		return nil, err
 	}
-	return payload, nil
+	return &snapshotChunkReader{r: r, meta: meta, aead: aead, remaining: meta.dataLen}, nil
+}
+
+// Read returns decrypted plaintext. | Read 返回解密后的明文。
+func (r *snapshotChunkReader) Read(p []byte) (int, error) {
+	if len(p) == 0 && !r.done {
+		return 0, nil
+	}
+	for len(r.buf) == 0 {
+		if r.err != nil {
+			return 0, r.err
+		}
+		if r.done {
+			return 0, io.EOF
+		}
+		if err := r.nextChunk(); err != nil {
+			r.err = err
+			return 0, err
+		}
+	}
+	n := copy(p, r.buf)
+	zero(r.buf[:n])
+	if n == len(r.buf) {
+		r.buf = r.buf[:0]
+	} else {
+		r.buf = r.buf[n:]
+	}
+	return n, nil
+}
+
+// nextChunk reads one data chunk or verifies the final marker. | nextChunk 读取一个
+// 数据分块或校验结束标记。
+func (r *snapshotChunkReader) nextChunk() error {
+	if r.index == math.MaxUint32 {
+		return errs.Detail(ErrTooLarge, "snapshot chunk index overflow | 快照分块序号溢出")
+	}
+	if r.remaining == 0 {
+		if _, err := readSnapshotChunk(r.r, r.meta, r.aead, r.index, 0, true,
+			uint64(r.meta.dataLen)); err != nil {
+			return err
+		}
+		r.done = true
+		return io.EOF
+	}
+	plainLen := r.meta.chunkSize
+	if int64(plainLen) > r.remaining {
+		plainLen = int(r.remaining)
+	}
+	plain, err := readSnapshotChunk(r.r, r.meta, r.aead, r.index, plainLen, false, 0)
+	if err != nil {
+		return err
+	}
+	r.buf = plain
+	r.remaining -= int64(plainLen)
+	r.index++
+	return nil
+}
+
+// Close wipes any buffered plaintext. | Close 清零仍缓存的明文。
+func (r *snapshotChunkReader) Close() error {
+	zero(r.buf)
+	r.buf = nil
+	return nil
 }
 
 // readSnapshotChunk reads and authenticates one chunk record. | readSnapshotChunk
@@ -338,20 +462,71 @@ func readSnapshotChunk(f io.Reader, meta *snapshotCrypto, aead cipher.AEAD,
 	}
 	sealed := make([]byte, cipherLen)
 	if _, err := io.ReadFull(f, sealed); err != nil {
+		zero(sealed)
 		return nil, errs.WrapDetail(err, ErrCorrupt, "short snapshot chunk | 快照分块过短")
 	}
 	nonce := streamNonce(meta.salt, index)
 	aad := snapshotChunkAAD(nil, meta.headerDigest(), index, wantPlain, final, dataLen)
 	plain, err := aead.Open(nil, nonce[:], sealed, aad)
+	zero(sealed)
 	if err != nil {
 		return nil, errs.WrapDetail(err, ErrCorrupt, "snapshot chunk authentication failed | 快照分块认证失败")
 	}
 	return plain, nil
 }
 
-// readSnapshotRange decrypts a plaintext range from a version 3 image for chunked
-// transport without scanning the whole file. | readSnapshotRange 为分块传输解密版本 3
-// 镜像中的一段明文，无需扫描整个文件。
+// readSnapshotPayloadWhole decrypts a complete payload for a caller that needs
+// an in-memory image. | readSnapshotPayloadWhole 为需要内存镜像的调用方解密完整负载。
+func readSnapshotPayloadWhole(f io.Reader, meta *snapshotCrypto) ([]byte, error) {
+	reader, err := newSnapshotChunkReader(f, meta)
+	if err != nil {
+		return nil, err
+	}
+	defer reader.Close()
+	payload := make([]byte, int(meta.dataLen))
+	if _, err := io.ReadFull(reader, payload); err != nil {
+		zero(payload)
+		return nil, errs.WrapDetail(err, ErrCorrupt, "short snapshot payload | 快照负载过短")
+	}
+	if n, err := reader.Read(make([]byte, 1)); n != 0 || (err != nil && err != io.EOF) {
+		zero(payload)
+		return nil, errs.Detail(ErrCorrupt, "snapshot payload has trailing data | 快照负载存在多余数据")
+	}
+	return payload, nil
+}
+
+// verifyEncryptedSnapshotPayload authenticates and decrypts every chunk without
+// retaining the plaintext, returning the CRC32C and optional SHA-256 of the
+// payload. | verifyEncryptedSnapshotPayload 逐块认证并解密但不保留明文，返回负载的
+// CRC32C 与可选 SHA-256。
+func verifyEncryptedSnapshotPayload(f io.Reader, size int64, meta *snapshotCrypto, useSHA bool) (uint32, []byte, error) {
+	if err := validateEncryptedSnapshotSize(size, meta); err != nil {
+		return 0, nil, err
+	}
+	reader, err := newSnapshotChunkReader(f, meta)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer reader.Close()
+	crc := crc32.New(castagnoli)
+	sink := io.Writer(crc)
+	var sum hash.Hash
+	if useSHA {
+		sum = sha256.New()
+		sink = io.MultiWriter(crc, sum)
+	}
+	if _, err := io.Copy(sink, reader); err != nil {
+		return 0, nil, errs.WrapDetail(err, ErrCorrupt, "short snapshot payload | 快照负载过短")
+	}
+	if sum != nil {
+		return crc.Sum32(), sum.Sum(nil), nil
+	}
+	return crc.Sum32(), nil, nil
+}
+
+// readSnapshotRange decrypts a plaintext range from a version 3/5 image for
+// chunked transport without scanning the whole file. | readSnapshotRange 为分块传输
+// 解密版本 3/5 镜像中的一段明文，无需扫描整个文件。
 func readSnapshotRange(snap *Snapshot, offset, size uint64) ([]byte, error) {
 	meta := snap.crypto
 	if meta == nil {
@@ -399,11 +574,13 @@ func readSnapshotRange(snap *Snapshot, offset, size uint64) ([]byte, error) {
 		}
 		sealed := make([]byte, gotCipher)
 		if _, err := f.ReadAt(sealed, int64(fileOffset)+snapshotChunkHeaderSize); err != nil {
+			zero(sealed)
 			return nil, errs.WrapDetail(err, ErrCorrupt, "short snapshot chunk | 快照分块过短")
 		}
 		nonce := streamNonce(meta.salt, uint32(index))
 		aad := snapshotChunkAAD(nil, meta.headerDigest(), uint32(index), int(plainLen), false, 0)
 		plain, err := aead.Open(nil, nonce[:], sealed, aad)
+		zero(sealed)
 		if err != nil {
 			return nil, errs.WrapDetail(err, ErrCorrupt, "snapshot chunk authentication failed | 快照分块认证失败")
 		}
@@ -416,81 +593,9 @@ func readSnapshotRange(snap *Snapshot, offset, size uint64) ([]byte, error) {
 			end = chunkEnd
 		}
 		copy(out[start-offset:end-offset], plain[start-chunkStart:end-chunkStart])
+		zero(plain)
 	}
 	return out, nil
-}
-
-// readEncryptedSnapshot parses the version 3 encryption trailer, decrypts the
-// payload and verifies the checksums. The file offset must point at the flags
-// byte after the plaintext length and CRC. | readEncryptedSnapshot 解析版本 3 加密
-// 尾部、解密负载并校验校验和；文件偏移必须指向明文长度与 CRC 之后的标志字节。
-func readEncryptedSnapshot(path string, f *os.File, info os.FileInfo, conf ConfState,
-	confData []byte, confLen int, index, term, dataLen uint64, wantCRC uint32,
-	cipher *dataCipher) (*Snapshot, error) {
-	var flags [1]byte
-	if _, err := io.ReadFull(f, flags[:]); err != nil {
-		return nil, errs.Detail(ErrCorrupt, "short snapshot flags %[1]s | 快照标志过短 %[1]s", path)
-	}
-	if flags[0]&^snapshotFlagSHA256 != 0 {
-		return nil, errs.Detail(ErrCorrupt, "snapshot checksum flags %[1]d | 快照校验标志 %[1]d", flags[0])
-	}
-	hasSHA := flags[0]&snapshotFlagSHA256 != 0
-	var enc [4 + 1 + streamSaltSize + 4]byte
-	if _, err := io.ReadFull(f, enc[:]); err != nil {
-		return nil, errs.Detail(ErrCorrupt, "short snapshot encryption header %[1]s | 快照加密头部过短 %[1]s", path)
-	}
-	keyID := binary.LittleEndian.Uint32(enc[0:4])
-	suite := EncryptionSuite(enc[4])
-	if !suite.valid() {
-		return nil, errs.Detail(ErrCorrupt, "snapshot suite %[1]d | 快照套件 %[1]d", enc[4])
-	}
-	var salt [streamSaltSize]byte
-	copy(salt[:], enc[5:21])
-	chunkSize := int(binary.LittleEndian.Uint32(enc[21:25]))
-	if chunkSize <= 0 || chunkSize > maxEncryptionChunkSize {
-		return nil, errs.Detail(ErrCorrupt, "snapshot chunk size %[1]d | 快照分块大小 %[1]d", chunkSize)
-	}
-	var wantSum [32]byte
-	if _, err := io.ReadFull(f, wantSum[:]); err != nil {
-		return nil, errs.Detail(ErrCorrupt, "short snapshot SHA-256 %[1]s | 快照 SHA-256 过短 %[1]s", path)
-	}
-	headerLen := int64(encryptedSnapshotHeaderSize(confLen))
-	if headerLen > info.Size() || dataLen > uint64(info.Size()) || dataLen > math.MaxInt64 {
-		return nil, errs.Detail(ErrCorrupt, "snapshot data length %[1]d | 快照数据长度 %[1]d", dataLen)
-	}
-	if pos, err := f.Seek(0, io.SeekCurrent); err != nil || pos != headerLen {
-		return nil, errs.Detail(ErrCorrupt, "snapshot header position %d, want %d | 快照头部位置 %d，期望 %d",
-			pos, headerLen, pos, headerLen)
-	}
-	meta := &snapshotCrypto{
-		cipher:     cipher,
-		keyID:      keyID,
-		suite:      suite,
-		salt:       salt,
-		chunkSize:  chunkSize,
-		index:      index,
-		term:       term,
-		dataLen:    int64(dataLen),
-		headerLen:  headerLen,
-		prefixHash: snapshotPrefixHash(index, term, keyID, suite, flags[0], salt, chunkSize, confData),
-	}
-	payload, err := decryptSnapshotPayload(f, info.Size(), meta)
-	if err != nil {
-		return nil, err
-	}
-	if crc32.Checksum(payload, castagnoli) != wantCRC {
-		return nil, errs.Detail(ErrCorrupt, "snapshot CRC mismatch %[1]s | 快照 CRC 不匹配 %[1]s", path)
-	}
-	if hasSHA {
-		sum := sha256.Sum256(payload)
-		if !bytes.Equal(sum[:], wantSum[:]) {
-			return nil, errs.Detail(ErrCorrupt, "snapshot SHA-256 mismatch %[1]s | 快照 SHA-256 不匹配 %[1]s", path)
-		}
-	}
-	if index == 0 || term == 0 {
-		return nil, errs.Detail(ErrCorrupt, "snapshot index=%[1]d term=%[2]d | 快照索引=%[1]d 任期=%[2]d", index, term)
-	}
-	return &Snapshot{Index: index, Term: term, ConfState: conf, Data: payload, crypto: meta}, nil
 }
 
 // snapshotSalt fills a fresh per-file salt. | snapshotSalt 生成新的每文件 salt。

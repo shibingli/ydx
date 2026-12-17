@@ -208,6 +208,11 @@ type metaStore struct {
 	// upgrade forces one rewrite when the selected slot is still v1. |
 	// upgrade 在选中的槽仍为 v1 时强制重写一次。
 	upgrade bool
+	// forceRewrite requires writing both slots with one generation, so a
+	// sanctioned NoSync rollback does not leave an older higher-generation slot
+	// that the next Open would reject. | forceRewrite 要求把同一代次写入两个槽，
+	// 避免被允许的 NoSync 回退在旧槽留下更高代次，导致下次打开被拒绝。
+	forceRewrite bool
 }
 
 // openMetaStore reads both META files and selects the newest valid generation. | openMetaStore
@@ -240,8 +245,10 @@ func openMetaStore(dir string, fileMode os.FileMode) (*metaStore, error) {
 		data := buf[:n]
 		mf.exists = true
 		if len(data) > metaFileSize {
-			return nil, errs.Detail(ErrCorrupt, "%[1]s has %[2]d bytes, want at most %[3]d | %[1]s 有 %[2]d 字节，最多 %[3]d",
-				mf.path, len(data), metaFileSize)
+			// Ignore this copy and let the mirror provide the state; a single
+			// overgrown file must not defeat the redundant pair. | 忽略该副本，让镜像
+			// 提供状态；单个超长文件不得使冗余对失效。
+			continue
 		}
 		haveBest := false
 		for slot := 0; slot < 2; slot++ {
@@ -400,6 +407,82 @@ func (s *metaStore) write(st metaState) error {
 	}
 	if committed {
 		s.upgrade = false
+	}
+	return firstErr
+}
+
+// writeBoth persists one state into both slots of both META files. It is used
+// only after a sanctioned NoSync rollback: leaving the previous generation's
+// higher high-water in the alternate slot would fail the next transition check.
+// | writeBoth 把同一状态写入两个 META 文件的两个槽。仅用于被允许的 NoSync 回退：
+// 若另一槽保留上一代的更高水位，下一次代次检查会失败。
+func (s *metaStore) writeBoth(st metaState) error {
+	if s.hasState {
+		if st.generation <= s.state.generation {
+			st.generation = s.state.generation + 1
+		}
+	} else if st.generation == 0 {
+		st.generation = 1
+	}
+	if st.walID == ([16]byte{}) {
+		return errs.Detail(ErrCorrupt, "refusing to persist zero walID | 拒绝持久化全零 walID")
+	}
+	var slot [metaSlotSize]byte
+	encodeMetaSlot(slot[:], st)
+	var firstErr error
+	committed := false
+	for _, mf := range s.files {
+		if !mf.hasValid {
+			if err := s.createMetaFile(mf, slot[:]); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+		}
+		if mf.f == nil {
+			f, err := os.OpenFile(mf.path, os.O_RDWR, s.fileMode)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = errs.WrapDetail(err, ErrStorage, "open %s | 打开 %s 失败", mf.path, mf.path)
+				}
+				continue
+			}
+			mf.f = f
+		}
+		ok := true
+		for idx := 0; idx < 2; idx++ {
+			if _, err := mf.f.WriteAt(slot[:], int64(idx*metaSlotSize)); err != nil {
+				ok = false
+				if firstErr == nil {
+					firstErr = errs.WrapDetail(err, ErrStorage, "write %s slot %d | 写入 %s 槽 %d 失败", mf.path, idx, mf.path, idx)
+				}
+				break
+			}
+		}
+		if ok {
+			if err := mf.f.Sync(); err != nil {
+				ok = false
+				if firstErr == nil {
+					firstErr = errs.WrapDetail(err, ErrStorage, "sync %s | 同步 %s 失败", mf.path, mf.path)
+				}
+			}
+		}
+		if !ok {
+			continue
+		}
+		mf.current = 1
+		mf.hasValid = true
+		mf.state = st
+		if !committed {
+			s.state = st
+			s.hasState = true
+			committed = true
+		}
+	}
+	if committed {
+		s.upgrade = false
+		s.forceRewrite = false
 	}
 	return firstErr
 }

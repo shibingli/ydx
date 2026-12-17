@@ -42,7 +42,7 @@ func TestSnapshotCRCOnlyRoundTripAndRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || string(rec.Snapshot.Data) != "crc-only-payload" {
+	if rec.Snapshot == nil || string(snapshotPayloadBytes(t, rec.Snapshot)) != "crc-only-payload" {
 		t.Fatalf("recovered snapshot = %+v", rec.Snapshot)
 	}
 }
@@ -85,8 +85,8 @@ func TestStreamingSnapshotCRCOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw[8] != snapshotVersionCRCOnly {
-		t.Fatalf("snapshot version = %d, want %d", raw[8], snapshotVersionCRCOnly)
+	if raw[8] != snapshotVersion {
+		t.Fatalf("snapshot version = %d, want %d", raw[8], snapshotVersion)
 	}
 	loaded, err := readSnapshotFileWith(snap.file, nil)
 	if err != nil {

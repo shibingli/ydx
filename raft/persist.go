@@ -44,7 +44,14 @@ type persistRequest struct {
 type snapshotFileResult struct {
 	snap *Snapshot
 	fn   func(error)
+	key  snapshotLoadKey
+	data []byte
 	err  error
+	to   NodeID
+	term uint64
+	// load marks an asynchronous whole-image read rather than a deferred marker
+	// write. | load 标记异步整镜像读取，而不是延迟标记写入。
+	load bool
 }
 
 // persistAck releases deferred protocol work after a durable write. maxSeq is
@@ -125,6 +132,7 @@ func (n *Node) persist(batch PersistBatch, compact uint64, fn func(error)) uint6
 		n.metrics.persistBatches.Add(1)
 		if err != nil {
 			n.metrics.persistErrors.Add(1)
+			n.persistFailed.Store(true)
 			n.fatal(errs.Wrap(err, ErrStorage))
 		}
 		if fn != nil {
@@ -228,6 +236,10 @@ func (n *Node) persistSnapshotImage(snap *Snapshot, image snapshotImage, fn func
 // handleSnapshotFileResult 在异步本地镜像写入后排队 WAL 标记。标记此时才分配新
 // 序号，因此不会越过镜像写入期间产生的 WAL 请求。
 func (n *Node) handleSnapshotFileResult(result snapshotFileResult) {
+	if result.load {
+		n.handleSnapshotLoadResult(result)
+		return
+	}
 	if result.err != nil {
 		n.fatal(errs.Wrap(result.err, ErrStorage))
 		return
@@ -286,6 +298,12 @@ func (n *Node) persistLoop() {
 	defer n.wg.Done()
 	var buf [64]*persistRequest
 	for {
+		if n.persistFailed.Load() {
+			// A failed durable write is terminal; do not write queued batches whose
+			// acknowledgements could no longer be trusted. | 持久写失败即终态；不得
+			// 继续写入其确认已不可信的排队批次。
+			return
+		}
 		first := n.popPersist()
 		if first == nil {
 			select {
@@ -457,6 +475,9 @@ func persistMergeable(last uint64, hasEntries bool, req *persistRequest) bool {
 func (n *Node) processPersistReqs(reqs []*persistRequest) {
 	i := 0
 	for i < len(reqs) {
+		if n.persistFailed.Load() {
+			return
+		}
 		if reqs[i].markerOnly {
 			// A deferred local snapshot marker can share one WAL record and one
 			// fsync with entries that immediately follow its base. Combining is
@@ -530,6 +551,7 @@ func (n *Node) persistOne(req *persistRequest) {
 		err = n.storage.Persist(req.batch)
 	}
 	if err == nil && req.compact > 0 {
+		n.metrics.storageCompacts.Add(1)
 		if cerr := n.storage.Compact(req.compact); cerr != nil {
 			n.logf("warn", "raft storage compact failed | raft 存储压缩失败",
 				ydlog.Uint64("node", uint64(n.id)), ydlog.Err(cerr))
@@ -595,6 +617,7 @@ func (n *Node) persistMarkerGroup(reqs []*persistRequest) {
 		err = writer.PersistLocalSnapshotMarkerBatch(marker.batch.Snapshot, batch)
 	}
 	if err == nil && marker.compact > 0 {
+		n.metrics.storageCompacts.Add(1)
 		if cerr := n.storage.Compact(marker.compact); cerr != nil {
 			n.logf("warn", "raft storage compact failed | raft 存储压缩失败",
 				ydlog.Uint64("node", uint64(n.id)), ydlog.Err(cerr))
@@ -629,17 +652,43 @@ func (n *Node) persistGroup(reqs []*persistRequest) {
 // sendPersistAck hands one durable result to the event loop. | sendPersistAck 将
 // 一个持久化结果交给事件循环。
 func (n *Node) sendPersistAck(seq uint64, err error) {
+	if err != nil {
+		// Sticky failure: the writer must not keep consuming queued batches and
+		// later successes must not release callbacks from the failed batch. |
+		// 失败是粘性的：写协程不得继续消费排队批次，后续成功也不得释放失败批次的回调。
+		n.persistFailed.Store(true)
+	}
 	select {
 	case n.persistAckCh <- persistAck{maxSeq: seq, err: err}:
 	case <-n.stopCh:
 	}
 }
 
+// failPendingPersist resolves every deferred action with the persistence error.
+// A failed batch can never be reported as durable. | failPendingPersist 用持久化
+// 错误结束所有延迟动作；失败的批次绝不能报告为已持久化。
+func (n *Node) failPendingPersist(err error) {
+	for _, d := range n.pending {
+		d.fn(err)
+	}
+	for i := range n.pending {
+		n.pending[i] = deferredAction{}
+	}
+	n.pending = n.pending[:0]
+}
+
 // handlePersistAck runs deferred protocol work in sequence order. | handlePersistAck
 // 按序号顺序运行延迟的协议工作。
 func (n *Node) handlePersistAck(ack persistAck) {
 	if ack.err != nil {
+		n.failPendingPersist(ack.err)
 		n.fatal(errs.Wrap(ack.err, ErrStorage))
+		return
+	}
+	if n.Err() != nil {
+		// A failure already made the pipeline terminal; a late success must not
+		// run callbacks whose durability was never established. | 失败已使流水线进入
+		// 终态；迟到的成功不得运行持久性从未成立的延迟动作。
 		return
 	}
 	n.metrics.persistBatches.Add(1)

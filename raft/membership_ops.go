@@ -73,9 +73,29 @@ func (n *Node) handleProposalBatch(first *proposal) {
 	n.appendNormalBatch(batch)
 }
 
-// appendNormalBatch appends normal entries and persists them as one batch.
-// | appendNormalBatch 追加普通日志项并作为一批持久化。
+// appendNormalBatch appends normal entries in byte-bounded chunks. The proposal
+// intake is bounded by entry count, but one encoded WAL batch must also stay
+// below the storage record limit; a full intake of large proposals could
+// otherwise fatal the node with ErrTooLarge. | appendNormalBatch 按字节上限分块
+// 追加普通日志项。提案入口只按条数限制，但单条 WAL 批次还必须低于存储记录上限；
+// 否则一整批大提案会以 ErrTooLarge 让节点致命退出。
 func (n *Node) appendNormalBatch(batch []*proposal) {
+	for len(batch) > 0 {
+		nchunk := 1
+		bytes := len(batch[0].data)
+		for nchunk < len(batch) && nchunk < n.maxBatchEntries &&
+			bytes+len(batch[nchunk].data) <= n.maxBatchBytes {
+			bytes += len(batch[nchunk].data)
+			nchunk++
+		}
+		n.appendNormalChunk(batch[:nchunk])
+		batch = batch[nchunk:]
+	}
+}
+
+// appendNormalChunk appends one already byte-bounded chunk and persists it as
+// one batch. | appendNormalChunk 追加一个已按字节限定的分块并作为一批持久化。
+func (n *Node) appendNormalChunk(batch []*proposal) {
 	if len(batch) == 0 {
 		return
 	}
@@ -93,8 +113,8 @@ func (n *Node) appendNormalBatch(batch []*proposal) {
 	entries := make([]Entry, len(batch))
 	for i, p := range batch {
 		entries[i] = Entry{Index: last + 1 + uint64(i), Term: n.term, Type: EntryNormal, Data: p.data}
-		p.future.index = entries[i].Index
-		p.future.term = n.term
+		p.future.index.Store(entries[i].Index)
+		p.future.term.Store(n.term)
 		n.futures.add(p.future)
 	}
 	if err := n.log.append(entries); err != nil {
@@ -182,8 +202,8 @@ func (n *Node) handleConfProposal(p *proposal) {
 	n.updateProgressForConfig()
 	n.updatePeerAddresses()
 	n.pendingConf = &pendingConf{change: *p.conf, initialIndex: entry.Index, future: p.future}
-	p.future.index = entry.Index
-	p.future.term = n.term
+	p.future.index.Store(entry.Index)
+	p.future.term.Store(n.term)
 	if n.cfg.OnConfChange != nil {
 		n.cfg.OnConfChange(next.confState())
 	}
@@ -297,6 +317,7 @@ func (n *Node) maybeCompleteConf() {
 func (n *Node) abortPendingConf(err error) {
 	if n.pendingConf != nil && !n.pendingConf.resolved {
 		n.pendingConf.future.fail(err)
+		n.metrics.futuresFailed.Add(1)
 	}
 	n.pendingConf = nil
 	n.leaveIndex = 0

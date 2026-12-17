@@ -77,13 +77,24 @@ func validateBackupSet(set BackupSet) error {
 	if set.HashAlgorithm > HashSM3 {
 		return errs.Detail(ErrCorrupt, "backup set hash algorithm %[1]d is invalid | 备份集哈希算法 %[1]d 非法", set.HashAlgorithm)
 	}
-	coversGap := func(start, end uint64) bool {
-		for _, g := range set.Gaps {
-			if g.Start <= start && g.End >= end {
-				return true
-			}
+	// Validate the sorted, non-overlapping gap list before using it, so coverage
+	// checks can binary-search instead of rescanning every gap per segment. |
+	// 先校验排序且不重叠的缺口列表，使覆盖检查可以二分查找，而不是每个分段重扫全部缺口。
+	var prevEnd uint64
+	for i, g := range set.Gaps {
+		if g.Start == 0 || g.Start > g.End || g.Start < set.FirstLSN || g.End > set.LastLSN ||
+			(i > 0 && g.Start <= prevEnd) {
+			return errs.Detail(ErrCorrupt, "backup gap entry %[1]d is invalid | 备份缺口条目 %[1]d 非法", i)
 		}
-		return false
+		prevEnd = g.End
+	}
+	coversGap := func(start, end uint64) bool {
+		idx := sort.Search(len(set.Gaps), func(i int) bool { return set.Gaps[i].Start > start })
+		if idx == 0 {
+			return false
+		}
+		g := set.Gaps[idx-1]
+		return g.Start <= start && g.End >= end
 	}
 	var maxSeq, maxLast uint64
 	prevSeq := uint64(0)
@@ -143,14 +154,6 @@ func validateBackupSet(set BackupSet) error {
 			return errs.Detail(ErrCorrupt, "backup NextSeq %[1]d does not exceed segment %[2]d | 备份 NextSeq %[1]d 未超过分段 %[2]d",
 				set.NextSeq, maxSeq)
 		}
-	}
-	var prevEnd uint64
-	for i, g := range set.Gaps {
-		if g.Start == 0 || g.Start > g.End || g.Start < set.FirstLSN || g.End > set.LastLSN ||
-			(i > 0 && g.Start <= prevEnd) {
-			return errs.Detail(ErrCorrupt, "backup gap entry %[1]d is invalid | 备份缺口条目 %[1]d 非法", i)
-		}
-		prevEnd = g.End
 	}
 	return nil
 }
@@ -324,6 +327,13 @@ func (w *WAL) captureBackupSet() *BackupSet {
 			CreatedNano: seg.createdNano, WalID: seg.walID,
 		}
 		seg.metaMu.RUnlock()
+		// A purge-all Truncate can leave the active segment with every record
+		// below FirstLSN; including it would publish a set that fails its own
+		// coverage check. | 清空式 Truncate 可能让活动段的所有记录都低于 FirstLSN；
+		// 纳入它会产生无法通过覆盖校验的备份集。
+		if m.LastLSN < w.firstLSN {
+			continue
+		}
 		set.Segments = append(set.Segments, m)
 		if m.Seq > maxSeq {
 			maxSeq = m.Seq

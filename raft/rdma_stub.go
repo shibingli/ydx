@@ -13,6 +13,8 @@ func RDMAAvailable() bool { return false }
 // Linux/amd64 或 Linux/arm64 下以 -tags rdma 构建时，NewRDMATransport 才可用；
 // ydx/rdma 为纯 Go，不需要 cgo。否则返回 ErrUnsupported。
 func NewRDMATransport(opts RDMATransportOptions) (*RDMATransport, error) {
-	_ = opts
+	if err := validateRDMAOptions(opts); err != nil {
+		return nil, err
+	}
 	return nil, errs.Detail(ErrUnsupported, "build with -tags rdma on Linux amd64/arm64 with libibverbs")
 }

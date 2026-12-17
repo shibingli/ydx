@@ -3,6 +3,7 @@ package raft
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 )
 
 // Result is the outcome of a committed proposal. | Result 是已提交提案的结果。
@@ -22,13 +23,16 @@ type futureResult struct {
 // not usable. | Future 等待提案被提交并应用。零值不可用。
 type Future struct {
 	ch    chan futureResult
-	index uint64
-	term  uint64
+	index atomic.Uint64
+	term  atomic.Uint64
 }
 
 // newFuture builds a one-shot future. | newFuture 构建一次性 Future。
 func newFuture(index, term uint64) *Future {
-	return &Future{index: index, term: term, ch: make(chan futureResult, 1)}
+	f := &Future{ch: make(chan futureResult, 1)}
+	f.index.Store(index)
+	f.term.Store(term)
+	return f
 }
 
 // getFuture returns a reusable future for a synchronous Propose. | getFuture 为同步
@@ -36,7 +40,8 @@ func newFuture(index, term uint64) *Future {
 func (n *Node) getFuture() *Future {
 	if v := n.futurePool.Get(); v != nil {
 		f := v.(*Future)
-		f.index, f.term = 0, 0
+		f.index.Store(0)
+		f.term.Store(0)
 		return f
 	}
 	return newFuture(0, 0)
@@ -55,20 +60,35 @@ func (n *Node) putFuture(f *Future) {
 	case <-f.ch:
 	default:
 	}
-	f.index, f.term = 0, 0
+	f.index.Store(0)
+	f.term.Store(0)
 	n.futurePool.Put(f)
 }
 
-// Index returns the log index reserved for the proposal. | Index 返回提案预留的日志
-// 索引。
-func (f *Future) Index() uint64 { return f.index }
+// Index returns the log index assigned to the proposal. The value is stored
+// atomically and is safe to read concurrently with the Raft event loop. It is
+// zero until the proposal enters the local log (the leader may still be
+// batching it) and stays zero when the proposal failed before that point; once
+// Wait returns success it is the committed entry index. Reading Index before
+// Wait completes therefore yields either zero or the eventual index, never a
+// partially published value. | Index 返回分配给提案的日志索引。该值以原子方式存储，
+// 可与 Raft 事件循环并发读取。在提案进入本地日志前（领导者可能仍在合批）为零；
+// 提案在那之前失败时也保持为零；Wait 成功返回后即为已提交日志项索引。因此在 Wait
+// 完成前读取 Index 只会得到零或最终索引，绝不会读到部分发布的值。
+func (f *Future) Index() uint64 { return f.index.Load() }
 
-// Term returns the term in which the proposal was appended. | Term 返回提案追加时的
-// 任期。
-func (f *Future) Term() uint64 { return f.term }
+// Term returns the term in which the proposal was appended. Like Index, it is
+// stored atomically, is zero until the proposal enters the local log, and is
+// final once Wait returns success. | Term 返回提案追加时的任期。与 Index 一样以
+// 原子方式存储：提案进入本地日志前为零，Wait 成功返回后为最终值。
+func (f *Future) Term() uint64 { return f.term.Load() }
 
-// Wait blocks until the proposal is applied, fails, or ctx expires. | Wait 阻塞到
-// 提案被应用、失败或 ctx 到期。
+// Wait blocks until the proposal is applied, fails, or ctx expires. A canceled
+// context only stops waiting; a proposal that already entered the log keeps
+// replicating and may still commit. The returned Result carries the final Index
+// and Term for a successful outcome. | Wait 阻塞到提案被应用、失败或 ctx 到期。
+// 上下文取消只停止等待；已经进入日志的提案会继续复制，仍可能提交。成功结果的
+// Result 携带最终的 Index 与 Term。
 func (f *Future) Wait(ctx context.Context) (Result, error) {
 	if f == nil {
 		return Result{}, ErrProposalDropped
@@ -101,7 +121,7 @@ func (f *Future) Wait(ctx context.Context) (Result, error) {
 // deliver records a successful outcome. | deliver 记录成功结果。
 func (f *Future) deliver(value any) {
 	select {
-	case f.ch <- futureResult{result: Result{Index: f.index, Term: f.term, Value: value}}:
+	case f.ch <- futureResult{result: Result{Index: f.index.Load(), Term: f.term.Load(), Value: value}}:
 	default:
 	}
 }
@@ -156,12 +176,13 @@ func (s *futureStore) shard(index uint64) *futureShard {
 // earlier one instead of silently orphaning its waiter. | add 注册 f。同一索引的
 // 后续提案会取代先前提案，并使先前的 Future 失败，而不是静默遗弃其等待者。
 func (s *futureStore) add(f *Future) {
-	sh := s.shard(f.index)
+	index := f.index.Load()
+	sh := s.shard(index)
 	sh.mu.Lock()
-	if old := sh.m[f.index]; old != nil {
+	if old := sh.m[index]; old != nil {
 		old.fail(ErrProposalDropped)
 	}
-	sh.m[f.index] = f
+	sh.m[index] = f
 	sh.mu.Unlock()
 }
 
@@ -193,15 +214,21 @@ func (s *futureStore) failFrom(index uint64, err error) {
 	}
 }
 
-// failAll fails every registered future. | failAll 使所有已注册 Future 失败。
-func (s *futureStore) failAll(err error) {
+// failAll fails every registered future and returns how many were failed, so
+// callers can report an accurate futures_failed counter instead of one event
+// per leadership change. | failAll 使所有已注册 Future 失败，并返回失败数量，使
+// 调用方能够报告准确的 futures_failed 计数，而不是每次领导权变化记一次事件。
+func (s *futureStore) failAll(err error) int {
+	n := 0
 	for i := range s.shards {
 		sh := &s.shards[i]
 		sh.mu.Lock()
 		for idx, f := range sh.m {
 			delete(sh.m, idx)
 			f.fail(err)
+			n++
 		}
 		sh.mu.Unlock()
 	}
+	return n
 }

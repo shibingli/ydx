@@ -146,6 +146,49 @@ func TestLargeClusterPreVoteSubsetElectsLeader(t *testing.T) {
 	}
 }
 
+// TestLeaderPreVoteStickyWithoutCheckQuorum verifies a leader that disables
+// check-quorum still resets its election interval and refuses pre-votes, so a
+// healthy leader is not deposed by a partitioned pre-candidate after one
+// interval. | TestLeaderPreVoteStickyWithoutCheckQuorum 验证关闭法定人数检查的
+// 领导者仍会重置选举区间并拒绝预投票，健康领导者不会在一个区间后被分区中的预候选者
+// 罢免。
+func TestLeaderPreVoteStickyWithoutCheckQuorum(t *testing.T) {
+	log, err := newLog(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := newMembership([]NodeID{1, 2, 3}, nil, nil)
+	n := &Node{
+		id:              1,
+		state:           StateLeader,
+		term:            5,
+		leader:          1,
+		conf:            conf,
+		confBase:        conf,
+		log:             log,
+		metrics:         newMetrics(),
+		progress:        map[NodeID]*progress{},
+		cfg:             Config{DisableCheckQuorum: true},
+		electionTicks:   8,
+		electionTimeout: 16,
+		heartbeatTicks:  1000,
+		tickInterval:    time.Millisecond,
+	}
+	for id := range conf.voters {
+		n.progress[id] = newProgress(1, 8, 1<<20)
+	}
+	n.electionElapsed = n.electionTimeout - 1
+	n.tickLeader()
+	if n.electionElapsed != 0 {
+		t.Fatalf("leader election interval = %d, want reset to 0", n.electionElapsed)
+	}
+	n.electionElapsed = 0
+	n.handlePreVote(&Message{Type: MsgPreVote, From: 2, To: 1, Term: 6, LogIndex: 0, LogTerm: 0})
+	if len(n.outBuf) != 1 || n.outBuf[0].Type != MsgPreVoteResp || !n.outBuf[0].Reject {
+		t.Fatalf("pre-vote response = %+v, want one rejection", n.outBuf)
+	}
+}
+
 // TestElectionRankRotatesByGroup verifies NodeHost groups derive different
 // preferred leaders from the same voter set. | TestElectionRankRotatesByGroup
 // 验证 NodeHost 组从相同投票集合推导出不同的首选领导者。

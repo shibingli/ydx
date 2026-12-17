@@ -81,7 +81,33 @@ voter 数超过 `PreVoteSubsetThreshold`（默认 16）时，首轮只联系“�
 立即扩展；若有目标无响应，则在下一个 tick 扩展。未联系的节点只在需要时收到
 pre-vote，减少超大集群的 O(N) 首轮扇出。
 
-### 4.6 既有优化
+### 4.6 心跳只探测，不改写 match
+
+跟随者重启后可能报告比领导者此前确认的后缀更短的日志。实现**不会**在心跳响应中
+降低 `match`：在持久化 fail-stop 存储下已确认的后缀不会消失，心跳只是提示而不是
+否定确认；用迟到或存储回滚的报告改写 `match`，会让提交多数视图依赖不可靠输入。
+相反，领导者进入 `probe`：`next = 报告索引 + 1`（不小于 1、不超过本地末尾 + 1），
+清空在途流水线，`match` 保持不变。
+
+重新探测期间，低于 `match` 的 `AppendEntries` 确认只推进 `next`；触及或超过
+`match` 的确认才恢复 `replicate`，并按常规规则（只增不减）更新 `match`。追加被拒
+时提示位置可以在 `match` 之下继续回退；一旦提示达到 `match + 1` 即结束重新探测。
+响应中的 `LogIndex` 回显发送心跳时的 `match`，因此后续追加之前产生的延迟响应不会
+无谓重启探测。重新探测中的跟随者不会被立即选为领导权转移目标；若报告位置落入已
+压缩区间，则改发快照。快照安装基点低于既有 `match` 时**不会清除探测状态**：领导者
+从基点之后继续追加，直到确认达到旧 `match`。分块安装的最终成功响应丢失时，重试
+探测会重发安装成功响应，让领导者完成 `snapshotDone`，而不是永久停在快照状态。
+
+重新探测期间，提交多数继续使用此前已确认的 `match`，而不是心跳报告的较小索引。
+这是 fail-stop 存储假设下的正确行为：已确认的后缀不会消失。该边界对运维可见：
+`Status().Peers[].ProbeBelowMatch`（JSON `probe_below_match`）标记正在重新证明的
+跟随者，`Stats().ProbeBelowStarts` / `Stats().ProbeBelowRecoveries`（JSON
+`probe_below_starts` / `probe_below_recoveries`）统计进入与恢复次数。**只有 start
+没有对应 recovery 时应告警**：它表示跟随者尚未重新证明此前确认的前缀。若存储违反
+fail-stop（已确认数据消失），探测能发现分叉，但任何 Raft 实现都无法在事后保证
+安全性；应按存储故障处理并人工核验，而不是依赖 `match` 自动回退。
+
+### 4.7 既有优化
 
 - 控制消息优先出站，选举/心跳不会被大批复制消息阻塞。
 - pre-vote 带领导粘性；租约读在 `DisablePreVote` 或领导权转移期间禁用。
@@ -112,6 +138,12 @@ pre-vote，减少超大集群的 O(N) 首轮扇出。
 
 `MaxPendingReads` 是新 leader 提交当前任期前暂存读的上限，零值按
 `max(256, min(4096, MessageQueue/8))` 推导；它不是并行度参数。
+
+`Config` 会拒绝可能溢出的时钟参数：`TickInterval ≤ 1h`、`ElectionTicks ≤ 65536`、
+`HeartbeatTicks ≤ 32768`、`ElectionStagger ≤ 1h`，并要求
+`2*ElectionTicks*TickInterval + ElectionStagger` 能放入 `time.Duration`。
+`ElectionTicks` 仍须大于 `HeartbeatTicks`。队列参数同样有上界（每项 1,048,576，
+`MaxInflightBytes` 为 1 GiB），避免一次配置错误就请求无界通道分配。
 
 ## 7. 可继续演进的方向
 

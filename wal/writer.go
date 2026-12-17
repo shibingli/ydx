@@ -31,11 +31,12 @@ type appendRequest struct {
 	done   chan appendResult
 
 	// Writer-local planning state. | 写入协程本地规划状态。
-	plan     *reqPlan
-	recs     []Record
-	dedupKey []byte
-	dedupBuf []byte
-	one      [1]Record
+	plan       *reqPlan
+	recs       []Record
+	timestamps []int64
+	dedupKey   []byte
+	dedupBuf   []byte
+	one        [1]Record
 	// direct reports that AppendDirect calls commitBatch on the caller goroutine
 	// and reads directRes, avoiding both the queue and a result allocation. |
 	// direct 表示 AppendDirect 在调用方协程调用 commitBatch 并读取 directRes，
@@ -69,6 +70,7 @@ type reqPlan struct {
 	pendingConflict bool
 	txnAccepted     bool
 	onceWinner      bool
+	timestamps      []int64
 }
 
 // writerLoop is the single writer goroutine. | writerLoop 是单写协程。
@@ -261,24 +263,36 @@ func (w *WAL) finishWriter() {
 		// poison 之前确认的记录可能仍在用户态写缓冲中。正常 Close 必须同步所有
 		// 已确认记录，因此最终同步前做一次尽力刷新；再次失败不会使已 poison 的
 		// 状态更糟。META 与侧车仍不写入，符合 poisoned Close 规则。
-		_ = w.flushWriteBuf()
+		if err := w.flushWriteBuf(); err != nil {
+			w.setWriterErr(err)
+		}
 		if w.active != nil {
-			_ = w.engine.Sync(w.active.f)
+			if err := w.engine.Sync(w.active.f); err != nil {
+				w.setWriterErr(err)
+			}
 			w.active.closeWriter()
 			w.active = nil
 		}
 		return
 	}
-	if err := w.flushPendingSync(); err != nil {
-		w.setPoison(err)
-		w.setWriterErr(err)
+	flushErr := w.flushPendingSync()
+	if flushErr != nil {
+		w.setPoison(flushErr)
+		w.setWriterErr(flushErr)
 	}
 	if w.active != nil {
-		if w.active.size > int64(segmentHeaderSize) {
-			if err := w.sealSegment(w.active); err != nil {
+		// Never write a sidecar/MANIFEST claim for a segment whose final sync
+		// failed: recovery would trust a size-matched sealed segment without
+		// re-scanning it. An empty active segment is sealed too: a durable
+		// sealed record with lastLSN=base-1 is positive proof that losing the
+		// file loses no records. | 最终同步失败的段绝不能写入侧车/MANIFEST 声明：
+		// 恢复会信任大小匹配的已封段而不再扫描。空活动段同样封存：lastLSN=base-1
+		// 的封段记录是“丢失该文件不丢记录”的正面证据。
+		if flushErr == nil {
+			if err := w.sealSegment(w.active, true); err != nil {
 				w.setPoison(err)
 				w.setWriterErr(err)
-			} else {
+			} else if w.active.size > int64(segmentHeaderSize) {
 				w.enqueueBackup(w.active)
 			}
 		}
@@ -302,6 +316,12 @@ func (w *WAL) setWriterErr(err error) {
 // flushPendingSync synchronizes pending writes and advances the checkpoint
 // watermark. | flushPendingSync 同步待写入并推进检查点水位。
 func (w *WAL) flushPendingSync() error {
+	// Sealed segments skipped by SyncOnRotate=false are still acknowledged
+	// records. Sync/Close must flush them before reporting durability. | 关闭轮转
+	// 同步时跳过的封段仍包含已确认记录；Sync/Close 必须先刷新它们。
+	if err := w.syncUnsyncedSealed(); err != nil {
+		return err
+	}
 	if w.active == nil {
 		return nil
 	}
@@ -322,6 +342,47 @@ func (w *WAL) flushPendingSync() error {
 	w.counters.syncs.Add(1)
 	w.markSynced()
 	return nil
+}
+
+// syncUnsyncedSealed flushes sealed segments that rotation deliberately left
+// unsynced. Successfully flushed paths are dropped; failures stay queued so a
+// later Sync/Close can retry. A missing file is treated as retired. |
+// syncUnsyncedSealed 刷新轮转时有意未同步的已封段。成功的路径被移除，失败的保留以便
+// 后续 Sync/Close 重试；文件不存在视为已退休。
+func (w *WAL) syncUnsyncedSealed() error {
+	if len(w.unsyncedSealed) == 0 {
+		return nil
+	}
+	pending := w.unsyncedSealed[:0]
+	var firstErr error
+	for _, path := range w.unsyncedSealed {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			pending = append(pending, path)
+			if firstErr == nil {
+				firstErr = wrapStorage("reopen sealed segment for sync", err)
+			}
+			continue
+		}
+		err = w.engine.Sync(f)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			pending = append(pending, path)
+			if firstErr == nil {
+				firstErr = wrapStorage("sync sealed segment", err)
+			}
+		}
+	}
+	for i := len(pending); i < len(w.unsyncedSealed); i++ {
+		w.unsyncedSealed[i] = ""
+	}
+	w.unsyncedSealed = pending
+	return firstErr
 }
 
 // markSynced records the new synced prefix and schedules a checkpoint. | markSynced
@@ -363,11 +424,15 @@ func (w *WAL) maybeCheckpoint() {
 	}
 }
 
-// buildCheckpointJob copies the synced prefix index. | buildCheckpointJob 复制已同步前缀索引。
+// buildCheckpointJob captures the synced-prefix watermark only. The expensive
+// sparse/Key/offset snapshot is taken on the checkpoint goroutine so the writer
+// never copies a whole index map on its hot path. | buildCheckpointJob 只捕获
+// 已同步前缀水位；耗时的稀疏/Key/偏移快照由检查点协程完成，写入热路径不再复制
+// 整个索引映射。
 func (w *WAL) buildCheckpointJob(seg *segment) *checkpointJob {
 	seg.metaMu.RLock()
 	defer seg.metaMu.RUnlock()
-	job := &checkpointJob{
+	return &checkpointJob{
 		seg:          seg,
 		segmentBytes: w.syncedSize,
 		lastLSN:      w.syncedLSN,
@@ -378,29 +443,6 @@ func (w *WAL) buildCheckpointJob(seg *segment) *checkpointJob {
 		maxTime:      seg.maxTime,
 		walID:        seg.walID,
 	}
-	if seg.sparseComplete || (len(seg.sparse) > 0 && seg.sparse[0].lsn == seg.baseLSN) {
-		for _, sp := range seg.sparse {
-			if sp.offset < w.syncedSize {
-				job.sparse = append(job.sparse, sp)
-			}
-		}
-	}
-	job.hasKeyIndex = w.opts.keyIndex && seg.keyIndexComplete && !seg.keyIndexOverflow
-	if job.hasKeyIndex && seg.keyIndex != nil {
-		job.keyIndex = make(map[string][]uint64, len(seg.keyIndex))
-		for k, lsns := range seg.keyIndex {
-			for _, lsn := range lsns {
-				if lsn <= w.syncedLSN {
-					job.keyIndex[k] = append(job.keyIndex[k], lsn)
-				}
-			}
-			if len(job.keyIndex[k]) == 0 {
-				delete(job.keyIndex, k)
-			}
-		}
-	}
-	job.keyIndexOverflow = seg.keyIndexOverflow
-	return job
 }
 
 // maybeRotateAge rotates an old active segment. | maybeRotateAge 轮转超龄活动段。
@@ -433,20 +475,31 @@ func (w *WAL) rotate() error {
 	}
 	// A NoSync caller may explicitly trade durability for throughput; in that
 	// mode flushing the whole sealed segment at every rotation would dominate
-	// large-record benchmarks and tests. | NoSync 调用方可显式以持久性换吞吐；
-	// 否则每次轮转刷新整个封段会主导大记录基准与测试的成本。
+	// large-record benchmarks and tests. Even then a later Sync/Close must cover
+	// the sealed file, so remember it until the next flush. | NoSync 调用方可显式
+	// 以持久性换吞吐；此时每次轮转刷新整个封段会主导大记录基准与测试的成本。即便如此，
+	// 之后的 Sync/Close 仍须覆盖该封段文件，因此记录到下一次刷新。
+	unsyncedSealed := false
 	if w.opts.syncOnRotate {
 		if err := w.flushPendingSync(); err != nil {
 			return err
 		}
+	} else {
+		unsyncedSealed = w.pendingSync
 	}
 	// Step 2: persist commitSeq/firstLSN before writing the full sidecar. | 第 2 步：写完整侧车前持久化 commitSeq/firstLSN。
 	if err := w.meta.write(w.metaSnapshot()); err != nil {
 		return err
 	}
-	// Steps 3-4: full sidecar, then the sealed MANIFEST record. | 第 3-4 步：完整侧车，然后追加封段 MANIFEST 记录。
-	if err := w.sealSegment(old); err != nil {
+	// Steps 3-4: full sidecar, then the sealed MANIFEST record. The synced flag
+	// is true only when every sealed byte reached stable storage before the
+	// metadata claims it. | 第 3-4 步：完整侧车，然后追加封段 MANIFEST 记录。仅当
+	// 封段全部字节先于元数据到达稳定存储时，synced 才为真。
+	if err := w.sealSegment(old, w.opts.syncOnRotate || !w.pendingSync); err != nil {
 		return err
+	}
+	if unsyncedSealed {
+		w.unsyncedSealed = append(w.unsyncedSealed, old.path)
 	}
 	// Step 5: create the new segment. | 第 5 步：创建新分段。
 	seq := w.nextSeq
@@ -506,9 +559,12 @@ func (w *WAL) preallocateBytes() int64 {
 	return 0
 }
 
-// sealSegment writes the full sidecar and the sealed MANIFEST record. | sealSegment
-// 写入完整侧车与封段 MANIFEST 记录。
-func (w *WAL) sealSegment(seg *segment) error {
+// sealSegment writes the full sidecar and the sealed MANIFEST record. synced
+// reports that the segment's bytes were actually synchronized before this
+// metadata is written; it is persisted so NoSync recovery can trust the seal. |
+// sealSegment 写入完整侧车与封段 MANIFEST 记录。synced 表示写元数据前分段字节
+// 确实已同步；该证据会持久化，使 NoSync 恢复可以信任封段。
+func (w *WAL) sealSegment(seg *segment, synced bool) error {
 	if seg == nil {
 		return nil
 	}
@@ -519,6 +575,9 @@ func (w *WAL) sealSegment(seg *segment) error {
 	}
 	seg.setState(segmentSealing)
 	seg.checkpointMu.Unlock()
+	seg.metaMu.Lock()
+	seg.syncedSeal = synced
+	seg.metaMu.Unlock()
 
 	data, idxCRC := w.buildFullSidecar(seg)
 	if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err != nil {
@@ -526,11 +585,16 @@ func (w *WAL) sealSegment(seg *segment) error {
 	}
 	seg.metaMu.Lock()
 	seg.idxCRC = idxCRC
+	seg.missSidecar = false
 	seg.metaMu.Unlock()
 	if w.manifest.enabled {
 		lastLSN, recordCount, size, minTime, maxTime, crc, _, commitSeq := seg.summarySnapshot()
+		var flags byte
+		if synced {
+			flags = manifestFlagDataSynced
+		}
 		if err := w.manifest.append(manifestRecord{
-			kind: manifestKindSegment, seq: seg.seq, baseLSN: seg.baseLSN,
+			kind: manifestKindSegment, flags: flags, seq: seg.seq, baseLSN: seg.baseLSN,
 			lastLSN: lastLSN, segmentBytes: uint64(size), recordCount: recordCount,
 			minTime: minTime, maxTime: maxTime, segmentCRC: crc, idxCRC: idxCRC,
 			walID: w.walID, createdNano: seg.createdNano, commitSeq: commitSeq,
@@ -540,6 +604,23 @@ func (w *WAL) sealSegment(seg *segment) error {
 	}
 	seg.setState(segmentSealed)
 	seg.closeWriter()
+	// The sealed .idx now owns the full index. Drop the writer-built maps and
+	// dense offset table so they do not accumulate for the lifetime of every
+	// sealed segment; later readers reload through the byte-budgeted index cache.
+	// | 封段 .idx 已持有完整索引。丢弃写入方构建的映射与稠密偏移表，避免它们随每个
+	// 封段驻留整个进程生命周期；后续读者通过按字节预算的索引缓存重新加载。
+	seg.metaMu.Lock()
+	seg.sparse = nil
+	seg.sparseLoaded = false
+	seg.sparseComplete = false
+	seg.offsets = nil
+	seg.denseLoaded = false
+	seg.keyIndex = nil
+	seg.keyIndexLoaded = false
+	seg.keyIndexComplete = false
+	seg.keyIndexOverflow = false
+	seg.indexGen++
+	seg.metaMu.Unlock()
 	if w.opts.backup == nil {
 		w.maybeFadvise(seg)
 	}
@@ -578,9 +659,17 @@ func (w *WAL) buildFullSidecar(seg *segment) ([]byte, uint32) {
 		walID:        seg.walID,
 		commitSeq:    seg.commitSeq,
 		hasKeyIndex:  w.opts.keyIndex && seg.keyIndexComplete && !seg.keyIndexOverflow,
+		dataSynced:   seg.syncedSeal,
 	}
 	if seg.sparseComplete {
 		s.sparse = append([]sparseEntry(nil), seg.sparse...)
+	}
+	// A complete dense offset table (one entry per user record) lets later key
+	// hits use one positional read; the active segment maintains it directly. |
+	// 完整的稠密偏移表（每条用户记录一项）让之后的 Key 命中只需一次位置读；活动段
+	// 直接维护该表。
+	if len(seg.offsets) == int(seg.recordCount) && seg.recordCount <= maxDenseRecords {
+		s.offsets = append([]uint64(nil), seg.offsets...)
 	}
 	if s.hasKeyIndex && seg.keyIndex != nil {
 		s.keyIndex = make(map[string][]uint64, len(seg.keyIndex))

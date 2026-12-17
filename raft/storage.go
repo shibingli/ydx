@@ -3,8 +3,12 @@ package raft
 import "io"
 
 // Recovery is the durable state loaded at startup. Entries must be contiguous
-// and immediately follow Snapshot. | Recovery 是启动时加载的持久状态。Entries 必须
-// 连续，且紧接在 Snapshot 之后。
+// and immediately follow Snapshot. A Snapshot may be file-backed (Data nil,
+// with file/dataSize/dataOffset and optional encryption metadata); the node then
+// streams it to a StreamingRestoreFSM or reads a bounded fallback. | Recovery 是
+// 启动时加载的持久状态。Entries 必须连续，且紧接在 Snapshot 之后。Snapshot 可能由
+// 文件支持（Data 为空，携带 file/dataSize/dataOffset 与可选加密元数据）；节点会把
+// 它流式交给 StreamingRestoreFSM，或进行有界回退读取。
 type Recovery struct {
 	Snapshot  *Snapshot
 	Entries   []Entry
@@ -46,6 +50,31 @@ type SnapshotStage interface {
 // 非在内存重组。实现必须创建私有唯一文件，并允许在 Abort/Close 后随时删除。
 type SnapshotStager interface {
 	StageSnapshot(index, term uint64) (SnapshotStage, error)
+}
+
+// SnapshotImageStage is an inbound chunked-snapshot stage that writes a complete
+// image in its final on-disk format while chunks arrive. Commit makes the image
+// durable and returns the snapshot metadata the following marker must reference;
+// Abort and Close discard an uncommitted image. Name identifies the temporary
+// file for crash cleanup. | SnapshotImageStage 是入站分块快照的暂存器，在分块到达
+// 时直接写为最终磁盘格式。Commit 使镜像持久化并返回随后标记应引用的快照元数据；
+// Abort 与 Close 丢弃未提交镜像。Name 标识供崩溃清理使用的临时文件。
+type SnapshotImageStage interface {
+	io.Writer
+	io.Closer
+	Name() string
+	Commit() (*Snapshot, error)
+	Abort()
+}
+
+// SnapshotImageStager is an optional Storage extension for encrypted installs.
+// It writes each inbound chunk through the storage's AEAD writer, so the stage
+// file never contains plaintext and the marker path does not rewrite the image.
+// | SnapshotImageStager 是加密安装使用的可选存储扩展。它让每个入站分块经过存储的
+// AEAD 写入器，暂存文件因此从不包含明文，标记路径也不再重写镜像。
+type SnapshotImageStager interface {
+	SnapshotImagesEncrypted() bool
+	StageSnapshotImage(snap *Snapshot) (SnapshotImageStage, error)
 }
 
 // localSnapshotFileStorage is implemented by storages that can write a local
@@ -108,10 +137,23 @@ type ImmediateTransport interface {
 // Compact, which the node calls immediately afterwards, releases the entries the
 // image covers. Implementations are used by a single writer goroutine and may
 // assume no concurrent Persist calls, but Load and Close must be safe against it.
-// | Storage 是持久化后端。Persist 在批次达到配置的持久级别前不得返回；Raft 安全
-// 性依赖该顺序。Snapshot 批次安装镜像及其持久标记；节点随后立即调用 Compact
-// 释放镜像覆盖的日志项。实现由单个写协程调用，可假定 Persist 不并发，但 Load 与
-// Close 必须能安全并发。
+//
+// Ownership: Node.New takes ownership of a caller-supplied Storage only when it
+// returns a non-nil Node. On every error path the caller retains ownership and
+// must Close the store itself, even though New may already have called Load,
+// bootstrapped or partially recovered it. New never calls Close on failure.
+// NodeHost takes ownership of every factory-created Storage and closes it
+// exactly once on each StartGroup path (failure or success), StopGroup and
+// Close. Close must remain idempotent regardless. | Storage 是持久化后端。Persist
+// 在批次达到配置的持久级别前不得返回；Raft 安全性依赖该顺序。Snapshot 批次安装镜像
+// 及其持久标记；节点随后立即调用 Compact 释放镜像覆盖的日志项。实现由单个写协程调用，
+// 可假定 Persist 不并发，但 Load 与 Close 必须能安全并发。
+//
+// 所有权：Node.New 仅在返回非空 Node 时取得调用方提供的 Storage 所有权。任何错误
+// 路径下调用方保留所有权，必须自行关闭存储，即使 New 可能已调用 Load、完成引导或部分
+// 恢复。New 失败时绝不调用 Close。NodeHost 取得每个工厂创建的 Storage 所有权，并在
+// 每条 StartGroup 路径（失败或成功）、StopGroup 与 Close 上恰好关闭一次。无论如何，
+// Close 必须保持幂等。
 type Storage interface {
 	// Load returns the durable snapshot, hard state and entries after it. The
 	// returned Snapshot and Entries become owned by the caller: implementations
@@ -123,6 +165,10 @@ type Storage interface {
 	// Compact releases entries through index; the latest snapshot must cover it.
 	// | Compact 释放 index 及之前的日志项；最新快照必须覆盖该索引。
 	Compact(index uint64) error
-	// Close flushes and releases resources. | Close 刷新并释放资源。
+	// Close flushes and releases resources. It must be idempotent: the owner may
+	// call it after a failed New, and NodeHost may close a store that a failed
+	// Node.New already left to its caller. | Close 刷新并释放资源。它必须幂等：
+	// 所有者可能在 New 失败后调用它，NodeHost 也可能关闭一个因 Node.New 失败而仍归
+	// 调用方的存储。
 	Close() error
 }

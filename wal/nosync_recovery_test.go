@@ -92,4 +92,18 @@ func TestNoSyncRecoversLostSealedTail(t *testing.T) {
 	if err := reopened.Close(); err != nil {
 		t.Fatal(err)
 	}
+	// The sanctioned NoSync rollback must write both META slots and clamp the
+	// anchor, so a later open with strict/default options does not see a stale
+	// higher high-water generation. | 被允许的 NoSync 回退必须写入两个 META 槽并
+	// 收窄锚点，使之后以严格/默认选项打开时不会看到陈旧的更高水位代次。
+	strict, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen with default options after repair: %v", err)
+	}
+	if got := strict.LastLSN(); got == 0 {
+		t.Fatalf("repaired WAL has LastLSN 0")
+	}
+	if err := strict.Close(); err != nil {
+		t.Fatal(err)
+	}
 }

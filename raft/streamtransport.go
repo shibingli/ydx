@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -49,34 +50,212 @@ type streamBackend interface {
 
 // frameConn is an optional message-oriented connection. RDMA preserves message
 // boundaries, so it can exchange one whole frame per SendMsg/RecvMsg instead of
-// going through the byte-stream adapter. | frameConn 是可选的面向消息连接。RDMA
-// 保留消息边界，因此每次 SendMsg/RecvMsg 可直接交换完整帧，而无需经过字节流适配器。
+// going through the byte-stream adapter. recvFrame calls chunk once per received
+// message before its payload is appended, with the frame total and payload
+// size; returning false aborts reassembly (used for the pre-authentication byte
+// budget and deadline). | frameConn 是可选的面向消息连接。RDMA 保留消息边界，因此
+// 每次 SendMsg/RecvMsg 可直接交换完整帧，而无需经过字节流适配器。recvFrame 在追加
+// 每个消息负载前调用 chunk，传入帧总大小与负载大小；返回 false 会中止重组（用于
+// 认证前字节预算与截止时间）。
 type frameConn interface {
 	io.ReadWriteCloser
 	sendFrame(frame []byte) error
-	recvFrame(max int) ([]byte, error)
+	recvFrame(max int, chunk func(total, payload int) bool) ([]byte, error)
 }
 
-// writeFrame writes one frame using message mode when available. | writeFrame 在可用
-// 时使用消息模式写入一个帧。
-func writeFrame(conn io.ReadWriteCloser, frame []byte) error {
+// smallFrameBytes is the largest frame read without the shared pre-auth byte
+// budget. Heartbeats, votes and acknowledgements fit easily, so silent or
+// header-only large-frame connections cannot delay control traffic. |
+// smallFrameBytes 是不占用共享认证前字节预算的最大帧；心跳、投票与确认都能轻松
+// 放入，因此静默或只发帧头的大帧连接无法延迟控制流量。
+const (
+	smallFrameBytes = 4 << 10
+)
+
+// preAuthBudget bounds bytes buffered for frames whose HMAC has not been
+// verified yet. Tokens are 32 KiB units acquired per body chunk as data
+// actually arrives, so a connection that only sends a header holds at most one
+// unit and cannot starve a small control frame, which bypasses the budget
+// entirely. Capacity is derived from MaxFrameBytes so one maximum-size frame
+// can always complete. | preAuthBudget 限制 HMAC 尚未验证的帧所占用的缓冲字节。
+// 令牌是 32 KiB 单位，随数据实际到达按帧体分块获取，因此只发送帧头的连接最多占用
+// 一个单位，无法饿死完全绕过预算的小型控制帧。容量由 MaxFrameBytes 推导，保证单个
+// 最大帧总能完成。
+type preAuthBudget struct {
+	tokens chan struct{}
+}
+
+// newPreAuthBudget returns a budget for the given number of 32 KiB units. |
+// newPreAuthBudget 返回指定 32 KiB 单位数的预算。
+func newPreAuthBudget(units int) *preAuthBudget {
+	if units < 1 {
+		units = 1
+	}
+	return &preAuthBudget{tokens: make(chan struct{}, units)}
+}
+
+// acquire reserves n units, waiting until they are available, the transport
+// stops, or the absolute frame deadline expires. A nil budget or a nil expire
+// channel disables that condition. | acquire 预留 n 个单位，等待其可用、传输停止或
+// 绝对帧截止时间到期。nil 预算或 nil 到期通道表示关闭该条件。
+func (b *preAuthBudget) acquire(n int, stop <-chan struct{}, expire <-chan time.Time) bool {
+	if b == nil || n <= 0 {
+		return true
+	}
+	for i := 0; i < n; i++ {
+		select {
+		case b.tokens <- struct{}{}:
+		case <-stop:
+			b.release(i)
+			return false
+		case <-expire:
+			b.release(i)
+			return false
+		}
+	}
+	return true
+}
+
+// release returns n units. | release 归还 n 个单位。
+func (b *preAuthBudget) release(n int) {
+	if b == nil || n <= 0 {
+		return
+	}
+	for i := 0; i < n; i++ {
+		select {
+		case <-b.tokens:
+		default:
+			return
+		}
+	}
+}
+
+// used reports the number of units currently held. | used 返回当前占用的单位数。
+func (b *preAuthBudget) used() int {
+	if b == nil {
+		return 0
+	}
+	return len(b.tokens)
+}
+
+// writeFrame writes one frame using message mode when available. A positive
+// timeout becomes a write deadline so a stalled peer cannot pin the single
+// writer goroutine forever. | writeFrame 在可用时使用消息模式写入一个帧；正超时
+// 会转换为写截止时间，避免停滞对端永久占住唯一的写协程。
+func writeFrame(conn io.ReadWriteCloser, frame []byte, timeout time.Duration) error {
+	if timeout > 0 {
+		if dc, ok := conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			_ = dc.SetWriteDeadline(time.Now().Add(timeout))
+		}
+	}
 	if fc, ok := conn.(frameConn); ok {
 		return fc.sendFrame(frame)
 	}
 	return writeFull(conn, frame)
 }
 
-// readFrame reads one frame using message mode when available. | readFrame 在可用时
-// 使用消息模式读取一个帧。
-func readFrame(conn io.ReadWriteCloser, secret []byte, maxFrame int) ([]Message, *frameAuth, error) {
+// errPreAuthBudget reports that a frame could not reserve its pre-authentication
+// byte budget before the absolute frame deadline or transport stop. |
+// errPreAuthBudget 表示帧在绝对帧截止时间或传输停止前无法预留认证前字节预算。
+var errPreAuthBudget = errs.New("raft: pre-authentication frame budget unavailable | raft：认证前帧预算不可用")
+
+// readFrame reads one frame using message mode when available. Large frames
+// reserve the shared pre-authentication byte budget incrementally as chunks
+// arrive; small frames and frames below smallFrameBytes bypass it so silent
+// large-frame connections cannot delay control traffic. The frameConn path
+// receives a chunk callback so the same budget logic applies to RDMA. |
+// readFrame 在可用时使用消息模式读取一个帧。大帧随分块到达增量预留共享认证前字节
+// 预算；不超过 smallFrameBytes 的小帧直接绕过预算，使静默的大帧连接无法延迟控制
+// 流量。frameConn 路径通过分块回调复用同一预算逻辑，因此 RDMA 同样受约束。
+func readFrame(conn io.ReadWriteCloser, keys *frameKeyring, maxFrame int, budget *preAuthBudget, stop <-chan struct{}, deadline time.Time) ([]Message, *frameAuth, error) {
 	if fc, ok := conn.(frameConn); ok {
-		frame, err := fc.recvFrame(maxFrame)
+		var acquired int
+		var timer *time.Timer
+		var expire <-chan time.Time
+		release := func() {
+			budget.release(acquired)
+			acquired = 0
+		}
+		frame, err := fc.recvFrame(maxFrame, func(total, payload int) bool {
+			if budget == nil || total <= smallFrameBytes {
+				return true
+			}
+			if expire == nil && !deadline.IsZero() {
+				timer = time.NewTimer(time.Until(deadline))
+				expire = timer.C
+			}
+			units := (payload + frameReadChunk - 1) / frameReadChunk
+			if units < 1 {
+				units = 1
+			}
+			if !budget.acquire(units, stop, expire) {
+				return false
+			}
+			acquired += units
+			return true
+		})
+		if timer != nil {
+			timer.Stop()
+		}
 		if err != nil {
+			release()
 			return nil, nil, err
 		}
-		return decodeStreamFrame(frame, secret, maxFrame)
+		msgs, auth, err := decodeStreamFrameKeys(frame, keys, maxFrame)
+		release()
+		return msgs, auth, err
 	}
-	return readStreamFrame(conn, secret, maxFrame)
+	return readStreamFrameBudgeted(conn, keys, maxFrame, budget, stop, deadline)
+}
+
+// readStreamFrameBudgeted reads one length-prefixed frame, acquiring budget
+// units only for chunks of a large body. | readStreamFrameBudgeted 读取一个带长度
+// 前缀的帧，只对大帧体的分块获取预算单位。
+func readStreamFrameBudgeted(r io.Reader, keys *frameKeyring, maxFrame int, budget *preAuthBudget, stop <-chan struct{}, deadline time.Time) ([]Message, *frameAuth, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, nil, err
+	}
+	length := binary.BigEndian.Uint32(header[:])
+	if length == 0 || uint64(length)+4 > uint64(maxMessageBytes) ||
+		(maxFrame > 0 && uint64(length)+4 > uint64(maxFrame)) {
+		return nil, nil, errs.Detail(ErrTooLarge, "stream frame length %d", length)
+	}
+	if uint64(length)+4 <= smallFrameBytes {
+		body := make([]byte, int(length))
+		if _, err := io.ReadFull(r, body); err != nil {
+			return nil, nil, err
+		}
+		return verifyStreamBody(header[:], body, keys, maxFrame)
+	}
+	var timer *time.Timer
+	var expire <-chan time.Time
+	if budget != nil && !deadline.IsZero() {
+		timer = time.NewTimer(time.Until(deadline))
+		expire = timer.C
+		defer timer.Stop()
+	}
+	acquired := 0
+	defer func() { budget.release(acquired) }()
+	body := make([]byte, 0, frameReadChunk)
+	for len(body) < int(length) {
+		n := int(length) - len(body)
+		if n > frameReadChunk {
+			n = frameReadChunk
+		}
+		if budget != nil {
+			if !budget.acquire(1, stop, expire) {
+				return nil, nil, errPreAuthBudget
+			}
+			acquired++
+		}
+		start := len(body)
+		body = append(body, make([]byte, n)...)
+		if _, err := io.ReadFull(r, body[start:]); err != nil {
+			return nil, nil, err
+		}
+	}
+	return verifyStreamBody(header[:], body, keys, maxFrame)
 }
 
 // streamTransport implements Transport over length-prefixed, optionally HMAC
@@ -86,15 +265,18 @@ type streamTransport struct {
 	backend  streamBackend
 	listener streamListener
 	peers    map[NodeID]*streamPeer
-	conns    map[io.ReadWriteCloser]struct{}
+	conns    map[io.ReadWriteCloser]bool
+	budget   *preAuthBudget
 
 	handler     atomic.Pointer[func(Message)]
 	stopCh      chan struct{}
-	secret      []byte
+	keys        *frameKeyring
 	wg          sync.WaitGroup
 	queue       int
 	maxFrame    int
 	maxConns    int
+	inbound     int
+	outbound    int
 	timeout     time.Duration
 	readTTL     time.Duration
 	frameMaxAge time.Duration
@@ -128,9 +310,11 @@ type streamPeer struct {
 
 // newStreamTransport binds the listener and returns a stopped-until-Start
 // transport. maxConns zero uses defaultMaxConns, a negative value means
-// unlimited. | newStreamTransport 绑定监听并返回在 Start 前不投递的传输。
-// maxConns 为零时使用 defaultMaxConns，负值表示不限制。
-func newStreamTransport(backend streamBackend, listenAddr string, secret []byte, queue, maxFrame, maxConns int, timeout, frameMaxAge time.Duration) (*streamTransport, error) {
+// unlimited. keys is copied into a keyring; per-group keys require a non-empty
+// secret. | newStreamTransport 绑定监听并返回在 Start 前不投递的传输。
+// maxConns 为零时使用 defaultMaxConns，负值表示不限制。keys 会复制进密钥环；
+// 按组密钥要求非空共享密钥。
+func newStreamTransport(backend streamBackend, listenAddr string, keys *frameKeyring, queue, maxFrame, maxConns int, timeout, frameMaxAge time.Duration) (*streamTransport, error) {
 	if queue <= 0 {
 		queue = 64
 	}
@@ -146,7 +330,13 @@ func newStreamTransport(backend streamBackend, listenAddr string, secret []byte,
 	if maxConns < 0 {
 		maxConns = 0
 	}
-	if len(secret) > 0 && len(secret) < 16 {
+	if keys == nil {
+		keys = newFrameKeyring(nil, false)
+	}
+	if keys.groupBound() && !keys.secured() {
+		return nil, errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
+	}
+	if len(keys.master) > 0 && len(keys.master) < 16 {
 		return nil, errs.Detail(ErrInvalidConfig, "shared secret must be at least 16 bytes")
 	}
 	var listener streamListener
@@ -160,7 +350,7 @@ func newStreamTransport(backend streamBackend, listenAddr string, secret []byte,
 	return &streamTransport{
 		backend:     backend,
 		listener:    listener,
-		secret:      append([]byte(nil), secret...),
+		keys:        keys,
 		queue:       queue,
 		maxFrame:    maxFrame,
 		maxConns:    maxConns,
@@ -170,12 +360,16 @@ func newStreamTransport(backend streamBackend, listenAddr string, secret []byte,
 		incarnation: newIncarnation(),
 		replay:      newReplayGuard(frameMaxAge),
 		peers:       make(map[NodeID]*streamPeer),
-		conns:       make(map[io.ReadWriteCloser]struct{}),
+		conns:       make(map[io.ReadWriteCloser]bool),
+		budget:      newPreAuthBudget(maxFrame/frameReadChunk + 2),
 		stopCh:      make(chan struct{}),
 	}, nil
 }
 
-// Start implements Transport. | Start 实现 Transport。
+// Start implements Transport. Peer and accept loops are started under mu and
+// only while the transport is not stopped, so a concurrent Close can never race
+// a WaitGroup Add with Wait. | Start 实现 Transport。对端与接受协程在 mu 下且
+// 仅在传输未停止时启动，因此并发的 Close 不会让 WaitGroup 的 Add 与 Wait 竞争。
 func (t *streamTransport) Start(handler func(Message)) error {
 	if t.stopped.Load() {
 		return ErrStopped
@@ -184,16 +378,20 @@ func (t *streamTransport) Start(handler func(Message)) error {
 	t.handler.Store(&h)
 	t.startOnce.Do(func() {
 		t.mu.Lock()
+		if t.stopped.Load() {
+			t.mu.Unlock()
+			return
+		}
 		t.started = true
 		for _, p := range t.peers {
 			t.wg.Add(1)
 			go t.peerLoop(p)
 		}
-		t.mu.Unlock()
 		if t.listener != nil {
 			t.wg.Add(1)
 			go t.acceptLoop()
 		}
+		t.mu.Unlock()
 	})
 	return nil
 }
@@ -208,6 +406,14 @@ func (t *streamTransport) UpdatePeer(id NodeID, addr string) {
 		return
 	}
 	t.mu.Lock()
+	// A stopped transport must never create a peer: Close has already begun
+	// waiting for the WaitGroup, and adding a loop here would race Wait. |
+	// 已停止的传输绝不能创建对端：Close 已开始等待 WaitGroup，此时新增协程会让
+	// WaitGroup 的 Add 与 Wait 竞争。
+	if t.stopped.Load() {
+		t.mu.Unlock()
+		return
+	}
 	p := t.peers[id]
 	if p == nil {
 		ctrlQueue := t.queue / 4
@@ -283,7 +489,34 @@ func (t *streamTransport) Send(_ context.Context, msgs []Message) error {
 			}
 			continue
 		}
-		control, data := splitTransportMessages(batch)
+		if err := t.enqueuePeerBatch(p, id, batch); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// enqueuePeerBatch places one destination batch on the control and data lanes.
+// With per-group keys a batch that mixes groups is split so every frame carries
+// one authenticated group. | enqueuePeerBatch 将一个目的批次放入控制与数据通道。
+// 启用按组密钥时，混合多个组的批次会被拆分，使每个帧只携带一个被认证的组。
+func (t *streamTransport) enqueuePeerBatch(p *streamPeer, id NodeID, batch []Message) error {
+	var firstErr error
+	for _, part := range splitMessagesByGroup(batch, t.keys.groupBound()) {
+		if len(part) == 0 {
+			continue
+		}
+		// A group without a configured key fails closed before queueing, so a
+		// misconfigured group is reported instead of silently dropped per frame. |
+		// 缺少密钥的组在入队前直接失败，使配置错误的组被报告，而不是逐帧静默丢弃。
+		if err := t.keys.checkGroup(part[0].Group); err != nil {
+			t.drops.Add(uint64(len(part)))
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		control, data := splitTransportMessages(part)
 		if len(control) > 0 {
 			select {
 			case p.ctrl <- control:
@@ -337,20 +570,26 @@ func (t *streamTransport) Drops() uint64 { return t.drops.Load() }
 // 零。
 func (t *streamTransport) FrameLimit() int64 { return int64(t.maxFrame) }
 
-// Close implements Transport. | Close 实现 Transport。
+// Close implements Transport. It sets stopped and closes stopCh under mu so
+// Start and UpdatePeer can no longer add WaitGroup work after Close begins
+// waiting; the listener and tracked connections are then closed to wake
+// readers and budget waiters. | Close 实现 Transport。它在 mu 下设置 stopped 并
+// 关闭 stopCh，使 Start 与 UpdatePeer 无法在 Close 开始等待后继续增加 WaitGroup
+// 工作；随后关闭监听器与已跟踪连接，唤醒读取者与预算等待者。
 func (t *streamTransport) Close() error {
 	t.closeOnce.Do(func() {
+		t.mu.Lock()
 		t.stopped.Store(true)
 		close(t.stopCh)
-		if t.listener != nil {
-			_ = t.listener.close()
-		}
-		t.mu.Lock()
 		conns := make([]io.ReadWriteCloser, 0, len(t.conns))
 		for c := range t.conns {
 			conns = append(conns, c)
 		}
+		listener := t.listener
 		t.mu.Unlock()
+		if listener != nil {
+			_ = listener.close()
+		}
 		for _, c := range conns {
 			_ = c.Close()
 		}
@@ -359,7 +598,10 @@ func (t *streamTransport) Close() error {
 	return nil
 }
 
-// acceptLoop accepts inbound streams. | acceptLoop 接受入站流。
+// acceptLoop accepts inbound streams. The reader's WaitGroup Add happens under
+// mu together with the stopped check, so it cannot race Close's Wait. |
+// acceptLoop 接受入站流。读取协程的 WaitGroup Add 与停止检查一起在 mu 下完成，
+// 因此不会与 Close 的 Wait 竞争。
 func (t *streamTransport) acceptLoop() {
 	defer t.wg.Done()
 	for {
@@ -371,7 +613,13 @@ func (t *streamTransport) acceptLoop() {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		if !t.track(conn) {
+		t.mu.Lock()
+		ok := t.trackLocked(conn, true)
+		if ok {
+			t.wg.Add(1)
+		}
+		t.mu.Unlock()
+		if !ok {
 			_ = conn.Close()
 			if t.stopped.Load() {
 				return
@@ -379,34 +627,83 @@ func (t *streamTransport) acceptLoop() {
 			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		t.wg.Add(1)
 		go t.readLoop(conn)
 	}
 }
 
-// readLoop decodes frames from one inbound stream. | readLoop 从一条入站流解码帧。
+// readLoop decodes frames from one inbound stream. The first authenticated
+// frame's sender is bound to the connection: a peer may carry messages for
+// many groups, but it may not switch its claimed NodeID on a live connection.
+// That keeps the replay guard keyed by a stable identity for the connection's
+// lifetime. | readLoop 从一条入站流解码帧。首帧的发送方绑定到该连接：对端可以
+// 携带多个组的消息，但不能在一条活动连接上切换声明的 NodeID。这样重放守卫在连接
+// 生命周期内始终以稳定身份为键。
 func (t *streamTransport) readLoop(conn io.ReadWriteCloser) {
 	defer t.wg.Done()
 	defer t.untrack(conn)
 	defer conn.Close()
+	var connFrom NodeID
+	haveFrom := false
 	for {
+		// Give the whole frame an absolute deadline. A silent peer holds no
+		// pre-authentication budget while only the length prefix is read, and a
+		// large body reserves budget incrementally as chunks arrive, so header-only
+		// connections cannot starve control frames. The deadline still closes the
+		// connection if the frame never completes. | 为整个帧设置绝对截止时间。静默
+		// 对端在只读长度前缀时不占认证前预算，大帧体随分块到达增量预留，因此只发帧头的
+		// 连接无法饿死控制帧；帧始终无法完成时截止时间仍会关闭连接。
+		deadline := time.Now().Add(t.readTTL)
 		if dc, ok := conn.(interface{ SetReadDeadline(time.Time) error }); ok {
-			_ = dc.SetReadDeadline(time.Now().Add(t.readTTL))
+			_ = dc.SetReadDeadline(deadline)
 		}
-		msgs, auth, err := readFrame(conn, t.secret, t.maxFrame)
+		msgs, auth, err := readFrame(conn, t.keys, t.maxFrame, t.budget, t.stopCh, deadline)
+		if dc, ok := conn.(interface{ SetReadDeadline(time.Time) error }); ok {
+			// Clear the frame deadline (and the RDMA watchdog) once the frame is
+			// complete; dispatch time must not count against the next frame. |
+			// 帧完成后清除帧截止时间（以及 RDMA 看门狗），分发耗时不计入下一帧。
+			_ = dc.SetReadDeadline(time.Time{})
+		}
 		if err != nil {
-			return
-		}
-		if t.frameMaxAge > 0 {
-			if len(msgs) == 0 || !t.replay.accept(msgs[0].From, auth) {
+			if errors.Is(err, ErrKeyNotFound) {
+				// A complete, well-framed frame for a group this transport has no
+				// key for is a per-frame configuration error, not a framing fault:
+				// drop it and keep the connection serving healthy groups. |
+				// 对于完整且帧结构正确的帧，如果本传输没有该组密钥，这是逐帧配置错误
+				// 而非帧结构错误：丢弃该帧并保留连接继续服务健康组。
 				t.drops.Add(1)
 				continue
 			}
-			for i := 1; i < len(msgs); i++ {
-				if msgs[i].From != msgs[0].From {
-					t.drops.Add(1)
-					return
-				}
+			return
+		}
+		if len(msgs) == 0 {
+			t.drops.Add(1)
+			continue
+		}
+		from := msgs[0].From
+		if !haveFrom {
+			connFrom, haveFrom = from, true
+		} else if from != connFrom {
+			// A live connection may not change sender identity. Closing it also
+			// prevents a compromised peer from resetting per-connection state. |
+			// 活动连接不得切换发送方身份。关闭连接还能阻止失陷对端重置逐连接状态。
+			t.drops.Add(1)
+			return
+		}
+		uniform := true
+		for i := 1; i < len(msgs); i++ {
+			if msgs[i].From != connFrom {
+				uniform = false
+				break
+			}
+		}
+		if !uniform {
+			t.drops.Add(uint64(len(msgs)))
+			return
+		}
+		if t.frameMaxAge > 0 {
+			if auth == nil || !t.replay.accept(connFrom, auth) {
+				t.drops.Add(1)
+				continue
 			}
 		}
 		h := t.handler.Load()
@@ -487,7 +784,7 @@ func (t *streamTransport) peerLoop(p *streamPeer) {
 				t.drops.Add(uint64(total))
 				continue
 			}
-			if !t.track(c) {
+			if !t.track(c, false) {
 				_ = c.Close()
 				if t.stopped.Load() {
 					return
@@ -503,7 +800,7 @@ func (t *streamTransport) peerLoop(p *streamPeer) {
 		if t.frameMaxAge > 0 {
 			auth = t.nextAuth()
 		}
-		frame, err := encodeStreamFrame(merged, t.secret, t.maxFrame, auth)
+		frame, err := encodeStreamFrameKeys(merged, t.keys, t.maxFrame, auth)
 		if err != nil {
 			// A merged frame over the transport limit is split back into the
 			// original batches; each batch still gets a chance to be written. |
@@ -513,12 +810,12 @@ func (t *streamTransport) peerLoop(p *streamPeer) {
 				if t.frameMaxAge > 0 {
 					oneAuth = t.nextAuth()
 				}
-				frame, err := encodeStreamFrame(one, t.secret, t.maxFrame, oneAuth)
+				frame, err := encodeStreamFrameKeys(one, t.keys, t.maxFrame, oneAuth)
 				if err != nil {
 					t.drops.Add(uint64(len(one)))
 					continue
 				}
-				if err := writeFrame(conn, frame); err != nil {
+				if err := writeFrame(conn, frame, t.readTTL); err != nil {
 					t.untrack(conn)
 					_ = conn.Close()
 					conn = nil
@@ -531,7 +828,7 @@ func (t *streamTransport) peerLoop(p *streamPeer) {
 			}
 			continue
 		}
-		if err := writeFrame(conn, frame); err != nil {
+		if err := writeFrame(conn, frame, t.readTTL); err != nil {
 			t.untrack(conn)
 			_ = conn.Close()
 			conn = nil
@@ -605,24 +902,62 @@ func mergeBatches(batches [][]Message) []Message {
 	return out
 }
 
-// track registers a live connection for shutdown. | track 注册活动连接以便关闭。
-func (t *streamTransport) track(conn io.ReadWriteCloser) bool {
+// track registers a live connection for shutdown. Inbound and outbound
+// connections each get half of MaxConns, so a peer that opens inbound streams
+// cannot consume every slot and silently prevent outbound reconnects. |
+// track 注册活动连接以便关闭。入站与出站连接各占 MaxConns 的一半，避免对端用入站
+// 流耗尽全部名额、使本地无法重连出站连接。
+func (t *streamTransport) track(conn io.ReadWriteCloser, inbound bool) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.trackLocked(conn, inbound)
+}
+
+// trackLocked registers a live connection; the caller must hold mu. |
+// trackLocked 注册活动连接；调用方必须持有 mu。
+func (t *streamTransport) trackLocked(conn io.ReadWriteCloser, inbound bool) bool {
 	if t.stopped.Load() {
 		return false
 	}
-	if t.maxConns > 0 && len(t.conns) >= t.maxConns {
-		return false
+	if t.maxConns > 0 {
+		if len(t.conns) >= t.maxConns {
+			return false
+		}
+		inboundCap := t.maxConns / 2
+		if inboundCap < 1 {
+			inboundCap = 1
+		}
+		outboundCap := t.maxConns - inboundCap
+		if outboundCap < 1 {
+			outboundCap = 1
+		}
+		if inbound && t.inbound >= inboundCap {
+			return false
+		}
+		if !inbound && t.outbound >= outboundCap {
+			return false
+		}
 	}
-	t.conns[conn] = struct{}{}
+	t.conns[conn] = inbound
+	if inbound {
+		t.inbound++
+	} else {
+		t.outbound++
+	}
 	return true
 }
 
 // untrack removes a connection. | untrack 移除连接。
 func (t *streamTransport) untrack(conn io.ReadWriteCloser) {
 	t.mu.Lock()
-	delete(t.conns, conn)
+	if inbound, ok := t.conns[conn]; ok {
+		delete(t.conns, conn)
+		if inbound {
+			t.inbound--
+		} else {
+			t.outbound--
+		}
+	}
 	t.mu.Unlock()
 }
 
@@ -642,18 +977,55 @@ func writeFull(w io.Writer, frame []byte) error {
 	return nil
 }
 
-// encodeStreamFrame builds length-prefixed, CRC-checked, optionally HMAC-signed
-// frame bytes. It encodes directly into the final buffer so a large snapshot
-// image is not copied twice. | encodeStreamFrame 构建带长度前缀、CRC 校验与可选
-// HMAC 签名的帧字节。它直接编码到最终缓冲区，避免大快照镜像被复制两次。
+// frameReadChunk bounds each read while buffering a frame whose HMAC has not
+// been verified yet. A frame body is grown as bytes actually arrive instead of
+// being allocated at its claimed size after a four-byte header, so a peer that
+// sends only a large length prefix pins one chunk, not MaxFrameBytes. |
+// frameReadChunk 限制认证前缓冲帧时每次读取的大小。帧体按实际到达的字节增长，而不是
+// 在收到四字节帧头后就按声明大小分配，因此只发送大长度前缀的对端只会占用一个分块，
+// 而不是 MaxFrameBytes。
+const frameReadChunk = 32 << 10
+
+// encodeStreamFrame builds a length-prefixed, CRC-checked, optionally HMAC-signed
+// version 1 frame. | encodeStreamFrame 构建带长度前缀、CRC 校验与可选 HMAC 签名的
+// 版本 1 帧。
 func encodeStreamFrame(msgs []Message, secret []byte, maxFrame int, auth *frameAuth) ([]byte, error) {
+	return encodeStreamFrameKeys(msgs, newFrameKeyring(secret, false), maxFrame, auth)
+}
+
+// encodeStreamFrameKeys builds one stream frame with the keyring's wire format
+// and MAC key. It encodes directly into the final buffer so a large snapshot
+// image is not copied twice. | encodeStreamFrameKeys 使用密钥环的线格式与 MAC
+// 密钥构建一个流帧。它直接编码到最终缓冲区，避免大快照镜像被复制两次。
+func encodeStreamFrameKeys(msgs []Message, keys *frameKeyring, maxFrame int, auth *frameAuth) ([]byte, error) {
+	var group GroupID
+	var groupPtr *GroupID
+	if keys.groupBound() {
+		if !keys.secured() {
+			return nil, errs.Detail(ErrInvalidConfig, "per-group frame keys require a shared secret")
+		}
+		if len(msgs) == 0 {
+			return nil, errs.Detail(ErrInvalidConfig, "per-group frame requires at least one message")
+		}
+		g := msgs[0].Group
+		for i := 1; i < len(msgs); i++ {
+			if msgs[i].Group != g {
+				return nil, errs.Detail(ErrInvalidConfig,
+					"per-group frame mixes groups %d and %d", g, msgs[i].Group)
+			}
+		}
+		group, groupPtr = g, &g
+	}
+	key, err := keys.key(group)
+	if err != nil {
+		return nil, err
+	}
 	macLen := 0
-	if len(secret) > 0 {
+	if len(key) > 0 {
 		macLen = sha256.Size
 	}
 	out := make([]byte, 4, 4+256+macLen)
-	var err error
-	out, err = encodeHTTPFrameInto(out, msgs, auth)
+	out, err = encodeFrameInto(out, msgs, auth, groupPtr)
 	if err != nil {
 		return nil, err
 	}
@@ -663,7 +1035,7 @@ func encodeStreamFrame(msgs []Message, secret []byte, maxFrame int, auth *frameA
 	}
 	binary.BigEndian.PutUint32(out[:4], uint32(length))
 	if macLen > 0 {
-		mac := hmac.New(sha256.New, secret)
+		mac := hmac.New(sha256.New, key)
 		_, _ = mac.Write(out[:4])
 		_, _ = mac.Write(out[4:])
 		out = append(out, mac.Sum(nil)...)
@@ -671,29 +1043,36 @@ func encodeStreamFrame(msgs []Message, secret []byte, maxFrame int, auth *frameA
 	return out, nil
 }
 
-// readStreamFrame reads and authenticates one frame. | readStreamFrame 读取并认证
-// 一个帧。
+// readStreamFrame reads and authenticates one version 1 frame. |
+// readStreamFrame 读取并认证一个版本 1 帧。
 func readStreamFrame(r io.Reader, secret []byte, maxFrame int) ([]Message, *frameAuth, error) {
-	var header [4]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, nil, err
-	}
-	length := binary.BigEndian.Uint32(header[:])
-	if length == 0 || uint64(length)+4 > uint64(maxMessageBytes) ||
-		(maxFrame > 0 && uint64(length)+4 > uint64(maxFrame)) {
-		return nil, nil, errs.Detail(ErrTooLarge, "stream frame length %d", length)
-	}
-	frame := make([]byte, 4+int(length))
-	copy(frame, header[:])
-	if _, err := io.ReadFull(r, frame[4:]); err != nil {
-		return nil, nil, err
-	}
-	return decodeStreamFrame(frame, secret, maxFrame)
+	return readStreamFrameKeys(r, newFrameKeyring(secret, false), maxFrame)
 }
 
-// decodeStreamFrame validates one complete frame, including its optional HMAC.
-// | decodeStreamFrame 校验一个完整帧，包括可选 HMAC。
+// readStreamFrameKeys reads and authenticates one frame without the shared
+// pre-authentication byte budget (used by tests and by callers that already
+// bound concurrency). The length prefix is validated before any body
+// allocation; a large body is still read in bounded chunks. |
+// readStreamFrameKeys 在不使用共享认证前字节预算的情况下读取并认证一个帧（测试与
+// 已自行限制并发的调用方使用）。长度前缀在分配帧体之前校验；大帧体仍按有界分块读取。
+func readStreamFrameKeys(r io.Reader, keys *frameKeyring, maxFrame int) ([]Message, *frameAuth, error) {
+	return readStreamFrameBudgeted(r, keys, maxFrame, nil, nil, time.Time{})
+}
+
+// decodeStreamFrame validates one complete version 1 frame, including its
+// optional HMAC. | decodeStreamFrame 校验一个完整的版本 1 帧，包括可选 HMAC。
 func decodeStreamFrame(frame, secret []byte, maxFrame int) ([]Message, *frameAuth, error) {
+	return decodeStreamFrameKeys(frame, newFrameKeyring(secret, false), maxFrame)
+}
+
+// decodeStreamFrameKeys validates one complete frame, including its optional
+// HMAC and the per-group wire format when enabled. The body is fully buffered
+// by the caller, so the claimed group can be read from the header; it only
+// becomes trusted after the HMAC over the whole frame verifies. |
+// decodeStreamFrameKeys 校验一个完整帧，包括可选 HMAC 与启用时的按组线格式。调用方
+// 已完整缓冲帧体，因此可以读取帧头中声明的组；只有覆盖整个帧的 HMAC 校验通过后，
+// 该组才可信。
+func decodeStreamFrameKeys(frame []byte, keys *frameKeyring, maxFrame int) ([]Message, *frameAuth, error) {
 	if len(frame) < 4 {
 		return nil, nil, errs.Detail(ErrCorrupt, "short stream frame")
 	}
@@ -704,24 +1083,38 @@ func decodeStreamFrame(frame, secret []byte, maxFrame int) ([]Message, *frameAut
 	if maxFrame > 0 && len(frame) > maxFrame {
 		return nil, nil, errs.Detail(ErrTooLarge, "stream frame %d bytes", len(frame))
 	}
+	return verifyStreamBody(frame[:4], frame[4:], keys, maxFrame)
+}
+
+// verifyStreamBody authenticates one frame body and decodes it. The MAC covers
+// the length prefix and the inner frame, including a version 2 group header. |
+// verifyStreamBody 认证一个帧体并解码。MAC 覆盖长度前缀与内层帧，包括版本 2 组头。
+func verifyStreamBody(prefix, body []byte, keys *frameKeyring, maxFrame int) ([]Message, *frameAuth, error) {
+	if len(prefix) != 4 {
+		return nil, nil, errs.Detail(ErrCorrupt, "short stream frame prefix")
+	}
+	key, err := keys.keyForFrame(body)
+	if err != nil {
+		return nil, nil, err
+	}
 	macLen := 0
-	if len(secret) > 0 {
+	if len(key) > 0 {
 		macLen = sha256.Size
 	}
-	body := frame[4:]
 	if len(body) < macLen {
 		return nil, nil, errs.Detail(ErrCorrupt, "short stream frame body")
 	}
 	payload := body[:len(body)-macLen]
 	if macLen > 0 {
-		mac := hmac.New(sha256.New, secret)
-		_, _ = mac.Write(frame[:4])
+		mac := hmac.New(sha256.New, key)
+		_, _ = mac.Write(prefix)
 		_, _ = mac.Write(payload)
 		if !hmac.Equal(mac.Sum(nil), body[len(body)-macLen:]) {
 			return nil, nil, errs.Detail(ErrCorrupt, "stream HMAC mismatch")
 		}
 	}
-	return decodeHTTPFrameAuth(payload)
+	msgs, auth, _, err := decodeFrameAuthMode(payload, keys.groupBound())
+	return msgs, auth, err
 }
 
 // TCPTransportOptions configures the TCP stream transport. | TCPTransportOptions
@@ -769,6 +1162,38 @@ type TCPTransportOptions struct {
 	// 单调计数器。必须配置 SharedSecret，且所有对端都要理解 auth 帧标志；请在全集群
 	// 升级后再启用。
 	FrameMaxAge time.Duration
+	// DerivePerGroupKeys derives one HKDF-SHA256 HMAC subkey per Raft group from
+	// SharedSecret, using the info string "raft/group/<group>". The group ID is
+	// carried in the authenticated version 2 frame header, so a frame signed for
+	// one group cannot be relabelled as another group. It requires SharedSecret
+	// and is a wire-format change: enable it on every peer at once. Mixed
+	// deployments are rejected as corrupt instead of falling back to version 1.
+	// Group subkeys provide domain separation, not isolation from a peer that
+	// already holds the shared secret; use GroupSecrets for that isolation. |
+	// DerivePerGroupKeys 使用 info 字符串 "raft/group/<group>" 从 SharedSecret 为
+	// 每个 Raft 组派生 HKDF-SHA256 HMAC 子密钥。组 ID 位于被认证的版本 2 帧头中，
+	// 因此为某个组签发的帧无法改标为另一个组。它要求 SharedSecret，并且是线格式变更：
+	// 必须所有对端同时启用。混合部署会以损坏帧拒绝，而不会回退到版本 1。组子密钥提供
+	// 域分离，但不隔离已持有共享密钥的对端；需要这种隔离请使用 GroupSecrets。
+	DerivePerGroupKeys bool
+	// GroupSecrets assigns an explicit HMAC key to individual Raft groups. A
+	// listed group signs and verifies its version 2 frames with its own secret
+	// directly, so a peer that holds only group A's secret cannot derive or
+	// forge group B's key. Explicit secrets override DerivePerGroupKeys for
+	// listed groups; unlisted groups fall back to HKDF(SharedSecret) when a
+	// shared secret is configured and otherwise fail closed with ErrKeyNotFound.
+	// GroupSecrets implies the authenticated version 2 wire format even when
+	// DerivePerGroupKeys is false, so every peer serving these groups must be
+	// configured with the same group secrets and wire mode. Each secret must be
+	// non-empty and at least 16 bytes; the map and secrets are copied at
+	// construction. | GroupSecrets 为单个 Raft 组指定显式 HMAC 密钥。列出的组直接
+	// 用自己的密钥签发并校验版本 2 帧，因此只持有 A 组密钥的对端无法派生或伪造 B 组
+	// 密钥。显式密钥对列出的组覆盖 DerivePerGroupKeys；未列出的组在配置了共享密钥时
+	// 回退到 HKDF(SharedSecret)，否则以 ErrKeyNotFound 直接拒绝。即使
+	// DerivePerGroupKeys 为 false，GroupSecrets 也隐含被认证的版本 2 线格式，因此
+	// 服务这些组的所有对端都必须配置相同的组密钥与线格式。每个密钥必须非空且至少
+	// 16 字节；map 与密钥在构造时复制。
+	GroupSecrets map[GroupID][]byte
 }
 
 // TCPTransport is a TCP implementation of Transport with optional TLS and HMAC.
@@ -783,17 +1208,24 @@ func NewTCPTransport(opts TCPTransportOptions) (*TCPTransport, error) {
 	if opts.ListenAddr == "" {
 		return nil, errs.Detail(ErrInvalidConfig, "TCP ListenAddr is required")
 	}
-	if len(opts.SharedSecret) == 0 && !opts.AllowInsecure {
-		return nil, errs.Detail(ErrInvalidConfig, "shared secret is required unless AllowInsecure is set")
+	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
+		return nil, errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
 	}
 	if opts.FrameMaxAge < 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge must not be negative")
 	}
-	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret")
+	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 {
+		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret or GroupSecrets")
+	}
+	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
+		return nil, errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
+	}
+	keys, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets)
+	if err != nil {
+		return nil, err
 	}
 	backend := &tcpBackend{tlsConfig: opts.TLSConfig, timeout: opts.DialTimeout}
-	st, err := newStreamTransport(backend, opts.ListenAddr, opts.SharedSecret, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, opts.FrameMaxAge)
+	st, err := newStreamTransport(backend, opts.ListenAddr, keys, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, opts.FrameMaxAge)
 	if err != nil {
 		return nil, err
 	}

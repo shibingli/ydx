@@ -602,9 +602,14 @@ func (w *WAL) persistAnchorIfChanged() error {
 		// 更旧的高水位覆盖更新的锚点。
 		a := w.anchorFile.state
 		cur.firstLSN = maxU64(cur.firstLSN, a.firstLSN)
-		cur.nextLSN = maxU64(cur.nextLSN, a.nextLSN)
+		if !w.metaRollback {
+			cur.nextLSN = maxU64(cur.nextLSN, a.nextLSN)
+			cur.commitSeq = maxU64(cur.commitSeq, a.commitSeq)
+		}
+		// A sanctioned NoSync rollback keeps the recovered high water; max-merging
+		// the stale anchor would undo the META repair. | 被允许的 NoSync 回退保留
+		// 恢复水位；对陈旧锚点取最大值会抵消 META 修复。
 		cur.nextSeq = maxU64(cur.nextSeq, a.nextSeq)
-		cur.commitSeq = maxU64(cur.commitSeq, a.commitSeq)
 		if cur.createdNano == 0 {
 			cur.createdNano = a.createdNano
 		}
@@ -616,6 +621,18 @@ func (w *WAL) persistAnchorIfChanged() error {
 		gaps.merge(cur.gaps)
 		gaps.merge(a.gaps)
 		cur.gaps = gaps.snapshot()
+		if w.metaRollback {
+			// Drop stale anchor gaps that now lie at or beyond the recovered high
+			// water; anchor decoding rejects such intervals. | 丢弃位于恢复水位或
+			// 之后的陈旧锚点缺口；锚点解码会拒绝这类区间。
+			kept := cur.gaps[:0]
+			for _, g := range cur.gaps {
+				if g.End < cur.nextLSN {
+					kept = append(kept, g)
+				}
+			}
+			cur.gaps = kept
+		}
 	}
 	if w.anchor != nil && anchorEqual(*w.anchor, cur) {
 		w.anchorPersisted = true

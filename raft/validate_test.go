@@ -87,6 +87,111 @@ func newGuardNode(t *testing.T, term uint64, state State, leader NodeID, voters 
 	return n
 }
 
+// TestConfigValidationBounds verifies tuning fields reject overflow-prone
+// durations and unbounded queue sizes, and that the maximum accepted settings
+// still validate. | TestConfigValidationBounds 验证调优字段拒绝可能溢出的时长与
+// 无界队列大小，并确认最大可接受配置仍能通过校验。
+func TestConfigValidationBounds(t *testing.T) {
+	newConfig := func() Config {
+		cfg := Config{ID: 1, Storage: NewMemStorage(), FSM: newKVFSM()}
+		cfg.defaults()
+		return cfg
+	}
+	cases := []struct {
+		name    string
+		tweak   func(*Config)
+		wantErr bool
+	}{
+		{"defaults", func(*Config) {}, false},
+		{"max tick interval", func(c *Config) { c.TickInterval = maxTickInterval }, false},
+		{"tick interval over limit", func(c *Config) { c.TickInterval = maxTickInterval + time.Nanosecond }, true},
+		{"max election ticks", func(c *Config) { c.ElectionTicks = maxElectionTicks }, false},
+		{"election ticks over limit", func(c *Config) { c.ElectionTicks = maxElectionTicks + 1 }, true},
+		{"max heartbeat ticks", func(c *Config) {
+			c.ElectionTicks = maxElectionTicks
+			c.HeartbeatTicks = maxHeartbeatTicks
+		}, false},
+		{"heartbeat ticks over limit", func(c *Config) {
+			c.ElectionTicks = maxElectionTicks
+			c.HeartbeatTicks = maxHeartbeatTicks + 1
+		}, true},
+		{"max election stagger", func(c *Config) { c.ElectionStagger = maxElectionStagger }, false},
+		{"election stagger over limit", func(c *Config) {
+			c.ElectionStagger = maxElectionStagger + time.Nanosecond
+		}, true},
+		{"election window overflow", func(c *Config) {
+			c.TickInterval = maxTickInterval
+			c.ElectionTicks = maxElectionTicks
+			c.ElectionStagger = maxDuration
+		}, true},
+		{"negative pending reads", func(c *Config) { c.MaxPendingReads = -1 }, true},
+		{"pending reads over limit", func(c *Config) { c.MaxPendingReads = maxPendingReadsLimit + 1 }, true},
+		{"proposal queue over limit", func(c *Config) { c.ProposalQueue = maxQueueSize + 1 }, true},
+		{"message queue over limit", func(c *Config) { c.MessageQueue = maxQueueSize + 1 }, true},
+		{"outbound queue over limit", func(c *Config) { c.OutboundQueue = maxQueueSize + 1 }, true},
+		{"inflight messages over limit", func(c *Config) { c.MaxInflightMsgs = maxInflightMsgsLimit + 1 }, true},
+		{"inflight bytes over limit", func(c *Config) { c.MaxInflightBytes = maxInflightBytesLim + 1 }, true},
+		{"max accepted settings", func(c *Config) {
+			c.TickInterval = maxTickInterval
+			c.ElectionTicks = maxElectionTicks
+			c.HeartbeatTicks = maxHeartbeatTicks
+			c.ElectionStagger = maxElectionStagger
+			c.MaxPendingReads = maxPendingReadsLimit
+			c.ProposalQueue = maxQueueSize
+			c.MessageQueue = maxQueueSize
+			c.OutboundQueue = maxQueueSize
+			c.MaxInflightMsgs = maxInflightMsgsLimit
+			c.MaxInflightBytes = maxInflightBytesLim
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newConfig()
+			tc.tweak(&cfg)
+			err := cfg.validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("validate accepted %+v", cfg)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("validate rejected valid config: %v", err)
+			}
+		})
+	}
+}
+
+// TestConfigValidationPeerAddresses verifies duplicate peer addresses are
+// rejected independently of list order, including when the local ID shares an
+// address with another member. | TestConfigValidationPeerAddresses 验证重复对端地址
+// 与列表顺序无关地被拒绝，包括本地 ID 与另一成员共用地址的情况。
+func TestConfigValidationPeerAddresses(t *testing.T) {
+	cases := []struct {
+		name    string
+		peers   []Peer
+		wantErr bool
+	}{
+		{"distinct addresses", []Peer{{ID: 1, Addr: "a"}, {ID: 2, Addr: "b"}, {ID: 3, Addr: "c"}}, false},
+		{"local entry first", []Peer{{ID: 1, Addr: "a"}, {ID: 2, Addr: "a"}}, true},
+		{"local entry last", []Peer{{ID: 2, Addr: "a"}, {ID: 1, Addr: "a"}}, true},
+		{"remote duplicates", []Peer{{ID: 2, Addr: "a"}, {ID: 3, Addr: "a"}}, true},
+		{"duplicate peer id", []Peer{{ID: 2, Addr: "a"}, {ID: 2, Addr: "b"}}, true},
+		{"zero peer id", []Peer{{ID: 0, Addr: "a"}}, true},
+		{"empty addresses allowed", []Peer{{ID: 1}, {ID: 2}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{ID: 1, Storage: NewMemStorage(), FSM: newKVFSM(), Peers: tc.peers}
+			cfg.defaults()
+			err := cfg.validate()
+			if tc.wantErr && err == nil {
+				t.Fatalf("validate accepted peers %+v", tc.peers)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("validate rejected peers %+v: %v", tc.peers, err)
+			}
+		})
+	}
+}
+
 // TestTransportRequiresSecretOrAllowInsecure verifies the fail-closed default of
 // the HTTP and TCP transports and the explicit opt-out. |
 // TestTransportRequiresSecretOrAllowInsecure 验证 HTTP/TCP 传输默认拒绝空密钥，以及
@@ -100,6 +205,15 @@ func TestTransportRequiresSecretOrAllowInsecure(t *testing.T) {
 		t.Fatalf("AllowInsecure HTTP transport: %v", err)
 	}
 	_ = httpInsecure.Close()
+
+	if _, err := NewRDMATransport(RDMATransportOptions{ListenAddr: "127.0.0.1:0"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("empty RDMA secret error = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := NewRDMATransport(RDMATransportOptions{
+		ListenAddr: "127.0.0.1:0", SharedSecret: []byte("short"), AllowInsecure: true,
+	}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("short RDMA secret error = %v, want ErrInvalidConfig", err)
+	}
 
 	if _, err := NewTCPTransport(TCPTransportOptions{ListenAddr: "127.0.0.1:0"}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("empty TCP secret error = %v, want ErrInvalidConfig", err)

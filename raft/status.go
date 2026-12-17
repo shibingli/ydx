@@ -46,7 +46,10 @@ func (n *Node) buildStatus() Status {
 	slices.Sort(peerIDs)
 	st.Peers = make([]PeerStatus, 0, len(peerIDs))
 	for _, id := range peerIDs {
-		ps := PeerStatus{ID: id, Addr: n.conf.addr(id)}
+		// A follower has no replication progress; report an explicit mode name
+		// instead of an empty string so the JSON contract stays uniform. | 跟随者
+		// 没有复制进度；输出明确的模式名而非空字符串，保持 JSON 契约统一。
+		ps := PeerStatus{ID: id, Addr: n.conf.addr(id), State: progressNameUnknown}
 		if pr := n.progress[id]; pr != nil {
 			ps.Match = pr.match
 			ps.Next = pr.next
@@ -55,6 +58,7 @@ func (n *Node) buildStatus() Status {
 			ps.PendingSnapshot = pr.pendingSnapshot
 			ps.InflightMsgs = pr.inflights.count
 			ps.InflightBytes = pr.inflights.bytes
+			ps.ProbeBelowMatch = pr.probeBelowMatch
 			if pr.snapshotErr != nil {
 				ps.SnapshotError = pr.snapshotErr.Error()
 			}

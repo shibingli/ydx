@@ -9,11 +9,28 @@ import (
 // 在 writer 之外运行自动保留。
 func (w *WAL) retentionLoop() {
 	defer w.retentionWG.Done()
+	// Age-based retention must also fire on an idle WAL; triggers only arrive on
+	// rotation and backup completion. | 基于年龄的保留在空闲 WAL 上也必须触发；
+	// 现有触发点只在轮转与备份完成时出现。
+	var ageTick <-chan time.Time
+	if maxAge := w.opts.retention.MaxAge; maxAge > 0 {
+		interval := maxAge / 4
+		if interval > time.Minute {
+			interval = time.Minute
+		}
+		if interval <= 0 {
+			interval = time.Millisecond
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		ageTick = ticker.C
+	}
 	for {
 		select {
 		case <-w.retentionStop:
 			return
 		case <-w.retentionTrigger:
+		case <-ageTick:
 		}
 		if w.retentionCtx.Err() != nil {
 			return

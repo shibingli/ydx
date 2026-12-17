@@ -92,7 +92,12 @@ func (n *Node) maybeSendAppend(to NodeID) {
 		Entries:  entries,
 		Commit:   n.committed,
 	}
-	pr.state = replicate
+	// Keep the probe state visible while re-probing below an old match; the
+	// follower has not yet proven the previously acknowledged prefix. | 在既有
+	// match 之下重新探测期间保持 probe 状态，跟随者尚未重新证明此前确认的前缀。
+	if !pr.probeBelowMatch {
+		pr.state = replicate
+	}
 	n.metrics.appendsOut.Add(1)
 	n.send(msg)
 }
@@ -209,20 +214,28 @@ func (n *Node) handleAppend(m *Message) {
 		}
 	}
 	batchHS := n.hardState()
-	term, sender := m.Term, m.From
+	term, sender, epoch := m.Term, m.From, n.logEpoch
 	seq := n.persist(PersistBatch{HardState: &batchHS, Truncate: truncatedAt, Entries: m.Entries}, 0, nil)
 	if truncatedAt > 0 || lastNew > n.persistPendingIndex {
 		n.persistPendingIndex = lastNew
 	}
 	n.deferAction(seq, func(err error) {
-		if err != nil || n.term != term {
-			return
-		}
-		n.persistedIndex = max64(n.persistedIndex, lastNew)
-		n.advanceApply()
-		n.maybeCompleteConf()
-		n.send(Message{Type: MsgAppResp, To: sender, Term: n.term, Index: lastNew})
+		n.appendPersisted(err, term, sender, lastNew, epoch)
 	})
+}
+
+// appendPersisted completes one AppendEntries durable write. A callback whose
+// log epoch was invalidated by a snapshot must not advance persistedIndex or
+// acknowledge the discarded range. | appendPersisted 完成一次 AppendEntries 持久
+// 写。日志代次已被快照作废的回调不得推进 persistedIndex，也不得确认被丢弃的区间。
+func (n *Node) appendPersisted(err error, term uint64, sender NodeID, lastNew, epoch uint64) {
+	if err != nil || n.term != term || n.logEpoch != epoch {
+		return
+	}
+	n.persistedIndex = max64(n.persistedIndex, lastNew)
+	n.advanceApply()
+	n.maybeCompleteConf()
+	n.send(Message{Type: MsgAppResp, To: sender, Term: n.term, Index: lastNew})
 }
 
 // handleAppendResp processes a follower's append result, including fast
@@ -287,12 +300,27 @@ func (n *Node) handleAppendResp(m *Message) {
 		m.Index = n.log.lastIndex
 	}
 	if m.Index >= pr.match {
+		wasProbing := pr.probeBelowMatch
 		pr.update(m.Index)
+		if wasProbing {
+			// An acknowledgement at or above the old match proves the previously
+			// acknowledged prefix again; the operator-visible probe state ends. |
+			// 达到或超过旧 match 的确认重新证明了此前确认的前缀；面向运维的探测状态
+			// 结束。
+			n.metrics.probeBelowRecoveries.Add(1)
+		}
 		n.maybeCommit()
+	} else if pr.probeBelowMatch {
+		// The follower is re-proving a log shorter than the previously
+		// acknowledged match. Advance the probe position but never rewrite match
+		// from an acknowledgement below it. | 跟随者正在重新证明比既有 match 更短的
+		// 日志。只推进探测位置，绝不用低于 match 的确认改写 match。
+		pr.advanceProbe(m.Index)
 	} else {
 		pr.inflights.freeTo(m.Index)
 	}
-	if n.leadTransferee == m.From && !n.transferSent && pr.match >= n.log.lastIndex {
+	if n.leadTransferee == m.From && !n.transferSent && !pr.probeBelowMatch &&
+		pr.match >= n.log.lastIndex {
 		n.sendTimeoutNow()
 	}
 	n.maybeSendAppend(m.From)
@@ -363,22 +391,13 @@ func (n *Node) handleHeartbeatResp(m *Message) {
 		return
 	}
 	pr.recentActive = true
-	pr.inflights.freeTo(m.Index)
-	// A restarted follower can report a shorter log than the previous instance.
-	// Only lower match when the response echoes the match this heartbeat was sent
-	// with; otherwise a delayed response from before later appends would force a
-	// needless backtrack. | 重启后的跟随者可能报告比旧实例更短的日志。仅当响应的
-	// LogIndex 回显了本心跳发送时的 match 才降低 match；否则，在后续追加之前发出的
-	// 延迟响应会造成不必要的回退。
-	if m.Index < pr.match && m.LogIndex == pr.match {
-		pr.match = m.Index
-		pr.pendingSnapshot = 0
-		pr.snapshotErr = nil
-		pr.snapshotErrIndex = 0
-		pr.snapshotSentAt = time.Time{}
-		pr.resetSnapshotChunks()
-		pr.inflights.reset()
-	}
+	// Ranges were only ever sent from this leader's log, so a response cannot
+	// free anything beyond its last index. Clamping also keeps a forged or
+	// divergent-but-longer follower report from discarding outstanding ranges the
+	// leader has not actually seen acknowledged. | 区间只会从领导者日志中发出，因此
+	// 响应不能释放超过本地末尾的范围。裁剪还能避免伪造或分叉但更长的跟随者报告丢弃
+	// 领导者尚未真正确认的在途区间。
+	pr.inflights.freeTo(min64(m.Index, n.log.lastIndex))
 	// While a snapshot is in flight, heartbeat responses must not switch the
 	// follower back to probe/replicate; that would start appends from an index the
 	// follower cannot serve and starve the snapshot. | 快照传输期间，心跳响应不得
@@ -386,6 +405,27 @@ func (n *Node) handleHeartbeatResp(m *Message) {
 	if pr.state == snapshot {
 		n.ackReadRound(m.From, m.Context)
 		return
+	}
+	// A restarted follower can report a log shorter than the suffix this leader
+	// previously acknowledged. match is never lowered: under durable fail-stop
+	// storage an acknowledged suffix cannot disappear, so a heartbeat is only a
+	// hint, never a negative acknowledgement, and must not rewrite the ledger used
+	// for commit quorum. Instead probe from the reported tail; only an
+	// AppendEntries acknowledgement re-establishes match. The LogIndex echo ties a
+	// response to the heartbeat sent with the current match, so a delayed response
+	// from before later appends cannot restart the probe needlessly. | 重启后的跟随者
+	// 可能报告比领导者此前确认的后缀更短的日志。match 绝不降低：在持久化 fail-stop
+	// 存储下已确认的后缀不会消失，因此心跳只是提示而非否定确认，不得改写用于提交多数
+	// 的账本。改为从报告尾部重新探测；只有 AppendEntries 确认才重新建立 match。
+	// LogIndex 回显把响应绑定到以当前 match 发送的心跳，避免后续追加之前的延迟响应
+	// 无谓重启探测。
+	if m.Index < pr.match && m.LogIndex == pr.match {
+		if next := m.Index + 1; !pr.probeBelowMatch || next < pr.next {
+			if !pr.probeBelowMatch {
+				n.metrics.probeBelowStarts.Add(1)
+			}
+			pr.beginProbeBelow(m.Index, n.log.lastIndex)
+		}
 	}
 	// A new or lagging member reports its last index in the heartbeat response.
 	// Move next back so the probe can start from a position the follower can
@@ -400,13 +440,20 @@ func (n *Node) handleHeartbeatResp(m *Message) {
 		if next > n.log.lastIndex+1 {
 			next = n.log.lastIndex + 1
 		}
-		if next < pr.match+1 {
+		if pr.probeBelowMatch {
+			if next >= pr.match+1 {
+				// The report reached the known match; the re-probe can resume
+				// normal replication from it. | 报告已达到既有 match；重新探测可从该
+				// 位置恢复正常复制。
+				pr.probeBelowMatch = false
+			}
+		} else if next < pr.match+1 {
 			next = pr.match + 1
 		}
 		pr.next = next
 		pr.state = probe
 		pr.inflights.reset()
-	} else if pr.state == replicate && pr.inflights.count >= pr.inflights.maxMsgs {
+	} else if pr.state == replicate && !pr.probeBelowMatch && pr.inflights.count >= pr.inflights.maxMsgs {
 		// The pipeline is full and the follower answered a heartbeat. Acks for
 		// messages sent to a previous incarnation may have been lost (a restart
 		// or connection reset), so re-probe from match+1. This can duplicate
@@ -421,7 +468,8 @@ func (n *Node) handleHeartbeatResp(m *Message) {
 	if pr.state != snapshot {
 		n.maybeSendAppend(m.From)
 	}
-	if n.leadTransferee == m.From && !n.transferSent && pr.match >= n.log.lastIndex {
+	if n.leadTransferee == m.From && !n.transferSent && !pr.probeBelowMatch &&
+		pr.match >= n.log.lastIndex {
 		n.sendTimeoutNow()
 	}
 }

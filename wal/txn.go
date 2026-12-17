@@ -360,13 +360,16 @@ func (tx *Tx) Commit(ctx context.Context) (TxnInfo, error) {
 		return TxnInfo{}, ErrTxnClosed
 	}
 	tx.state = txnCommitting
-	req := &appendRequest{kind: kindTxnCommit, txn: tx, done: make(chan appendResult, 1)}
+	req := tx.w.acquireRequest(kindTxnCommit)
+	req.txn = tx
 	if err := tx.w.admit(ctx, req, false); err != nil {
+		tx.w.releaseRequest(req)
 		tx.state = txnFailed
 		tx.w.counters.openTxns.Add(-1)
 		return TxnInfo{}, err
 	}
 	res := <-req.done
+	tx.w.releaseRequest(req)
 	if res.err != nil {
 		tx.state = txnFailed
 		tx.w.counters.openTxns.Add(-1)

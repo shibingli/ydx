@@ -270,6 +270,21 @@ func TestFileStorageRestartReplaysDurably(t *testing.T) {
 // coalesced into one WAL record, whose delta encoding requires contiguous
 // indexes. | TestPersistMergeableRejectsOverlap 验证重复追加重试不会被合并为一条
 // WAL 记录；该记录的增量编码要求索引连续。
+// TestAppendPersistedRejectsStaleEpoch verifies a durable append callback from
+// before a snapshot replacement cannot advance persistedIndex or acknowledge
+// entries the snapshot discarded. | TestAppendPersistedRejectsStaleEpoch 验证
+// 快照替换前的追加持久化回调不能推进 persistedIndex，也不能确认已被快照丢弃的日志项。
+func TestAppendPersistedRejectsStaleEpoch(t *testing.T) {
+	n := &Node{id: 1, term: 3, logEpoch: 5, persistedIndex: 7}
+	n.appendPersisted(nil, 3, 2, 20, 4)
+	if n.persistedIndex != 7 {
+		t.Fatalf("persistedIndex = %d, want 7", n.persistedIndex)
+	}
+	if len(n.outBuf) != 0 {
+		t.Fatalf("stale callback sent %d messages", len(n.outBuf))
+	}
+}
+
 func TestPersistMergeableRejectsOverlap(t *testing.T) {
 	entry := func(index uint64) *persistRequest {
 		return &persistRequest{batch: PersistBatch{Entries: []Entry{{Index: index, Term: 2, Type: EntryNormal}}}}

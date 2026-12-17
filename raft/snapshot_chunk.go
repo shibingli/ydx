@@ -19,6 +19,36 @@ type incomingSnapshot struct {
 	received uint64
 	slot     bool
 	stage    SnapshotStage
+	// image is set when the stage writes the final encrypted image directly. |
+	// image 在暂存直接写出最终加密镜像时设置。
+	image SnapshotImageStage
+}
+
+// snapshotChunkPlan caches the fixed header/configuration overhead and chunk
+// limit for one image transfer. | snapshotChunkPlan 缓存一次镜像传输的固定头部/
+// 配置开销与分块上限。
+type snapshotChunkPlan struct {
+	index uint64
+	term  uint64
+	limit int
+	valid bool
+}
+
+// snapshotLoadKey identifies the image a whole-snapshot load is reading. |
+// snapshotLoadKey 标识整镜像加载正在读取的镜像。
+type snapshotLoadKey struct {
+	index uint64
+	term  uint64
+}
+
+// snapshotLoadRequest asks the bounded loader goroutine to read and verify a
+// file-backed image for one peer. | snapshotLoadRequest 请求有界加载协程为一个对端
+// 读取并校验文件镜像。
+type snapshotLoadRequest struct {
+	snap *Snapshot
+	key  snapshotLoadKey
+	to   NodeID
+	term uint64
 }
 
 // acquireSnapshotSlot reserves one host-wide chunked-install slot. It returns
@@ -80,6 +110,38 @@ func (n *Node) snapshotSize(snap *Snapshot) int64 {
 	return snap.dataSize
 }
 
+// snapshotChunkOverheadFor returns the conservative fixed overhead reserved for
+// message framing, snapshot metadata and the configuration. The configuration is
+// encoded once per transfer by the cache below; tests can substitute a counter. |
+// snapshotChunkOverheadFor 返回为消息帧、快照元数据与配置预留的保守固定开销。配置
+// 由下面的缓存按传输编码一次；测试可替换为计数器。
+func (n *Node) snapshotChunkOverheadFor(conf ConfState) int {
+	if n.snapshotChunkOverhead != nil {
+		return n.snapshotChunkOverhead(conf)
+	}
+	overhead := 512 + len(appendConfState(nil, conf))
+	for _, p := range conf.Addresses {
+		overhead += len(p.Addr)
+	}
+	return overhead
+}
+
+// snapshotChunkLimitFor returns the cached chunk limit for an image, computing
+// it (and its configuration overhead) once per transfer identity. |
+// snapshotChunkLimitFor 返回镜像的缓存分块上限；每个传输身份只计算一次上限及其配置
+// 开销。
+func (n *Node) snapshotChunkLimitFor(snap *Snapshot) int {
+	if snap == nil {
+		return 0
+	}
+	if plan := n.snapshotChunkPlan; plan.valid && plan.index == snap.Index && plan.term == snap.Term {
+		return plan.limit
+	}
+	limit := n.snapshotChunkLimit(snap)
+	n.snapshotChunkPlan = snapshotChunkPlan{index: snap.Index, term: snap.Term, limit: limit, valid: true}
+	return limit
+}
+
 // snapshotChunkLimit returns the payload bytes that fit one chunk, reduced for
 // transports with a hard frame limit. Zero means chunking is unusable. |
 // snapshotChunkLimit 返回单个分块可承载的负载字节数；对具有硬帧上限的传输会相应
@@ -103,10 +165,7 @@ func (n *Node) snapshotChunkLimit(snap *Snapshot) int {
 	// Leave room for the message header, snapshot metadata, configuration and
 	// framing. The estimate is deliberately conservative. | 为消息头、快照元数据、
 	// 配置与帧格式预留空间；估算有意保守。
-	overhead := 512 + len(appendConfState(nil, snap.ConfState))
-	for _, p := range snap.ConfState.Addresses {
-		overhead += len(p.Addr)
-	}
+	overhead := n.snapshotChunkOverheadFor(snap.ConfState)
 	if frame-overhead < limit {
 		limit = frame - overhead
 	}
@@ -181,18 +240,18 @@ func (n *Node) startChunkedSnapshot(to NodeID, snap *Snapshot, total int64) {
 		ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
 		ydlog.Uint64("index", snap.Index), ydlog.Int64("bytes", total),
 		ydlog.Int("chunk_bytes", n.snapshotChunkBytes))
-	n.sendSnapshotChunk(to, snap)
+	n.sendSnapshotChunk(to, snap, n.snapshotChunkLimitFor(snap))
 }
 
 // sendSnapshotChunk sends the current chunk or, when the payload is complete, a
-// zero-length liveness probe for the install response. | sendSnapshotChunk 发送
-// 当前分块；负载已完成时发送零长度存活探测以获取安装响应。
-func (n *Node) sendSnapshotChunk(to NodeID, snap *Snapshot) {
+// zero-length liveness probe for the install response. limit is computed once
+// per transfer. | sendSnapshotChunk 发送当前分块；负载已完成时发送零长度存活探测以
+// 获取安装响应。limit 按每次传输只计算一次。
+func (n *Node) sendSnapshotChunk(to NodeID, snap *Snapshot, limit int) {
 	pr := n.progress[to]
 	if pr == nil || !pr.snapshotChunked || snap == nil {
 		return
 	}
-	limit := n.snapshotChunkLimit(snap)
 	if limit <= 0 {
 		pr.snapshotInFlight = false
 		pr.snapshotErr = errs.Detail(ErrTooLarge,
@@ -275,7 +334,7 @@ func (n *Node) handleSnapshotChunkResp(m *Message) {
 		pr.snapshotSentAt = n.now()
 		return
 	}
-	n.sendSnapshotChunk(m.From, snap)
+	n.sendSnapshotChunk(m.From, snap, n.snapshotChunkLimitFor(snap))
 }
 
 // handleSnapshotChunk accepts one chunk and installs the image when complete.
@@ -314,17 +373,32 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 	}
 	n.metrics.snapshotChunksIn.Add(1)
 	if snap.Index <= n.committed {
-		// The follower already has this base. If its image is still being
-		// installed, report all bytes received so the leader waits for the
-		// durable install response instead of restarting the whole transfer. |
-		// 跟随者已拥有该基点。若镜像仍在安装，报告已收到全部字节，让领导者等待持久
-		// 安装响应，而不是重传整个快照。
-		if n.incomingSnapshot == nil && snap.Index <= n.lastSnapshot.Load() {
+		// Report all-bytes-received only while the image is actually being
+		// installed: the durable persist callback will then send MsgSnapResp.
+		// Once the install completes, the original MsgSnapResp may have been
+		// dropped; a chunk ack alone would leave the leader's progress in snapshot
+		// state forever, because it waits for MsgSnapResp after next >= size.
+		// Re-send MsgSnapResp so snapshotDone can finish the transfer. | 仅在镜像
+		// 确实仍在安装时报告“已收到全部字节”：持久化回调随后会发送 MsgSnapResp。
+		// 安装完成后原始 MsgSnapResp 可能已丢失；仅回分块确认会让领导者的复制进度永远
+		// 停在 snapshot 状态（next >= size 后它在等待 MsgSnapResp）。应重发
+		// MsgSnapResp，让 snapshotDone 结束传输。
+		if n.incomingSnapshot == nil && snap.Index == n.installingSnapshotIndex &&
+			snap.Index > n.durableSnapshotIndex {
 			n.sendSnapshotChunkResp(m.From, total, offset, snap.Index)
 			return
 		}
 		n.send(Message{Type: MsgSnapResp, To: m.From, Term: n.term,
 			Index: snap.Index, LogIndex: snap.Index})
+		return
+	}
+	if n.installingSnapshotIndex == snap.Index && n.durableSnapshotIndex < snap.Index {
+		// The image is complete and its finalize (fsync/rename) or marker write
+		// is still in flight. Report all bytes received so the leader waits for
+		// the install response instead of restarting the transfer. | 镜像已完整，
+		// 定稿（fsync/重命名）或标记写入仍在进行。报告已收到全部字节，让领导者等待安装
+		// 响应，而不是重启传输。
+		n.sendSnapshotChunkResp(m.From, total, offset, snap.Index)
 		return
 	}
 	if offset == total && total > 0 && len(snap.Data) == 0 {
@@ -358,8 +432,24 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 			return
 		}
 		var stage SnapshotStage
-		if stager, ok := n.storage.(SnapshotStager); ok {
-			var err error
+		var imageStage SnapshotImageStage
+		var err error
+		if stager, ok := n.storage.(SnapshotImageStager); ok && stager.SnapshotImagesEncrypted() {
+			// Encrypted installs stage the final image directly: every chunk is
+			// sealed as it arrives, so the temporary file never holds plaintext and
+			// the marker path does not rewrite the payload. | 加密安装直接暂存最终
+			// 镜像：每个分块到达即被封装，临时文件从不保存明文，标记路径也不再重写
+			// 负载。
+			imageStage, err = stager.StageSnapshotImage(&Snapshot{
+				Index: snap.Index, Term: snap.Term, ConfState: snap.ConfState.clone(),
+			})
+			if err != nil {
+				n.releaseSnapshotSlot()
+				n.sendSnapshotChunkResp(m.From, 0, offset, snap.Index)
+				return
+			}
+			stage = imageStage
+		} else if stager, ok := n.storage.(SnapshotStager); ok {
 			stage, err = stager.StageSnapshot(snap.Index, snap.Term)
 			if err != nil {
 				n.releaseSnapshotSlot()
@@ -370,6 +460,7 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 		if stage != nil {
 			inc = &incomingSnapshot{
 				from: m.From, term: m.Term, total: total, slot: true, stage: stage,
+				image: imageStage,
 				snap: &Snapshot{
 					Index:     snap.Index,
 					Term:      snap.Term,
@@ -413,6 +504,27 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 	n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
 	if inc.received == inc.total {
 		complete := inc.snap
+		if inc.image != nil {
+			// The encrypted image stage already holds the final format; Commit
+			// seals, fsyncs and renames it, and the marker write later reuses it
+			// without touching plaintext. That fsync can cover up to 256 MiB, so it
+			// must not run on the Raft event loop: detach the stage, keep the
+			// install guard, and finalize on a goroutine that reports back through
+			// snapshotFileCh like other deferred image work. | 加密镜像暂存已是最终
+			// 格式；Commit 会封存、fsync 并重命名，随后的标记写入直接复用，不再接触
+			// 明文。该 fsync 可能覆盖最多 256 MiB，绝不能运行在 Raft 事件循环上：
+			// 分离暂存、保持安装守卫，并在协程中定稿，完成后像其它延迟镜像工作一样经
+			// snapshotFileCh 回报。
+			image := inc.image
+			inc.image = nil
+			inc.stage = nil
+			n.discardIncomingSnapshot()
+			n.installingSnapshotIndex = snap.Index
+			from, term := m.From, m.Term
+			n.wg.Add(1)
+			go n.finalizeIncomingSnapshotImage(image, complete, from, term)
+			return
+		}
 		if inc.stage != nil {
 			if err := inc.stage.Close(); err != nil {
 				n.discardIncomingSnapshot()
@@ -427,6 +539,105 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 		n.handleSnapshot(&Message{Type: MsgSnap, From: m.From, To: n.id,
 			Term: m.Term, Snapshot: complete})
 	}
+}
+
+// finalizeIncomingSnapshotImage runs the encrypted image Commit (header write,
+// fsync, rename and staged registration) outside the Raft event loop and
+// reports the result through snapshotFileCh. | finalizeIncomingSnapshotImage 在
+// Raft 事件循环之外执行加密镜像 Commit（头部写入、fsync、重命名与暂存登记），并
+// 通过 snapshotFileCh 回报结果。
+func (n *Node) finalizeIncomingSnapshotImage(image SnapshotImageStage, fallback *Snapshot, from NodeID, term uint64) {
+	defer n.wg.Done()
+	final, err := image.Commit()
+	snap := final
+	if snap == nil {
+		snap = fallback
+	}
+	result := snapshotFileResult{snap: snap, err: err, to: from, term: term}
+	if snap != nil {
+		result.key = snapshotLoadKey{index: snap.Index, term: snap.Term}
+	}
+	// Prefer the stop path when shutdown already began so a committed image is
+	// never left registered without the marker that would reference it. | 停机已
+	// 开始时优先走停止路径，避免已提交镜像在没有标记引用的情况下仍被登记。
+	select {
+	case <-n.stopCh:
+		if err == nil && final != nil {
+			n.discardFinalizedSnapshot(final)
+		}
+		return
+	default:
+	}
+	select {
+	case n.snapshotFileCh <- result:
+	case <-n.stopCh:
+		// No event loop remains to write the marker; a committed image is
+		// unreferenced garbage. | 事件循环已退出，无人写入标记；已提交镜像属于无引用
+		// 垃圾。
+		if err == nil && final != nil {
+			n.discardFinalizedSnapshot(final)
+		}
+	}
+}
+
+// handleSnapshotFileCompletion routes asynchronous snapshot file completions.
+// Whole-image loads keep their meaning; a result with a non-zero target and
+// load unset is an encrypted chunk-install finalize; everything else is a local
+// image write. | handleSnapshotFileCompletion 路由异步快照文件完成结果。整镜像加载
+// 保持原语义；target 非零且 load 未置位的结果表示加密分块安装定稿；其余为本地镜像
+// 写入。
+func (n *Node) handleSnapshotFileCompletion(result snapshotFileResult) {
+	if !result.load && result.to != 0 {
+		n.handleFinalizedIncomingSnapshot(result)
+		return
+	}
+	n.handleSnapshotFileResult(result)
+}
+
+// handleFinalizedIncomingSnapshot installs an encrypted chunked image after its
+// finalize completed off the event loop. A failure asks the leader to restart
+// the transfer; a stale term drops the unreferenced image. | handleFinalizedIncomingSnapshot
+// 在事件循环之外完成定稿后安装加密分块镜像。失败时请求领导者重启传输；过期任期则
+// 删除无引用镜像。
+func (n *Node) handleFinalizedIncomingSnapshot(result snapshotFileResult) {
+	snap := result.snap
+	var index uint64
+	if snap != nil {
+		index = snap.Index
+	}
+	if snap != nil && n.installingSnapshotIndex == index {
+		// Clear the finalize guard before handleSnapshot, which re-arms it on the
+		// install path; an early rejection then cannot leave it stuck. | 在
+		// handleSnapshot 前清除定稿守卫；安装路径会重新设置它，提前拒绝时不会残留。
+		n.installingSnapshotIndex = 0
+	}
+	if result.err != nil || snap == nil {
+		n.logf("error", "raft cannot finalize encrypted snapshot | raft 无法定稿加密快照",
+			ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("snapshot", index),
+			ydlog.Err(result.err))
+		if result.to != 0 && snap != nil {
+			n.sendSnapshotChunkResp(result.to, 0, uint64(snap.dataSize), snap.Index)
+		}
+		return
+	}
+	if result.term < n.term {
+		n.discardFinalizedSnapshot(snap)
+		return
+	}
+	n.handleSnapshot(&Message{Type: MsgSnap, From: result.to, To: n.id,
+		Term: result.term, Snapshot: snap})
+}
+
+// discardFinalizedSnapshot removes an image that no marker will reference. |
+// discardFinalizedSnapshot 删除不会被任何标记引用的镜像。
+func (n *Node) discardFinalizedSnapshot(snap *Snapshot) {
+	if snap == nil || snap.file == "" {
+		return
+	}
+	if store, ok := n.storage.(*FileStorage); ok {
+		store.unregisterStagedImage(snap.file)
+	}
+	_ = os.Remove(snap.file)
 }
 
 // sendSnapshotChunkResp reports the next contiguous offset the follower needs.
@@ -464,13 +675,38 @@ func (n *Node) sendSnapshot(to NodeID) {
 		return
 	}
 	if snap.Index <= pr.match {
-		// A follower can only have matched through this snapshot when it already
-		// has a prefix consistent with the leader. If the leader has compacted
-		// beyond that point but still exposes an older image, retrying would loop
-		// between snapshot and append forever; wait for a newer image instead.
-		// | 跟随者匹配到该快照时，其前缀必然与领导者一致。若领导者已压缩到更靠后的
-		// 位置却仍暴露旧镜像，重试会在快照与追加之间无限循环；应等待更新的镜像。
-		if pr.match < n.log.snapshotIndex {
+		// A follower that acknowledged through this image normally already has a
+		// consistent prefix, so an older image proves nothing and retrying would
+		// loop between snapshot and append. A below-match re-probe is the
+		// exception: the follower reported a shorter log, so an image below the
+		// stale match is exactly what can re-seed it. | 已确认到该镜像的跟随者通常已有
+		// 一致前缀，旧镜像无法证明新内容，重试会在快照与追加间循环。match 之下的重新
+		// 探测是例外：跟随者报告了更短日志，陈旧 match 之下的镜像正是重新播种所需。
+		if !pr.probeBelowMatch {
+			if pr.match < n.log.snapshotIndex {
+				n.logf("warn", "raft snapshot is older than compacted log | raft 快照落后于已压缩日志",
+					ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
+					ydlog.Uint64("snapshot", snap.Index), ydlog.Uint64("compacted", n.log.snapshotIndex))
+				pr.state = snapshot
+				pr.pendingSnapshot = 0
+				pr.snapshotSentAt = n.now()
+				pr.resetSnapshotChunks()
+				return
+			}
+			pr.next = pr.match + 1
+			pr.state = probe
+			pr.snapshotErr = nil
+			pr.snapshotErrIndex = 0
+			pr.snapshotSentAt = time.Time{}
+			pr.resetSnapshotChunks()
+			n.maybeSendAppend(to)
+			return
+		}
+		if snap.Index < n.log.snapshotIndex {
+			// Even for a re-probe, an image below the compacted base cannot take
+			// the follower past the leader's retained log; resending it would loop
+			// forever. Wait for a newer image instead. | 即使重新探测，低于已压缩基点
+			// 的镜像也无法让跟随者越过领导者保留的日志；重发会永久循环。应等待更新镜像。
 			n.logf("warn", "raft snapshot is older than compacted log | raft 快照落后于已压缩日志",
 				ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
 				ydlog.Uint64("snapshot", snap.Index), ydlog.Uint64("compacted", n.log.snapshotIndex))
@@ -480,14 +716,6 @@ func (n *Node) sendSnapshot(to NodeID) {
 			pr.resetSnapshotChunks()
 			return
 		}
-		pr.next = pr.match + 1
-		pr.state = probe
-		pr.snapshotErr = nil
-		pr.snapshotErrIndex = 0
-		pr.snapshotSentAt = time.Time{}
-		pr.resetSnapshotChunks()
-		n.maybeSendAppend(to)
-		return
 	}
 	total := n.snapshotSize(snap)
 	if pr.snapshotChunked && pr.pendingSnapshot != snap.Index {
@@ -500,7 +728,7 @@ func (n *Node) sendSnapshot(to NodeID) {
 			pr.resetSnapshotChunks()
 		} else {
 			pr.snapshotInFlight = false
-			n.sendSnapshotChunk(to, snap)
+			n.sendSnapshotChunk(to, snap, n.snapshotChunkLimitFor(snap))
 			return
 		}
 	}
@@ -536,7 +764,7 @@ func (n *Node) sendSnapshot(to NodeID) {
 			}
 			return
 		}
-		if n.snapshotChunkLimit(snap) <= 0 {
+		if n.snapshotChunkLimitFor(snap) <= 0 {
 			pr.state = snapshot
 			pr.pendingSnapshot = snap.Index
 			pr.lastSnapshotTick = n.tickCount
@@ -551,32 +779,15 @@ func (n *Node) sendSnapshot(to NodeID) {
 		n.startChunkedSnapshot(to, snap, total)
 		return
 	}
-	data, err := n.snapshotData(snap)
-	if err != nil {
-		pr.state = snapshot
-		pr.pendingSnapshot = snap.Index
-		pr.lastSnapshotTick = n.tickCount
-		pr.snapshotSentAt = n.now()
-		if pr.snapshotErr == nil || pr.snapshotErrIndex != snap.Index {
-			pr.snapshotErr = err
-			pr.snapshotErrIndex = snap.Index
-			n.logf("error", "raft cannot load snapshot image | raft 无法加载快照镜像",
-				ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
-				ydlog.Uint64("snapshot", snap.Index), ydlog.Err(err))
-		}
-		return
-	}
+	// Check the metadata size before touching the file: an image that cannot fit
+	// the transport must not be read and hashed on the event loop. | 在读取文件前
+	// 按元数据检查大小：无法适配传输的镜像不得在事件循环上读取与哈希。
 	if frameLimit > 0 {
-		size := int64(len(data)) + 256
+		size := n.snapshotSize(snap) + 256
 		for _, p := range snap.ConfState.Addresses {
 			size += int64(len(p.Addr))
 		}
 		if size > frameLimit-64 {
-			// The transport would drop every attempt. Report the real cause
-			// through Status and log it once per snapshot instead of silently
-			// retrying an unsendable image. | 传输层会丢弃每次尝试。通过 Status
-			// 报告真实原因，并对每张快照只记录一次日志，而不是静默重试无法发送的
-			// 镜像。
 			pr.state = snapshot
 			pr.pendingSnapshot = snap.Index
 			pr.lastSnapshotTick = n.tickCount
@@ -593,6 +804,31 @@ func (n *Node) sendSnapshot(to NodeID) {
 			return
 		}
 	}
+	if snap.Data == nil && snap.file != "" && n.snapshotLoadCh != nil {
+		// A whole file-backed image must not be read and hashed on the Raft event
+		// loop: a multi-hundred-megabyte read would stall heartbeats and ReadIndex.
+		// The bounded loader performs the read and the result is validated against
+		// the still-current image before anything is sent. | 整份文件镜像不得在 Raft
+		// 事件循环上读取与哈希：数百兆读取会阻塞心跳与 ReadIndex。由有界加载协程读取，
+		// 发送前再与当前镜像校验。
+		n.requestSnapshotLoad(to, snap)
+		return
+	}
+	data, err := n.snapshotData(snap)
+	if err != nil {
+		n.snapshotLoadFailed(pr, snap, err)
+		return
+	}
+	n.sendLoadedSnapshot(to, snap, data)
+}
+
+// sendLoadedSnapshot sends a whole image that has already been read. | sendLoadedSnapshot
+// 发送已读取完成的整镜像。
+func (n *Node) sendLoadedSnapshot(to NodeID, snap *Snapshot, data []byte) {
+	pr := n.progress[to]
+	if pr == nil || snap == nil {
+		return
+	}
 	pr.becomesSnapshot(snap.Index)
 	pr.resetSnapshotChunks()
 	pr.lastSnapshotTick = n.tickCount
@@ -605,4 +841,125 @@ func (n *Node) sendSnapshot(to NodeID) {
 	n.send(Message{Type: MsgSnap, To: to, Term: n.term, Snapshot: &Snapshot{
 		Index: snap.Index, Term: snap.Term, ConfState: snap.ConfState, Data: data,
 	}})
+}
+
+// snapshotLoadFailed records a whole-image load failure in status. The transfer
+// stays in snapshot mode so a later retry or a newer image can proceed. |
+// snapshotLoadFailed 将整镜像加载失败记录到状态中。传输保持快照模式，便于稍后重试或
+// 改用更新镜像。
+func (n *Node) snapshotLoadFailed(pr *progress, snap *Snapshot, err error) {
+	pr.state = snapshot
+	pr.pendingSnapshot = snap.Index
+	pr.lastSnapshotTick = n.tickCount
+	pr.snapshotSentAt = n.now()
+	if pr.snapshotErr == nil || pr.snapshotErrIndex != snap.Index {
+		pr.snapshotErr = err
+		pr.snapshotErrIndex = snap.Index
+		n.logf("error", "raft cannot load snapshot image | raft 无法加载快照镜像",
+			ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("snapshot", snap.Index),
+			ydlog.Err(err))
+	}
+}
+
+// requestSnapshotLoad hands one file-backed image to the bounded loader. It
+// never blocks the event loop; a full queue leaves the retry throttle in place.
+// | requestSnapshotLoad 把文件镜像交给有界加载协程，从不阻塞事件循环；队列满时保留
+// 重试节流。
+func (n *Node) requestSnapshotLoad(to NodeID, snap *Snapshot) {
+	pr := n.progress[to]
+	if pr == nil || snap == nil {
+		return
+	}
+	key := snapshotLoadKey{index: snap.Index, term: snap.Term}
+	if n.snapshotLoadPending == nil {
+		n.snapshotLoadPending = make(map[NodeID]snapshotLoadKey)
+	}
+	if pending, ok := n.snapshotLoadPending[to]; ok && pending == key {
+		return
+	}
+	// Switch to snapshot mode before the read so no append races the transfer. |
+	// 在读取前切换到快照模式，避免追加与传输竞争。
+	pr.becomesSnapshot(snap.Index)
+	pr.snapshotSentAt = n.now()
+	pr.lastSnapshotTick = n.tickCount
+	n.snapshotLoadPending[to] = key
+	select {
+	case n.snapshotLoadCh <- snapshotLoadRequest{snap: snap, key: key, to: to, term: n.term}:
+	default:
+		delete(n.snapshotLoadPending, to)
+	}
+}
+
+// snapshotLoaderLoop reads and verifies whole file-backed images outside the
+// event loop. It exits when the node stops. | snapshotLoaderLoop 在事件循环之外读取
+// 并校验文件镜像；节点停止时退出。
+func (n *Node) snapshotLoaderLoop() {
+	defer n.wg.Done()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case req := <-n.snapshotLoadCh:
+			data, err := n.snapshotData(req.snap)
+			result := snapshotFileResult{load: true, snap: req.snap, key: req.key,
+				to: req.to, term: req.term, data: data, err: err}
+			select {
+			case n.snapshotFileCh <- result:
+			case <-n.stopCh:
+				zero(data)
+				return
+			}
+		}
+	}
+}
+
+// handleSnapshotLoadResult completes one asynchronous whole-image load. Results
+// for an image superseded by a newer install are discarded, and failures are
+// exposed through Status instead of stalling the transfer. | handleSnapshotLoadResult
+// 完成一次异步整镜像加载。已被更新安装取代的镜像结果会被丢弃，失败通过 Status 暴露
+// 而不是让传输停滞。
+func (n *Node) handleSnapshotLoadResult(result snapshotFileResult) {
+	if n.snapshotLoadPending != nil {
+		if pending, ok := n.snapshotLoadPending[result.to]; !ok || pending != result.key {
+			zero(result.data)
+			return
+		}
+		delete(n.snapshotLoadPending, result.to)
+	}
+	pr := n.progress[result.to]
+	if pr == nil || n.state != StateLeader || n.term != result.term ||
+		pr.state != snapshot || pr.pendingSnapshot != result.key.index {
+		zero(result.data)
+		return
+	}
+	if snap := n.latestSnapshot; snap == nil || snap.Index != result.key.index || snap.Term != result.key.term {
+		// A newer image superseded this load. Discard it and let the newer image
+		// drive the next attempt; sending the old bytes now could regress the
+		// follower below the current base. | 更新的镜像取代了本次加载。丢弃结果并由
+		// 新镜像驱动下次尝试；此时发送旧字节会让跟随者回退到当前基点之下。
+		zero(result.data)
+		pr.state = probe
+		pr.pendingSnapshot = 0
+		pr.inflights.reset()
+		pr.snapshotSentAt = n.now()
+		pr.resetSnapshotChunks()
+		n.maybeSendAppend(result.to)
+		return
+	}
+	if result.err != nil {
+		zero(result.data)
+		n.snapshotLoadFailed(pr, result.snap, result.err)
+		return
+	}
+	if pr.match >= result.key.index && !pr.probeBelowMatch {
+		zero(result.data)
+		pr.snapshotDone(pr.match)
+		n.maybeSendAppend(result.to)
+		return
+	}
+	// During a below-match re-probe the old match is stale-high; sending the
+	// loaded image is what re-seeds the follower, so skip the matched shortcut.
+	// | match 之下的重新探测期间旧 match 是陈旧高值；发送已加载镜像才能重新播种该
+	// 跟随者，因此跳过“已匹配”快捷路径。
+	n.sendLoadedSnapshot(result.to, result.snap, result.data)
 }

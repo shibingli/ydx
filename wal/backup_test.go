@@ -3,6 +3,7 @@ package wal
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -288,5 +289,54 @@ func TestBackupReceivesWholeSegment(t *testing.T) {
 		if _, err := decodeSegmentHeader(up.data[:segmentHeaderSize]); err != nil {
 			t.Fatalf("segment %d upload has no valid header: %v", seq, err)
 		}
+	}
+}
+
+// TestBackupNowAfterPurgeAll verifies a truncation past the active segment's
+// last LSN does not make BackupNow permanently fail its coverage check. |
+// TestBackupNowAfterPurgeAll 验证截断到活动段最后 LSN 之后不会让 BackupNow 永久
+// 失败于覆盖校验。
+func TestBackupNowAfterPurgeAll(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	backupDir := t.TempDir()
+	w, err := Open(src, WithBackup(DirBackup(backupDir)), WithBackupWorkers(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := w.Append(ctx, Record{Data: []byte("purged")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Truncate(w.LastLSN() + 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.BackupNow(ctx); err != nil {
+		t.Fatalf("BackupNow after purge: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(backupDir, backupSnapshotName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	set, err := DecodeBackupSet(raw)
+	if err != nil {
+		t.Fatalf("decode published backup set: %v", err)
+	}
+	if set.LastLSN+1 != set.NextLSN || set.FirstLSN == 0 {
+		t.Fatalf("published set range %d..%d next %d", set.FirstLSN, set.LastLSN, set.NextLSN)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestOpenRejectsBackupEqualToWALDir verifies a backup target cannot be the WAL
+// directory itself. | TestOpenRejectsBackupEqualToWALDir 验证备份目标不得是 WAL
+// 目录本身。
+func TestOpenRejectsBackupEqualToWALDir(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Open(dir, WithBackup(DirBackup(dir))); !errors.Is(err, ErrInvalidOptions) {
+		t.Fatalf("same-dir backup error = %v, want ErrInvalidOptions", err)
 	}
 }

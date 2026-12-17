@@ -98,6 +98,8 @@ func (w *EncryptWriter) Write(p []byte) (int, error) {
 		if len(w.buf) == w.chunkSize {
 			if err := w.flushChunk(); err != nil {
 				w.err = err
+				zero(w.buf)
+				w.buf = nil
 				return written, err
 			}
 		}
@@ -113,28 +115,35 @@ func (w *EncryptWriter) Write(p []byte) (int, error) {
 }
 
 // Close flushes the final partial chunk and writes the authenticated end marker.
-// | Close 刷新最后一个不完整分块并写入认证结束标记。
+// The buffered plaintext is wiped. | Close 刷新最后一个不完整分块并写入认证结束标记，
+// 同时清零缓存的明文。
 func (w *EncryptWriter) Close() error {
 	if w.closed {
 		return w.err
 	}
 	w.closed = true
 	if w.err != nil {
+		zero(w.buf)
+		w.buf = nil
 		return w.err
 	}
 	if err := w.flushChunk(); err != nil {
 		w.err = err
+		zero(w.buf)
+		w.buf = nil
 		return err
 	}
 	if err := w.writeChunk(nil, true); err != nil {
 		w.err = err
 		return err
 	}
+	zero(w.buf)
+	w.buf = nil
 	return nil
 }
 
-// flushChunk seals buffered plaintext as one data chunk. | flushChunk 将缓存的明文
-// 封装为一个数据分块。
+// flushChunk seals buffered plaintext as one data chunk and wipes it. | flushChunk
+// 将缓存的明文封装为一个数据分块并清零。
 func (w *EncryptWriter) flushChunk() error {
 	if len(w.buf) == 0 {
 		return nil
@@ -142,6 +151,7 @@ func (w *EncryptWriter) flushChunk() error {
 	if err := w.writeChunk(w.buf, false); err != nil {
 		return err
 	}
+	zero(w.buf)
 	w.buf = w.buf[:0]
 	return nil
 }
@@ -250,7 +260,12 @@ func (r *DecryptReader) Read(p []byte) (int, error) {
 		}
 	}
 	n := copy(p, r.buf)
-	r.buf = r.buf[n:]
+	zero(r.buf[:n])
+	if n == len(r.buf) {
+		r.buf = nil
+	} else {
+		r.buf = r.buf[n:]
+	}
 	return n, nil
 }
 

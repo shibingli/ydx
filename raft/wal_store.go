@@ -132,27 +132,63 @@ func openWALStore(dir string, noSync bool, segmentSize int64, policy wal.SizePol
 	return st, rec, marker, nil
 }
 
-// replay rebuilds the recovery state from committed records. The first pass
-// finds the newest snapshot marker so the second pass can preset the log base;
-// a local snapshot image completes asynchronously, so entries beyond its base
-// may be durable before the marker record itself. Without the preset, replay
-// would see a gap at those entries and reject a valid WAL. | replay 从已提交记录
-// 重建恢复状态。第一遍查找最新快照标记，第二遍据此预设日志基点；本地快照镜像异步
-// 完成，因此其基点之后的日志项可能先于标记记录持久化。若不预设，重放会在这些日志项
-// 处看到缺口并拒绝一份有效 WAL。
-func (st *walStore) replay() (walRecovery, snapshotMarker, error) {
-	marker, err := st.scanMarker()
+// decodeWALBatchOwned parses one durable batch and copies entry payloads into
+// one owned arena. Decoded views alias the WAL reader buffer, which expires on
+// the next record; recovery retains only entry data, not record headers. |
+// decodeWALBatchOwned 解析一个持久批次，并把日志项负载复制进一个自有区域。解码视图
+// 别名 WAL 读取器缓冲，该缓冲在读取下一条记录后失效；恢复只保留日志项负载，而不是
+// 整条记录。
+func decodeWALBatchOwned(data []byte) (walBatch, error) {
+	b, err := decodeWALBatch(data)
 	if err != nil {
-		return walRecovery{}, snapshotMarker{}, err
+		return walBatch{}, err
 	}
-	var rec walRecovery
-	if marker.found {
-		rec.base = marker.index
+	if len(b.entries) == 0 {
+		return b, nil
 	}
+	total := 0
+	for i := range b.entries {
+		total += len(b.entries[i].Data)
+	}
+	if total == 0 {
+		for i := range b.entries {
+			b.entries[i].Data = nil
+		}
+		return b, nil
+	}
+	arena := make([]byte, total)
+	offset := 0
+	for i := range b.entries {
+		n := copy(arena[offset:], b.entries[i].Data)
+		if n == 0 {
+			b.entries[i].Data = nil
+			continue
+		}
+		b.entries[i].Data = arena[offset : offset+n]
+		offset += n
+	}
+	return b, nil
+}
+
+// replay rebuilds the recovery state in one read pass. Metadata is extracted
+// while each record is decoded; the newest marker is applied as the preset log
+// base before any buffered entries are merged. A local snapshot image completes
+// asynchronously, so entries beyond its base may be durable before the marker
+// record itself; without the preset, replay would see a gap at those entries and
+// reject a valid WAL. | replay 单次读取重建恢复状态。解码每条记录时同时提取元数据；
+// 先以最新标记预设日志基点，再合并所有缓存的日志项。本地快照镜像异步完成，因此其
+// 基点之后的日志项可能先于标记记录持久化；若不预设，重放会在这些日志项处看到缺口并
+// 拒绝一份有效 WAL。
+func (st *walStore) replay() (walRecovery, snapshotMarker, error) {
 	r, err := st.log.NewReader(wal.From(0))
 	if err != nil {
 		return walRecovery{}, snapshotMarker{}, mapWALReadError(err)
 	}
+	// Decoded batches stay buffered until the newest marker is known. Only entry
+	// payloads are copied out of the reader view; headers are not retained. |
+	// 解码批次会缓存到最新标记确定为止。只把日志项负载复制出读取器视图，不保留头部。
+	var decoded []walBatch
+	var marker snapshotMarker
 	for {
 		record, err := r.Next()
 		if errors.Is(err, io.EOF) {
@@ -162,65 +198,36 @@ func (st *walStore) replay() (walRecovery, snapshotMarker, error) {
 			_ = r.Close()
 			return walRecovery{}, snapshotMarker{}, mapWALReadError(err)
 		}
-		// Reader views expire on the next call; Clone owns one allocation for
-		// Key+Data, and decoded Entry.Data slices alias it safely afterwards. |
-		// Reader 视图在下一次调用后失效；Clone 为 Key+Data 拥有一次分配，解码出的
-		// Entry.Data 之后可安全引用它。
-		owned := record.Clone()
-		b, err := decodeWALBatch(owned.Data)
+		b, err := decodeWALBatchOwned(record.Data)
 		if err != nil {
 			_ = r.Close()
 			return walRecovery{}, snapshotMarker{}, err
 		}
-		st.recs = append(st.recs, walRecordMetaOf(record.LSN, b))
-		if err := rec.apply(b); err != nil {
-			_ = r.Close()
-			return walRecovery{}, snapshotMarker{}, err
+		meta := walRecordMetaOf(record.LSN, b)
+		st.recs = append(st.recs, meta)
+		if meta.isMarker && (!marker.found || meta.snapIndex > marker.index ||
+			(meta.snapIndex == marker.index && meta.snapTerm >= marker.term)) {
+			marker = snapshotMarker{index: meta.snapIndex, term: meta.snapTerm, found: true}
 		}
+		decoded = append(decoded, b)
 	}
 	if err := r.Close(); err != nil {
 		return walRecovery{}, snapshotMarker{}, mapWALReadError(err)
+	}
+	var rec walRecovery
+	if marker.found {
+		rec.base = marker.index
+	}
+	for i := range decoded {
+		if err := rec.apply(decoded[i]); err != nil {
+			return walRecovery{}, snapshotMarker{}, err
+		}
 	}
 	if len(rec.entries) > 0 && rec.entries[0].Index != rec.base+1 {
 		return walRecovery{}, snapshotMarker{}, errs.Detail(ErrCorrupt,
 			"WAL starts at %d, snapshot ends at %d", rec.entries[0].Index, rec.base)
 	}
 	return rec, marker, nil
-}
-
-// scanMarker returns the newest snapshot marker without retaining any record
-// view. Entries are discarded, so this pass performs no payload copy. |
-// scanMarker 返回最新快照标记且不保留任何记录视图。日志项被丢弃，因此该遍不做
-// 负载复制。
-func (st *walStore) scanMarker() (snapshotMarker, error) {
-	var marker snapshotMarker
-	r, err := st.log.NewReader(wal.From(0))
-	if err != nil {
-		return snapshotMarker{}, mapWALReadError(err)
-	}
-	for {
-		record, err := r.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			_ = r.Close()
-			return snapshotMarker{}, mapWALReadError(err)
-		}
-		b, err := decodeWALBatch(record.Data)
-		if err != nil {
-			_ = r.Close()
-			return snapshotMarker{}, err
-		}
-		if b.hasSnapshot && (!marker.found || b.snapIndex > marker.index ||
-			(b.snapIndex == marker.index && b.snapTerm >= marker.term)) {
-			marker = snapshotMarker{index: b.snapIndex, term: b.snapTerm, found: true}
-		}
-	}
-	if err := r.Close(); err != nil {
-		return snapshotMarker{}, mapWALReadError(err)
-	}
-	return marker, nil
 }
 
 // append encodes one batch as one ydx/wal record. The returned LSN is tracked so

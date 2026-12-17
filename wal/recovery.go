@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -44,14 +45,21 @@ type scanOutcome struct {
 }
 
 // scanBase is the trusted prefix state for a segment scan. A zero-value base
-// scans from the segment header and produces complete indexes. | scanBase 是
-// 分段扫描的可信前缀状态；零值表示从段头扫描并生成完整索引。
+// scans from the segment header and produces complete indexes. confirmedLast
+// and confirmedEnd describe durable evidence that records up to those bounds
+// were acknowledged; they let the scan escalate a corruption followed by a
+// valid marker to ErrCorrupt only when the marker is provably committed. |
+// scanBase 是分段扫描的可信前缀状态；零值表示从段头扫描并生成完整索引。
+// confirmedLast 与 confirmedEnd 描述记录已确认的持久证据范围；扫描仅在标记可证明
+// 已提交时，才把“损坏之后仍有有效标记”升级为 ErrCorrupt。
 type scanBase struct {
 	keyIndex         map[string][]uint64
 	sparse           []sparseEntry
 	lastLSN          uint64
 	recordCount      uint64
 	commitSeq        uint64
+	confirmedLast    uint64
+	confirmedEnd     int64
 	minTime          int64
 	maxTime          int64
 	crc              uint32
@@ -65,6 +73,7 @@ type scanBase struct {
 type scanCommit struct {
 	lastLSN       uint64
 	recordCount   uint64
+	committedEnd  uint64
 	crc           uint32
 	commitSeq     uint64
 	minTime       int64
@@ -416,7 +425,12 @@ func (w *WAL) recover() error {
 		if manSegs != nil {
 			evidence = manSegs[maxCreatedSeq]
 		}
-		if evidence != nil && evidence.lastLSN >= evidence.baseLSN && (w.opts.allowLSNGaps || w.opts.autoRepair) {
+		if evidence != nil && sealedEmptyEvidence(evidence) {
+			// A sealed record with lastLSN=base-1 proves the missing highest file
+			// held no records; losing it loses no data. | lastLSN=base-1 的封段
+			// 记录证明缺失的最高文件不含记录；丢失它不丢数据。
+			state.nextLSN = maxU64(state.nextLSN, evidence.baseLSN)
+		} else if evidence != nil && evidence.lastLSN >= evidence.baseLSN && (w.opts.allowLSNGaps || w.opts.autoRepair) {
 			if evidence.lastLSN == math.MaxUint64 {
 				return errs.Detail(ErrCorrupt, "highest created segment %[1]d exhausted the LSN space | 最高创建分段 %[1]d 已耗尽 LSN 空间", maxCreatedSeq)
 			}
@@ -550,8 +564,16 @@ func (w *WAL) recover() error {
 			delete(segs, seq)
 		}
 	}
+	// Reconcile sealed evidence: detect ghost files listed by durable metadata
+	// and rescan sealed segments whose bytes were never proven durable (NoSync)
+	// or whose file size disagrees with their summary. | 核对封段证据：发现持久
+	// 元数据列出但文件已丢失的“幽灵”分段，并重扫字节从未被证明持久化（NoSync）或
+	// 文件大小与摘要不一致的封段。
+	acceptedSealedLoss, err := w.reconcileSealedSegments(segs, retired, &state, walID, &manifestRecovered)
+	if err != nil {
+		return err
+	}
 	seqs = sortedSeqs(segs)
-	// Scan non-last segments that lack a complete summary. | 扫描缺少完整摘要的非最后分段。
 	for i := 0; i+1 < len(seqs); i++ {
 		seq := seqs[i]
 		seg := segs[seq]
@@ -579,7 +601,8 @@ func (w *WAL) recover() error {
 			_ = f.Close()
 			return err
 		}
-		out, err := w.scanSegment(seg, f, int64(segmentHeaderSize), info.Size(), scanBase{lastLSN: seg.baseLSN - 1, atHeader: true}, false)
+		out, err := w.scanSegment(context.Background(), seg, f, int64(segmentHeaderSize), info.Size(),
+			scanBase{lastLSN: seg.baseLSN - 1, atHeader: true}, false)
 		_ = f.Close()
 		if err != nil {
 			return err
@@ -680,7 +703,7 @@ func (w *WAL) recover() error {
 		}
 		w.active.metaMu.RUnlock()
 	}
-	if stateTrusted && state.nextLSN > observedNext {
+	if stateTrusted && state.nextLSN > observedNext && !acceptedSealedLoss {
 		if len(live) != 0 || state.firstLSN != state.nextLSN {
 			if w.opts.syncOnRotate {
 				return errs.Detail(ErrCorrupt, "META.nextLSN %[1]d is ahead of recovered records %[2]d | META.nextLSN %[1]d 超前于已恢复记录 %[2]d",
@@ -762,7 +785,8 @@ func (w *WAL) recover() error {
 		last.metaMu.RUnlock()
 	}
 	// Rewrite the manifest when the fast path was unusable. | 快速路径不可用时重建 MANIFEST。
-	if !w.opts.readOnly && w.manifest.enabled && (usedDirScan || manCorrupt || !manExists || manifestRecovered) {
+	if !w.opts.readOnly && w.manifest.enabled &&
+		(usedDirScan || manCorrupt || !manExists || manifestRecovered || w.manifestNeedsRewrite.Load()) {
 		data := buildManifestData(live, retired, firstLSN, state.commitSeq, walID)
 		if err := w.manifest.rewrite(data); err != nil {
 			return err
@@ -873,6 +897,20 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 	return segs, retired, maxSeq, maxSeq, nil
 }
 
+// sealedEmptyEvidence reports whether seg carries durable sealed evidence that
+// it contains no records. Losing such a file loses no data, unlike a kind=5
+// existence-only record whose contents are unknown. | sealedEmptyEvidence 返回
+// seg 是否带有“不含记录”的持久封段证据。丢失这样的文件不会丢数据；kind=5 仅有
+// 存在性证据且内容未知，不能等同处理。
+func sealedEmptyEvidence(seg *segment) bool {
+	if seg == nil || seg.currentState() != segmentSealed {
+		return false
+	}
+	seg.metaMu.RLock()
+	defer seg.metaMu.RUnlock()
+	return seg.recordCount == 0 && seg.lastLSN == seg.baseLSN-1 && seg.size <= int64(segmentHeaderSize)
+}
+
 // summaryFromFile builds a summary from a .wal file, preferring its sidecar. | summaryFromFile
 // 优先使用侧车从 .wal 文件构建摘要。
 func (w *WAL) summaryFromFile(seq uint64, size int64) (*segment, error) {
@@ -892,6 +930,7 @@ func (w *WAL) summaryFromFile(seq uint64, size int64) (*segment, error) {
 			seg.maxTime = sc.maxTime
 			seg.crc = sc.segmentCRC
 			seg.commitSeq = sc.commitSeq
+			seg.syncedSeal = sc.dataSynced
 			seg.setState(segmentSealed)
 		}
 	}
@@ -907,7 +946,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// the disk, so the segment must be scanned and CRC-validated. | 轮转在写元数据前
 	// 已同步数据时，已封且大小匹配的最后分段无需打开。禁用 syncOnRotate 后该前提不成立：
 	// 元数据可能描述了从未落盘的字节，必须扫描并校验 CRC。
-	if stateTrusted && w.opts.syncOnRotate && seg.currentState() == segmentSealed && seg.size > int64(segmentHeaderSize) {
+	if stateTrusted && (w.opts.syncOnRotate || seg.syncedSeal) && seg.currentState() == segmentSealed && seg.size > int64(segmentHeaderSize) {
 		info, statErr := os.Stat(seg.path)
 		switch {
 		case statErr == nil && info.Size() == seg.size:
@@ -931,6 +970,27 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	f, err := os.OpenFile(seg.path, flags, w.opts.fileMode)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if sealedEmptyEvidence(seg) {
+				// Durable sealed evidence with lastLSN=base-1 proves the missing
+				// file held no records. Adopt the absence instead of failing. |
+				// lastLSN=base-1 的持久封段证据证明缺失文件不含记录，应接受缺失而
+				// 不是让 Open 失败。
+				return nil, 0, state.commitSeq, state.firstLSN, nil
+			}
+			// A lossy open already recorded this ghost's exact LSN range as an
+			// accepted gap (reconcileSealedSegments). Keep the summary live so
+			// reads fail loudly, but do not turn the accepted absence into a
+			// hard failure. This also covers MANIFEST-only recovery, where no
+			// META/anchor makes the fast stat path available. | 有损打开已把该幽灵
+			// 的精确 LSN 区间记录为已接受缺口。摘要保留在存活集合中使读取继续显式
+			// 失败，但不得把已接受的缺失变成硬失败。这也覆盖只有 MANIFEST、没有
+			// META/锚点因而无法走 stat 快速路径的情形。
+			seg.metaMu.RLock()
+			base, last := seg.baseLSN, seg.lastLSN
+			seg.metaMu.RUnlock()
+			if w.opts.allowLSNGaps && (last < base || w.gaps.covers(base, last)) {
+				return nil, 0, state.commitSeq, state.firstLSN, nil
+			}
 			return nil, 0, state.commitSeq, state.firstLSN, errs.Detail(ErrMissingSegment, "last segment %[1]d is missing | 最后分段 %[1]d 缺失", seg.seq)
 		}
 		if w.opts.readOnly && os.IsPermission(err) {
@@ -974,7 +1034,32 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	}
 	seg.validated.Store(true)
 	start := int64(segmentHeaderSize)
-	base := scanBase{lastLSN: seg.baseLSN - 1, atHeader: true}
+	// Durable coverage for commit-marker corroboration. Only a synced seal (or
+	// the default sync-on-rotate protocol backed by META) proves that records in
+	// this segment were acknowledged. | 提交标记佐证使用的持久覆盖范围。只有已同步
+	// 封印（或默认轮转同步协议加上 META 佐证）才能证明本分段记录已确认。
+	var confirmedLast uint64
+	var confirmedEnd int64
+	// Fail-safe corroboration: when the opener expects rotation-time syncing
+	// (the default) or this segment carries durable synced-at-seal evidence,
+	// every self-consistent commit marker in the file is acknowledged. META's
+	// nextLSN is only written at Open/rotate/truncate/Close, so it is stale for
+	// the active segment and must not be used to treat fsynced batches as a torn
+	// tail. Only an explicit NoSync (!syncOnRotate) segment without seal evidence
+	// may use META coverage and truncate uncovered markers. |
+	// 失败安全的佐证：打开方要求轮转同步（默认）或本分段带有持久“封印已同步”证据时，
+	// 文件中任何自洽的提交标记都属于已确认数据。META.nextLSN 只在 Open/轮转/截断/
+	// Close 时写入，对活动段是陈旧的，绝不能据此把已 fsync 的批次当作撕裂尾。只有
+	// 显式 NoSync（!syncOnRotate）且无封印证据的分段才使用 META 覆盖范围，并允许
+	// 截断未覆盖的标记。
+	if w.opts.syncOnRotate || seg.syncedSeal {
+		confirmedLast = math.MaxUint64
+		confirmedEnd = fileSize
+	} else if stateTrusted {
+		confirmedLast = state.nextLSN
+		confirmedEnd = fileSize
+	}
+	base := scanBase{lastLSN: seg.baseLSN - 1, atHeader: true, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd}
 	trusted := false
 	// Use the MANIFEST summary as a trusted full description or a checkpoint prefix
 	// when the sidecar is missing and rotation synchronized the data. Without
@@ -982,7 +1067,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// the scan starts at the header. | 侧车缺失且轮转已同步数据时，MANIFEST 摘要可
 	// 作为完整描述或检查点前缀。禁用 syncOnRotate 时摘要可能描述未同步字节，只能作为
 	// 提示，扫描从段头开始。
-	if stateTrusted && w.opts.syncOnRotate {
+	if stateTrusted && (w.opts.syncOnRotate || seg.syncedSeal) {
 		if seg.size > fileSize && seg.size > int64(segmentHeaderSize) {
 			_ = f.Close()
 			return nil, 0, state.commitSeq, state.firstLSN, errs.Detail(ErrCorrupt, "MANIFEST segmentBytes exceeds the file | MANIFEST segmentBytes 超过文件大小")
@@ -999,7 +1084,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 			base = scanBase{
 				lastLSN: seg.lastLSN, recordCount: seg.recordCount, crc: seg.crc,
 				commitSeq: seg.commitSeq, minTime: seg.minTime, maxTime: seg.maxTime,
-				atHeader: false,
+				atHeader: false, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd,
 			}
 			trusted = true
 		}
@@ -1008,7 +1093,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// A sidecar written before an unsynchronized seal describes the same
 	// unverified bytes, so it is not trusted as a prefix in that mode either. |
 	// 未同步封段之前写入的侧车描述同样的未校验字节，因此该模式下也不把它当作可信前缀。
-	if sc, err := loadSidecar(seg.idxPath); err == nil && stateTrusted && w.opts.syncOnRotate && sc.seq == seg.seq && sc.baseLSN == h.baseLSN && sc.walID == walID {
+	if sc, err := loadSidecar(seg.idxPath); err == nil && stateTrusted && (w.opts.syncOnRotate || seg.syncedSeal) && sc.seq == seg.seq && sc.baseLSN == h.baseLSN && sc.walID == walID {
 		if sc.segmentBytes > uint64(fileSize) {
 			// B5: a crash before the sidecar invalidation can leave a sidecar that
 			// claims bytes past the current file end. Do not trust it as a prefix;
@@ -1028,6 +1113,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 			seg.maxTime = sc.maxTime
 			seg.crc = sc.segmentCRC
 			seg.commitSeq = sc.commitSeq
+			seg.syncedSeal = sc.dataSynced
 			seg.metaMu.Unlock()
 			seg.setState(segmentSealed)
 			_ = f.Close()
@@ -1046,12 +1132,12 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 				lastLSN: sc.lastLSN, recordCount: sc.recordCount, crc: sc.segmentCRC,
 				commitSeq: sc.commitSeq, minTime: sc.minTime, maxTime: sc.maxTime,
 				sparse: sc.sparse, keyIndex: sc.keyIndex, keyIndexComplete: sc.keyIndexComplete,
-				atHeader: false,
+				atHeader: false, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd,
 			}
 			trusted = true
 		}
 	}
-	out, err := w.scanSegment(seg, f, start, fileSize, base, true)
+	out, err := w.scanSegment(context.Background(), seg, f, start, fileSize, base, true)
 	if err != nil {
 		_ = f.Close()
 		return nil, 0, state.commitSeq, state.firstLSN, err
@@ -1080,6 +1166,11 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	w.applyScan(seg, out, true)
 	if out.truncated {
 		if !w.opts.readOnly {
+			// The previous MANIFEST/sidecar described a larger segment; a normal
+			// append of the corrected record is rejected as a rollback, so force a
+			// full rebuild from the live summaries. | 旧 MANIFEST/侧车描述了更大的
+			// 分段；追加修正记录会被当作回退拒绝，因此强制从存活摘要完整重建。
+			w.manifestNeedsRewrite.Store(true)
 			// Invalidate the sidecar before truncating; otherwise a crash in between
 			// leaves segmentBytes > fileSize and makes the WAL unopenable. | 先失效侧车
 			// 再截断；否则中途崩溃会留下 segmentBytes > fileSize 使 WAL 无法打开。
@@ -1115,6 +1206,9 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		seg.commitSeq = state.commitSeq
 		seg.minTime, seg.maxTime = 0, 0
 		if !w.opts.readOnly && emptyBase != h.baseLSN {
+			// A rewritten empty header also changes the summary a manifest may hold.
+			// | 重写空段头同样会改变 MANIFEST 可能持有的摘要。
+			w.manifestNeedsRewrite.Store(true)
 			// The segment is empty, so replace the whole file with a fresh header
 			// instead of rewriting it in place: rename is atomic, while a torn
 			// 64-byte in-place write would leave an unreadable header. |
@@ -1157,6 +1251,16 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// A non-empty last segment is immutable. | 非空最后分段不可变。
 	seg.setState(segmentSealing)
 	if !w.opts.readOnly {
+		// The scan read the bytes but did not make them durable. Synchronize them
+		// before publishing seal metadata that claims they are. | 扫描只读取了字节，
+		// 并未使其持久化；在发布声称已持久化的封段元数据前先同步。
+		if err := w.engine.Sync(f); err != nil {
+			_ = f.Close()
+			return nil, 0, state.commitSeq, state.firstLSN, wrapStorage("sync recovered last segment", err)
+		}
+		seg.metaMu.Lock()
+		seg.syncedSeal = true
+		seg.metaMu.Unlock()
 		data, idxCRC := w.buildFullSidecar(seg)
 		if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err != nil {
 			_ = f.Close()
@@ -1164,11 +1268,12 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		}
 		seg.metaMu.Lock()
 		seg.idxCRC = idxCRC
+		seg.missSidecar = false
 		seg.metaMu.Unlock()
 		if w.manifest.enabled {
 			lastLSN, recordCount, size, minTime, maxTime, crc, _, commitSeq := seg.summarySnapshot()
 			if err := w.manifest.append(manifestRecord{
-				kind: manifestKindSegment, seq: seg.seq, baseLSN: seg.baseLSN,
+				kind: manifestKindSegment, flags: manifestFlagDataSynced, seq: seg.seq, baseLSN: seg.baseLSN,
 				lastLSN: lastLSN, segmentBytes: uint64(size), recordCount: recordCount,
 				minTime: minTime, maxTime: maxTime, segmentCRC: crc, idxCRC: idxCRC,
 				walID: walID, createdNano: seg.createdNano, commitSeq: commitSeq,
@@ -1382,7 +1487,11 @@ func (w *WAL) resolveEncryption(state metaState, trusted bool, walID [16]byte, l
 	case !trusted:
 		id := lastKeyID
 		if id == 0 && !empty {
-			id = w.lastNonEmptyKeyID(live)
+			found, ferr := w.lastNonEmptyKeyID(live)
+			if ferr != nil {
+				return ferr
+			}
+			id = found
 		}
 		if id != 0 {
 			if w.bound == nil {
@@ -1463,9 +1572,9 @@ func (w *WAL) resolveSerializable(state metaState, trusted, infer bool, live []*
 	return nil
 }
 
-// lastNonEmptyKeyID scans backward to find the last encrypted record key ID. | lastNonEmptyKeyID
-// 向前回溯最后一个加密记录的密钥 ID。
-func (w *WAL) lastNonEmptyKeyID(live []*segment) uint32 {
+// lastNonEmptyKeyID scans backward to find the last encrypted record key ID. |
+// lastNonEmptyKeyID 向前回溯最后一个加密记录的密钥 ID。
+func (w *WAL) lastNonEmptyKeyID(live []*segment) (uint32, error) {
 	for i := len(live) - 1; i >= 0; i-- {
 		seg := live[i]
 		seg.metaMu.RLock()
@@ -1480,7 +1589,16 @@ func (w *WAL) lastNonEmptyKeyID(live []*segment) uint32 {
 		}
 		f, err := os.Open(seg.path)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				if w.acceptedSealedGhost(seg) {
+					// A lossy open already recorded this segment's exact range;
+					// it cannot identify an active key, so skip it. | 有损打开
+					// 已记录该段的精确区间；它无法标识活动密钥，直接跳过。
+					continue
+				}
+				return 0, errs.Detail(ErrMissingSegment, "segment %[1]d is missing while scanning for the active key | 扫描活动密钥时分段 %[1]d 缺失", seg.seq)
+			}
+			return 0, errs.WrapDetail(err, ErrStorage, "open segment %d for key scan | 为密钥扫描打开分段 %d 失败", seg.seq, seg.seq)
 		}
 		var id uint32
 		var buf []byte
@@ -1488,7 +1606,10 @@ func (w *WAL) lastNonEmptyKeyID(live []*segment) uint32 {
 			hdr, _, _, newBuf, err := w.readRawRecord(f, off, size, buf)
 			buf = newBuf
 			if err != nil {
-				break
+				_ = f.Close()
+				// An unreadable live segment cannot prove the active key. |
+				// 不可读的存活分段无法证明活动密钥。
+				return 0, err
 			}
 			if hdr.cipher != cipherNone {
 				id = hdr.keyID
@@ -1497,10 +1618,10 @@ func (w *WAL) lastNonEmptyKeyID(live []*segment) uint32 {
 		}
 		_ = f.Close()
 		if id != 0 {
-			return id
+			return id, nil
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // scanSerializableEvidence scans control records for persisted write keys. | scanSerializableEvidence
@@ -1516,11 +1637,20 @@ func (w *WAL) scanSerializableEvidence(live []*segment) (bool, HashAlgorithm, er
 		seg.metaMu.RUnlock()
 		f, err := os.Open(seg.path)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				if w.acceptedSealedGhost(seg) {
+					continue
+				}
+				return false, alg, errs.Detail(ErrMissingSegment, "segment %[1]d is missing while scanning serializable evidence | 扫描可串行化证据时分段 %[1]d 缺失", seg.seq)
+			}
+			return false, alg, errs.WrapDetail(err, ErrStorage, "open segment %d for serializable evidence | 为可串行化证据打开分段 %d 失败", seg.seq, seg.seq)
 		}
 		ev, err := w.scanTxnControls(f, seg, int64(segmentHeaderSize), size, &budget)
 		_ = f.Close()
 		if err != nil {
+			// Dropping an unreadable segment would silently discard persisted
+			// write-key digests and let an older snapshot miss a conflict. |
+			// 跳过不可读分段会静默丢弃持久写键摘要，使较旧快照漏掉冲突。
 			return false, alg, err
 		}
 		for _, e := range ev {
@@ -1549,6 +1679,7 @@ type txnEvidence struct {
 func (w *WAL) rebuildOCC(live []*segment) error {
 	budget := w.opts.txnConflictScanBytes
 	var all []txnEvidence
+	var ghostCommit uint64
 	for i := len(live) - 1; i >= 0 && budget > 0; i-- {
 		seg := live[i]
 		seg.metaMu.RLock()
@@ -1556,7 +1687,24 @@ func (w *WAL) rebuildOCC(live []*segment) error {
 		seg.metaMu.RUnlock()
 		f, err := os.Open(seg.path)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) {
+				if w.acceptedSealedGhost(seg) {
+					// The persisted write keys of this accepted ghost are gone.
+					// Bound the conflict window at its recorded commit so older
+					// snapshots are rejected instead of silently missing keys. |
+					// 已接受幽灵的持久写键已丢失。用其记录的提交号界定冲突窗口，
+					// 使较旧快照被拒绝，而不是静默漏掉键。
+					seg.metaMu.RLock()
+					cs := seg.commitSeq
+					seg.metaMu.RUnlock()
+					if cs > ghostCommit {
+						ghostCommit = cs
+					}
+					continue
+				}
+				return errs.Detail(ErrMissingSegment, "segment %[1]d is missing while rebuilding the conflict window | 重建冲突窗口时分段 %[1]d 缺失", seg.seq)
+			}
+			return errs.WrapDetail(err, ErrStorage, "open segment %d for OCC rebuild | 为 OCC 重建打开分段 %d 失败", seg.seq, seg.seq)
 		}
 		ev, err := w.scanTxnControls(f, seg, int64(segmentHeaderSize), size, &budget)
 		_ = f.Close()
@@ -1574,6 +1722,11 @@ func (w *WAL) rebuildOCC(live []*segment) error {
 		// 最旧扫描提交的快照可能漏掉键。
 		w.occ.minSeq = all[0].commitSeq
 	}
+	if ghostCommit > w.occ.minSeq {
+		// Accepted ghost segments make the window incomplete below their commit. |
+		// 已接受的幽灵分段使窗口在其提交号之前不完整。
+		w.occ.minSeq = ghostCommit
+	}
 	return nil
 }
 
@@ -1585,7 +1738,10 @@ func (w *WAL) scanTxnControls(f *os.File, seg *segment, start, limit int64, budg
 		hdr, rawHeader, payload, newBuf, err := w.readRawRecord(f, off, limit, buf)
 		buf = newBuf
 		if err != nil {
-			break
+			// An unreadable record in a live segment makes the conflict window
+			// incomplete; callers must fail instead of dropping digests. |
+			// 存活分段中的不可读记录会使冲突窗口不完整；调用方必须失败而不是丢弃摘要。
+			return nil, err
 		}
 		*budget -= int64(hdr.size)
 		if hdr.codec == codecTxnControl {
@@ -1850,7 +2006,11 @@ func parseSequence(name, suffix string) (uint64, bool) {
 		if base[i] < '0' || base[i] > '9' {
 			return 0, false
 		}
-		seq = seq*10 + uint64(base[i]-'0')
+		d := uint64(base[i] - '0')
+		if seq > (math.MaxUint64-d)/10 {
+			return 0, false
+		}
+		seq = seq*10 + d
 	}
 	return seq, seq > 0
 }
@@ -1881,8 +2041,10 @@ func buildManifestData(live []*segment, retired *retiredSet, firstLSN, commitSeq
 		c.idxCRC = seg.idxCRC
 		c.commitSeq = seg.commitSeq
 		c.createdNano = seg.createdNano
+		synced := seg.syncedSeal
 		seg.metaMu.RUnlock()
 		c.setState(seg.currentState())
+		c.syncedSeal = synced
 		data.segments[seg.seq] = c
 		if seg.seq > data.maxSeq {
 			data.maxSeq = seg.seq
@@ -1976,10 +2138,14 @@ func (w *WAL) readRawRecord(f *os.File, off, limit int64, buf []byte) (recordHea
 }
 
 // scanSegment verifies records and markers from start to limit. base carries a
-// trusted prefix when start is a checkpoint rather than the segment header. |
+// trusted prefix when start is a checkpoint rather than the segment header.
+// ctx is checked per record; a canceled scan returns promptly. |
 // scanSegment 从 start 到 limit 校验记录与提交标记；start 为检查点而非段头时，
-// base 携带可信前缀。
-func (w *WAL) scanSegment(seg *segment, f *os.File, start, limit int64, base scanBase, allowTruncate bool) (scanOutcome, error) {
+// base 携带可信前缀。ctx 按记录检查，取消后立即返回。
+func (w *WAL) scanSegment(ctx context.Context, seg *segment, f *os.File, start, limit int64, base scanBase, allowTruncate bool) (scanOutcome, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	out := scanOutcome{
 		lastLSN: base.lastLSN, recordCount: base.recordCount, size: limit,
 		minTime: base.minTime, maxTime: base.maxTime, crc: base.crc,
@@ -1999,7 +2165,7 @@ func (w *WAL) scanSegment(seg *segment, f *os.File, start, limit int64, base sca
 	}
 	out.keyIndexOverflow = base.keyIndexOverflow
 	committed := scanCommit{
-		lastLSN: out.lastLSN, recordCount: out.recordCount, crc: out.crc,
+		lastLSN: out.lastLSN, recordCount: out.recordCount, committedEnd: uint64(start), crc: out.crc,
 		commitSeq: out.commitSeq, minTime: out.minTime, maxTime: out.maxTime,
 		sparseLen: len(out.sparse), offsetsLen: len(out.offsets),
 		keyIndexLimit: out.lastLSN,
@@ -2009,16 +2175,27 @@ func (w *WAL) scanSegment(seg *segment, f *os.File, start, limit int64, base sca
 	var corruptOff, corruptEnd int64
 	firstUser := base.recordCount == 0
 	for off := start; off < limit; {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		hdr, raw, payload, newBuf, err := w.readRawRecord(f, off, limit, buf)
 		buf = newBuf
 		if err != nil {
 			// A corrupt record followed by a self-CRC-valid commit marker means
 			// an acknowledged batch sits after the damage. Truncating would
-			// silently discard confirmed data; report corruption instead. |
+			// silently discard confirmed data; report corruption instead. A
+			// checkpoint-prefix scan first proves the prefix itself is intact so
+			// a damaged prefix can never masquerade as a torn tail. |
 			// 损坏记录之后若存在自身 CRC 有效的提交标记，说明后面还有已确认批次；
-			// 截断会静默丢弃已确认数据，必须报告损坏。
+			// 截断会静默丢弃已确认数据，必须报告损坏。检查点前缀扫描会先证明前缀
+			// 自身完好，避免损坏前缀被当成撕裂尾。
 			if allowTruncate {
-				after, scanErr := w.hasValidCommitMarkerAfter(f, off, limit)
+				if !base.atHeader {
+					if verr := w.verifyCheckpointPrefix(ctx, seg, f, start, base); verr != nil {
+						return out, verr
+					}
+				}
+				after, scanErr := w.hasValidCommitMarkerAfter(ctx, seg, f, off, limit, committed, base)
 				if scanErr != nil {
 					return out, scanErr
 				}
@@ -2067,7 +2244,7 @@ func (w *WAL) scanSegment(seg *segment, f *os.File, start, limit int64, base sca
 			// state to roll back to if the tail is torn. | 此标记之前均已提交；
 			// 记录状态，以便尾部撕裂时精确回滚。
 			committed = scanCommit{
-				lastLSN: out.lastLSN, recordCount: out.recordCount, crc: out.crc,
+				lastLSN: out.lastLSN, recordCount: out.recordCount, committedEnd: m.committedEnd, crc: out.crc,
 				commitSeq: out.commitSeq, minTime: out.minTime, maxTime: out.maxTime,
 				sparseLen: len(out.sparse), offsetsLen: len(out.offsets),
 				keyIndexLimit: out.lastLSN,
@@ -2166,11 +2343,16 @@ func (w *WAL) scanSegment(seg *segment, f *os.File, start, limit int64, base sca
 	}
 	if out.corrupt && allowTruncate && corruptEnd > corruptOff {
 		// A structurally valid but inconsistent commit marker is still damage.
-		// If another valid marker follows it, acknowledged batches exist after
-		// the damage and truncation would discard them. | 结构合法但内容不一致的
-		// 提交标记仍是损坏；若其后还有有效标记，说明损坏之后存在已确认批次，
-		// 截断会丢弃这些数据。
-		after, scanErr := w.hasValidCommitMarkerAfter(f, corruptEnd, limit)
+		// If another valid, provably committed marker follows it, acknowledged
+		// batches exist after the damage and truncation would discard them. |
+		// 结构合法但内容不一致的提交标记仍是损坏；若其后还有可证明已提交的有效标记，
+		// 说明损坏之后存在已确认批次，截断会丢弃这些数据。
+		if !base.atHeader {
+			if verr := w.verifyCheckpointPrefix(ctx, seg, f, start, base); verr != nil {
+				return out, verr
+			}
+		}
+		after, scanErr := w.hasValidCommitMarkerAfter(ctx, seg, f, corruptEnd, limit, committed, base)
 		if scanErr != nil {
 			return out, scanErr
 		}
@@ -2212,16 +2394,49 @@ func (w *WAL) scanSegment(seg *segment, f *os.File, start, limit int64, base sca
 	return out, nil
 }
 
+// verifyCheckpointPrefix rescans [segment header, start) and proves it matches
+// the trusted checkpoint state. A damaged prefix means the checkpoint metadata
+// no longer describes the file, so the caller must report corruption instead of
+// truncating acknowledged tail records at the checkpoint. |
+// verifyCheckpointPrefix 重扫 [段头, start) 并证明其与可信检查点状态一致。前缀
+// 损坏说明检查点元数据已不再描述该文件，调用方必须报告损坏，而不是在检查点处
+// 截断已确认的尾部记录。
+func (w *WAL) verifyCheckpointPrefix(ctx context.Context, seg *segment, f *os.File, start int64, base scanBase) error {
+	out, err := w.scanSegment(ctx, seg, f, int64(segmentHeaderSize), start,
+		scanBase{lastLSN: seg.baseLSN - 1, atHeader: true}, false)
+	if err != nil {
+		return errs.WrapDetail(err, ErrCorrupt, "trusted checkpoint prefix is unreadable | 可信检查点前缀不可读")
+	}
+	if out.corrupt || out.truncated || out.truncateTo != start ||
+		out.lastLSN != base.lastLSN || out.recordCount != base.recordCount || out.crc != base.crc {
+		return errs.Detail(ErrCorrupt, "trusted checkpoint prefix disagrees with its metadata | 可信检查点前缀与其元数据不一致")
+	}
+	return nil
+}
+
 // hasValidCommitMarkerAfter scans the tail after a bad record for a commit
-// marker whose own CRC is valid. Such a marker proves that acknowledged data
-// follows the damage, so the caller must not truncate it as a torn tail. |
-// hasValidCommitMarkerAfter 在坏记录之后扫描自身 CRC 有效的提交标记；它证明
-// 损坏之后仍有已确认数据，调用方不得把它当作撕裂尾截断。
-func (w *WAL) hasValidCommitMarkerAfter(f *os.File, off, limit int64) (bool, error) {
+// marker whose own CRC is valid and whose batch coverage is corroborated by
+// durable evidence. A marker alone is not proof: a marker embedded in user
+// payload bytes or one from the same torn batch must not turn a recoverable torn
+// tail into permanent corruption. Only markers wholly covered by confirmedLast
+// and confirmedEnd (META/anchor/sealed summary evidence) escalate. |
+// hasValidCommitMarkerAfter 在坏记录之后扫描自身 CRC 有效、且批次覆盖已被持久证据
+// 佐证的提交标记。仅凭标记本身不足以证明：位于用户负载中的标记或同一撕裂批次中的
+// 标记，不得把可恢复的撕裂尾变成永久损坏。只有完全落在 confirmedLast 与
+// confirmedEnd 证据范围内的标记才会升级。
+func (w *WAL) hasValidCommitMarkerAfter(ctx context.Context, seg *segment, f *os.File, off, limit int64, committed scanCommit, base scanBase) (bool, error) {
+	if base.confirmedLast == 0 || base.confirmedEnd <= 0 {
+		// No durable coverage: the tail is not provably acknowledged. | 没有
+		// 持久覆盖证据：尾部无法证明已确认。
+		return false, nil
+	}
 	const chunk = 1 << 20
 	overlap := int64(recordHeaderSizeEncrypted - 1)
 	buf := make([]byte, chunk+recordHeaderSizeEncrypted)
 	for pos := off; pos < limit; {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		n := limit - pos
 		if n > int64(len(buf)) {
 			n = int64(len(buf))
@@ -2253,13 +2468,28 @@ func (w *WAL) hasValidCommitMarkerAfter(f *os.File, off, limit int64) (bool, err
 			if size > limit-start {
 				continue
 			}
-			hdr, _, _, _, err := w.readRawRecord(f, start, limit, nil)
+			hdr, raw, payload, _, err := w.readRawRecord(f, start, limit, nil)
+			if err != nil || hdr.flags&recordFlagCommitMark == 0 {
+				continue
+			}
+			plain, err := w.plainControl(seg, start, hdr, raw[:hdr.headerLen], payload)
 			if err != nil {
 				continue
 			}
-			if hdr.flags&recordFlagCommitMark != 0 {
-				return true, nil
+			m, err := parseCommitMarkerPayload(plain)
+			if err != nil {
+				continue
 			}
+			if m.committedEnd != uint64(start) || m.committedEnd <= committed.committedEnd ||
+				m.lastLSN < committed.lastLSN || m.recordCount < committed.recordCount {
+				continue
+			}
+			if m.lastLSN >= base.confirmedLast || int64(m.committedEnd) > base.confirmedEnd {
+				// Not covered by durable evidence: an unconfirmed torn tail. |
+				// 未被持久证据覆盖：属于未确认的撕裂尾。
+				continue
+			}
+			return true, nil
 		}
 		if n <= overlap {
 			break

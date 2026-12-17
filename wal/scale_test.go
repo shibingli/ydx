@@ -177,15 +177,22 @@ func TestScaleIndexOverflowFallsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w2.Close()
+	var firstRebuilds uint64
 	for i := 0; i < 100; i++ {
 		key := []byte(fmt.Sprintf("k%d", i))
 		count, err := w2.Query(ctx, Query{Key: key}, nil)
 		if err != nil || count != 1 {
 			t.Fatalf("query %q count=%d err=%v", key, count, err)
 		}
+		if i == 0 {
+			firstRebuilds = w2.Stats().KeyIndexRebuilds
+		}
 	}
 	if got := w2.Stats().KeyIndexScans; got == 0 {
 		t.Fatal("overflowed segment was not scanned")
+	}
+	if got := w2.Stats().KeyIndexRebuilds; got != firstRebuilds {
+		t.Fatalf("overflowed segment was rebuilt per query: %d -> %d", firstRebuilds, got)
 	}
 }
 

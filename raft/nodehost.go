@@ -19,10 +19,22 @@ import (
 // NodeHost。
 type NodeHostConfig struct {
 	// Transport is the shared base transport. The host starts it with a group
-	// multiplexer; do not start it yourself. | Transport 是共享基础传输。NodeHost
-	// 会以组多路复用器启动它；请勿自行启动。
+	// multiplexer; do not start it yourself. NewNodeHost takes ownership: it
+	// closes the base transport exactly once when startup fails and once on
+	// Close. | Transport 是共享基础传输。NodeHost 会以组多路复用器启动它；请勿自行
+	// 启动。NewNodeHost 取得所有权：启动失败时关闭一次，Close 时再关闭一次。
 	Transport Transport
-	// Storage creates the durable store for one group. | Storage 为一个组创建持久存储。
+	// Storage creates the durable store for one group. The host takes ownership of
+	// the returned Storage and closes it exactly once on every StartGroup path:
+	// factory/FSM/validation/Load/recover/transport-start failures, the
+	// closed-host insertion race, StopGroup and NodeHost.Close. A factory that
+	// returns a non-nil Storage together with an error keeps ownership of
+	// nothing: the host closes that store before reporting the error. A nil
+	// Storage is rejected without a Close. | Storage 为一个组创建持久存储。主机取得
+	// 返回的 Storage 所有权，并在 StartGroup 的每条路径上恰好关闭一次：工厂/FSM/校验/
+	// Load/恢复/传输启动失败、主机已关闭的插入竞争、StopGroup 与 NodeHost.Close。
+	// 工厂同时返回非空 Storage 与错误时不再保留所有权：主机在报告错误前关闭该存储。
+	// nil Storage 会被拒绝且不会触发 Close。
 	Storage func(GroupID) (Storage, error)
 	// FSM creates the state machine for one group. | FSM 为一个组创建状态机。
 	FSM func(GroupID) (FSM, error)
@@ -47,26 +59,32 @@ type GroupConfig struct {
 	Peers []Peer
 	ID    GroupID
 
-	TickInterval           time.Duration
-	HeartbeatTicks         int
-	ElectionTicks          int
-	ElectionStagger        time.Duration
-	PreVoteSubsetThreshold int
-	PreVoteSubsetExtra     int
-	MaxPendingReads        int
-	MaxBatchEntries        int
-	MaxBatchBytes          int
-	MaxProposalBytes       int
-	MaxInflightMsgs        int
-	MaxInflightBytes       int
-	SnapshotEntries        uint64
-	SnapshotCatchUpEntries uint64
-	SnapshotChunkBytes     int
-	PersistBatchDelay      time.Duration
-	ProposalQueue          int
-	MessageQueue           int
-	OutboundQueue          int
-	Join                   bool
+	TickInterval            time.Duration
+	HeartbeatTicks          int
+	ElectionTicks           int
+	ElectionStagger         time.Duration
+	PreVoteSubsetThreshold  int
+	PreVoteSubsetExtra      int
+	MaxPendingReads         int
+	MaxBatchEntries         int
+	MaxBatchBytes           int
+	MaxProposalBytes        int
+	MaxInflightMsgs         int
+	MaxInflightBytes        int
+	SnapshotEntries         uint64
+	SnapshotCatchUpEntries  uint64
+	SnapshotChunkBytes      int
+	SnapshotAutoChunkBytes  int
+	MaxSnapshotReceiveBytes int64
+	SnapshotJitter          int
+	DisablePreVote          bool
+	DisableCheckQuorum      bool
+	DisableLeaseRead        bool
+	PersistBatchDelay       time.Duration
+	ProposalQueue           int
+	MessageQueue            int
+	OutboundQueue           int
+	Join                    bool
 }
 
 // groupNodeConfig converts GroupConfig into a Node Config template. | groupNodeConfig
@@ -85,9 +103,15 @@ func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, tr
 		MaxProposalBytes: g.MaxProposalBytes,
 		MaxInflightMsgs:  g.MaxInflightMsgs, MaxInflightBytes: g.MaxInflightBytes,
 		SnapshotEntries: g.SnapshotEntries, SnapshotCatchUpEntries: g.SnapshotCatchUpEntries,
-		SnapshotChunkBytes: g.SnapshotChunkBytes,
-		PersistBatchDelay:  g.PersistBatchDelay,
-		ProposalQueue:      g.ProposalQueue, MessageQueue: g.MessageQueue,
+		SnapshotChunkBytes:      g.SnapshotChunkBytes,
+		SnapshotAutoChunkBytes:  g.SnapshotAutoChunkBytes,
+		MaxSnapshotReceiveBytes: g.MaxSnapshotReceiveBytes,
+		SnapshotJitter:          g.SnapshotJitter,
+		DisablePreVote:          g.DisablePreVote,
+		DisableCheckQuorum:      g.DisableCheckQuorum,
+		DisableLeaseRead:        g.DisableLeaseRead,
+		PersistBatchDelay:       g.PersistBatchDelay,
+		ProposalQueue:           g.ProposalQueue, MessageQueue: g.MessageQueue,
 		OutboundQueue: g.OutboundQueue,
 	}
 }
@@ -104,20 +128,32 @@ func (g *Group) Node() *Node { return g.node }
 
 // NodeHost runs many Raft groups on one member. All groups share the base
 // transport and node identity, while each group has its own log, WAL, FSM,
-// election state, snapshots and replication progress. | NodeHost 在一个成员上运行
-// 多个 Raft 组。所有组共享基础传输与节点身份，但每个组拥有独立的日志、WAL、FSM、选举
-// 状态、快照与复制进度。
+// election state, snapshots and replication progress. The host owns every
+// factory-created Storage and each group's GroupTransport: it closes both
+// exactly once on every StartGroup failure path, on StopGroup, and on Close. |
+// NodeHost 在一个成员上运行多个 Raft 组。所有组共享基础传输与节点身份，但每个组拥有
+// 独立的日志、WAL、FSM、选举状态、快照与复制进度。主机拥有每个工厂创建的 Storage 与
+// 每个组的 GroupTransport：在每条 StartGroup 失败路径、StopGroup 与 Close 上恰好关闭
+// 两者一次。
 type NodeHost struct {
 	mux           *groupMux
 	groups        map[GroupID]*Group
+	starting      map[GroupID]struct{}
+	closeDone     chan struct{}
 	cfg           NodeHostConfig
 	snapshotSlots chan struct{}
+	closeErr      error
 	mu            sync.RWMutex
 	closed        bool
 }
 
-// NewNodeHost creates a host and starts the shared transport. | NewNodeHost 创建
-// NodeHost 并启动共享传输。
+// NewNodeHost creates a host and starts the shared transport. The host owns the
+// transport: a failed start closes it once, and a successful host closes it
+// once on Close. When the transport implements messageSink, the mux sink
+// dispatcher is installed so pooled inbound messages reach each group's Node
+// without a value copy. | NewNodeHost 创建 NodeHost 并启动共享传输。主机拥有该
+// 传输：启动失败时关闭一次，成功创建的主机在 Close 时关闭一次。传输实现 messageSink
+// 时安装多路复用 sink 分发器，使池化入站消息无值复制地到达各组的 Node。
 func NewNodeHost(cfg NodeHostConfig) (*NodeHost, error) {
 	if cfg.ID == 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "NodeHost ID must be non-zero")
@@ -129,9 +165,15 @@ func NewNodeHost(cfg NodeHostConfig) (*NodeHost, error) {
 		return nil, errs.Detail(ErrInvalidConfig, "NodeHost Storage and FSM factories are required")
 	}
 	mux := newGroupMux(cfg.Transport)
-	if err := cfg.Transport.Start(mux.dispatch); err != nil {
+	var startErr error
+	if sink, ok := cfg.Transport.(messageSink); ok {
+		startErr = sink.StartSink(mux.dispatchSink)
+	} else {
+		startErr = cfg.Transport.Start(mux.dispatch)
+	}
+	if startErr != nil {
 		_ = cfg.Transport.Close()
-		return nil, errs.Wrap(err, ErrInvalidConfig)
+		return nil, errs.Wrap(startErr, ErrInvalidConfig)
 	}
 	slots := 0
 	switch {
@@ -148,26 +190,67 @@ func NewNodeHost(cfg NodeHostConfig) (*NodeHost, error) {
 	}
 	return &NodeHost{
 		cfg: cfg, mux: mux, groups: make(map[GroupID]*Group),
+		starting:      make(map[GroupID]struct{}),
+		closeDone:     make(chan struct{}),
 		snapshotSlots: snapshotSlots,
 	}, nil
 }
 
-// StartGroup creates and starts one group. | StartGroup 创建并启动一个组。
+// StartGroup creates and starts one group. The host is the single owner of the
+// factory-created Storage and of the group's GroupTransport: every failure path
+// and the successful StopGroup/NodeHost.Close path closes each exactly once.
+// Node.New never closes caller-supplied values on error, so StartGroup passes
+// the factory storage through unchanged (optional interfaces such as
+// ImmediateStorage and FileStorage fast paths stay visible) and closes it in
+// the failure branches below. | StartGroup 创建并启动一个组。主机是工厂创建的
+// Storage 与组 GroupTransport 的唯一所有者：每条失败路径以及成功的
+// StopGroup/NodeHost.Close 路径都恰好关闭每个对象一次。Node.New 失败时绝不关闭
+// 调用方提供的值，因此 StartGroup 原样传递工厂存储（ImmediateStorage 与 FileStorage
+// 快路径等可选接口保持可见），并在下面的失败分支关闭它。
 func (h *NodeHost) StartGroup(cfg GroupConfig) (*Group, error) {
 	if cfg.ID == 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "group ID must be non-zero")
 	}
+	// Reserve the ID without holding the host lock across storage/FSM
+	// construction and WAL recovery. A large group must not stall proposals or
+	// reads on already-running groups, and a factory may call back into the
+	// host. | 预留组 ID，但不在持有主机锁时构建存储/FSM 或重放 WAL。大组启动不得
+	// 阻塞已在运行的组，工厂回调也允许访问主机。
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
+		h.mu.Unlock()
 		return nil, ErrStopped
 	}
 	if _, ok := h.groups[cfg.ID]; ok {
+		h.mu.Unlock()
 		return nil, errs.Detail(ErrInvalidConfig, "group %d already running", cfg.ID)
 	}
+	if _, ok := h.starting[cfg.ID]; ok {
+		h.mu.Unlock()
+		return nil, errs.Detail(ErrInvalidConfig, "group %d is starting", cfg.ID)
+	}
+	h.starting[cfg.ID] = struct{}{}
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.starting, cfg.ID)
+		h.mu.Unlock()
+	}()
+
 	storage, err := h.cfg.Storage(cfg.ID)
 	if err != nil {
+		// A factory may return a usable store together with an error (the common
+		// `return store, err` shape). The host owns it, so release it here; the
+		// caller never sees the value and a retry must not inherit its WAL lock. |
+		// 工厂可能同时返回可用存储与错误（常见的 `return store, err` 形式）。主机拥有
+		// 该存储，因此在此释放；调用方看不到该值，重试也不应继承其 WAL 锁。
+		if storage != nil {
+			_ = storage.Close()
+		}
 		return nil, errs.Wrap(err, ErrStorage)
+	}
+	if storage == nil {
+		return nil, errs.Detail(ErrStorage, "Storage factory returned nil for group %d", cfg.ID)
 	}
 	fsm, err := h.cfg.FSM(cfg.ID)
 	if err != nil {
@@ -179,12 +262,24 @@ func (h *NodeHost) StartGroup(cfg GroupConfig) (*Group, error) {
 	nodeCfg.snapshotSlots = h.snapshotSlots
 	node, err := New(nodeCfg)
 	if err != nil {
+		// New retains caller ownership on failure, so this is the only Close for
+		// the factory storage and the group transport. | New 失败时所有权仍归调用方，
+		// 因此这里是对工厂存储与组传输的唯一一次 Close。
 		_ = tr.Close()
 		_ = storage.Close()
 		return nil, err
 	}
 	g := &Group{ID: cfg.ID, node: node, transport: tr}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		// Node.Close releases the storage and GroupTransport exactly once. |
+		// Node.Close 恰好释放一次存储与 GroupTransport。
+		_ = node.Close()
+		return nil, ErrStopped
+	}
 	h.groups[cfg.ID] = g
+	h.mu.Unlock()
 	return g, nil
 }
 
@@ -323,6 +418,19 @@ func (h *NodeHost) Stats(id GroupID) (Stats, error) {
 	return n.Stats(), nil
 }
 
+// Drops returns messages dropped by the shared transport and by the group mux.
+// Mux drops are inbound messages whose group had no registered handler, which
+// includes groups that have been stopped while a frame was already in flight. |
+// Drops 返回共享传输与组多路复用器丢弃的消息数。多路复用器的丢弃来自分发时没有
+// 注册处理器的组，包括帧已在途时被停止的组。
+func (h *NodeHost) Drops() uint64 {
+	total := h.mux.drops()
+	if reporter, ok := h.cfg.Transport.(interface{ Drops() uint64 }); ok {
+		total += reporter.Drops()
+	}
+	return total
+}
+
 // AddNode adds a voter to one group. | AddNode 向一个组增加投票成员。
 func (h *NodeHost) AddNode(ctx context.Context, id GroupID, node NodeID, addr string) error {
 	n, err := h.nodeFor(id)
@@ -397,13 +505,27 @@ func (h *NodeHost) Snapshot(ctx context.Context, id GroupID) error {
 	return n.Snapshot(ctx)
 }
 
-// Close stops every group and closes the shared transport. Close is idempotent.
-// | Close 停止所有组并关闭共享传输。Close 幂等。
+// Close stops every group and closes the shared transport. Close is idempotent
+// and closes the base transport exactly once; each group Node closes its own
+// Storage and unregisters its GroupTransport without closing the shared
+// transport. Factory-created Storage therefore receives exactly one Close from
+// either StartGroup's failure path or Node.Close. Concurrent callers wait for
+// the same shutdown completion and receive its error; a second caller never
+// returns while groups or the base transport are still closing. | Close 停止所有组
+// 并关闭共享传输。Close 幂等，基础传输只关闭一次；每个组 Node 关闭自己的 Storage 并
+// 注销 GroupTransport，但不会关闭共享传输。工厂创建的 Storage 因此只会由 StartGroup
+// 的失败路径或 Node.Close 关闭一次。并发调用方等待同一次关闭完成并收到其错误；第二次
+// 调用不会在组或基础传输仍在关闭时提前返回。
 func (h *NodeHost) Close() error {
 	h.mu.Lock()
 	if h.closed {
+		done := h.closeDone
 		h.mu.Unlock()
-		return nil
+		<-done
+		h.mu.RLock()
+		err := h.closeErr
+		h.mu.RUnlock()
+		return err
 	}
 	h.closed = true
 	groups := make([]*Group, 0, len(h.groups))
@@ -421,7 +543,12 @@ func (h *NodeHost) Close() error {
 	if err := h.cfg.Transport.Close(); err != nil {
 		joined = append(joined, err)
 	}
-	return errors.Join(joined...)
+	err := errors.Join(joined...)
+	h.mu.Lock()
+	h.closeErr = err
+	close(h.closeDone)
+	h.mu.Unlock()
+	return err
 }
 
 // GroupDir returns the conventional directory for one group. | GroupDir 返回一个组的

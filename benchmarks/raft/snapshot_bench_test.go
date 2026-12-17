@@ -1,6 +1,8 @@
 package raft
 
 import (
+	"bytes"
+	"io"
 	"path/filepath"
 	"testing"
 
@@ -77,6 +79,53 @@ func BenchmarkYdxFileStorageSnapshotRead(b *testing.B) {
 			}
 			b.SetBytes(int64(size))
 			b.ReportAllocs()
+			// Validate the public payload contract once before timing: FileStorage
+			// recovery returns a file-backed Snapshot whose Data is nil, so the
+			// bytes are read through OpenPayload instead of the private fields. |
+			// 计时前先验证公开负载契约：FileStorage 恢复返回文件支持的 Snapshot，
+			// Data 为空，因此通过 OpenPayload 读取字节，而不是访问私有字段。
+			check, err := ydx.NewFileStorage(ydx.FileStorageOptions{Dir: dir, NoSync: true})
+			if err != nil {
+				b.Fatal(err)
+			}
+			rec, err := check.Load()
+			if err != nil {
+				_ = check.Close()
+				b.Fatal(err)
+			}
+			if rec.Snapshot == nil || rec.Snapshot.Index != 1 {
+				_ = check.Close()
+				b.Fatalf("snapshot = %+v, want index 1", rec.Snapshot)
+			}
+			// OpenPayload exists in the new file-backed Load contract, while older
+			// released raft versions expose Data. Use an interface assertion so
+			// this benchmark compiles against both until the dependency is bumped.
+			// | 新文件支持 Load 契约提供 OpenPayload，旧发布版只暴露 Data。用接口
+			// 断言使基准在依赖升级前后都能编译。
+			var payload io.ReadCloser
+			if opener, ok := any(rec.Snapshot).(interface {
+				OpenPayload() (io.ReadCloser, error)
+			}); ok {
+				payload, err = opener.OpenPayload()
+			} else if rec.Snapshot.Data != nil {
+				payload = io.NopCloser(bytes.NewReader(rec.Snapshot.Data))
+			} else {
+				err = io.ErrUnexpectedEOF
+			}
+			if err != nil {
+				_ = check.Close()
+				b.Fatal(err)
+			}
+			n, copyErr := io.Copy(io.Discard, payload)
+			closeErr := payload.Close()
+			if copyErr != nil || closeErr != nil || n != int64(size) {
+				_ = check.Close()
+				b.Fatalf("snapshot payload = %d bytes (errors %v/%v), want %d",
+					n, copyErr, closeErr, size)
+			}
+			if err := check.Close(); err != nil {
+				b.Fatal(err)
+			}
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				read, err := ydx.NewFileStorage(ydx.FileStorageOptions{Dir: dir, NoSync: true})
@@ -88,9 +137,9 @@ func BenchmarkYdxFileStorageSnapshotRead(b *testing.B) {
 					_ = read.Close()
 					b.Fatal(err)
 				}
-				if rec.Snapshot == nil || len(rec.Snapshot.Data) != size {
+				if rec.Snapshot == nil || rec.Snapshot.Index != 1 {
 					_ = read.Close()
-					b.Fatalf("snapshot size = %d, want %d", len(rec.Snapshot.Data), size)
+					b.Fatalf("snapshot = %+v, want index 1", rec.Snapshot)
 				}
 				if err := read.Close(); err != nil {
 					b.Fatal(err)

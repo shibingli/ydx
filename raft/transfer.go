@@ -36,7 +36,11 @@ func (n *Node) handleTransferRequest(req *transferRequest) {
 	n.transferActive.Store(true)
 	n.transferWaiters = append(n.transferWaiters, req.done)
 	pr := n.progress[req.target]
-	if pr != nil && pr.match >= n.log.lastIndex {
+	// A follower that is re-probing a shorter log still carries the old match
+	// value; it has not proven the current log tail and must catch up before it
+	// may campaign. | 正在以更短日志重新探测的跟随者仍携带旧 match 值；它尚未证明
+	// 当前日志尾部，必须先追上才能竞选。
+	if pr != nil && !pr.probeBelowMatch && pr.match >= n.log.lastIndex {
 		n.sendTimeoutNow()
 		return
 	}

@@ -126,17 +126,22 @@ type Config struct {
 
 	// TickInterval is the logical clock granularity. Default 100ms, matching the
 	// usual etcd-style 100ms heartbeat / 1s election cadence. Lower it only when
-	// the network and storage tail latency are known to be much smaller. | TickInterval
-	// 是逻辑时钟粒度，默认 100ms，与常见的 etcd 风格 100ms 心跳 / 1s 选举节奏一致。
-	// 只有在网络与存储尾延迟远低于该值时才应调低。
+	// the network and storage tail latency are known to be much smaller. Values
+	// above one hour are rejected. | TickInterval 是逻辑时钟粒度，默认 100ms，与
+	// 常见的 etcd 风格 100ms 心跳 / 1s 选举节奏一致。只有在网络与存储尾延迟远低于
+	// 该值时才应调低。超过一小时的取值会被拒绝。
 	TickInterval time.Duration
-	// HeartbeatTicks is the heartbeat period in ticks. Default 1. | HeartbeatTicks
-	// 是心跳周期（tick 数），默认 1。
+	// HeartbeatTicks is the heartbeat period in ticks. Default 1. Values above
+	// 32768 are rejected. | HeartbeatTicks 是心跳周期（tick 数），默认 1。超过
+	// 32768 的取值会被拒绝。
 	HeartbeatTicks int
 	// ElectionTicks is the minimum election timeout in ticks. The actual timeout
-	// is randomized in [ElectionTicks, 2*ElectionTicks). Default 10. | ElectionTicks
-	// 是最小选举超时（tick 数）；实际超时在 [ElectionTicks, 2*ElectionTicks) 内随机。
-	// 默认 10。
+	// is randomized in [ElectionTicks, 2*ElectionTicks). Default 10. Values above
+	// 65536 are rejected, and 2*ElectionTicks*TickInterval plus ElectionStagger
+	// must fit a time.Duration. | ElectionTicks 是最小选举超时（tick 数）；实际
+	// 超时在 [ElectionTicks, 2*ElectionTicks) 内随机。默认 10。超过 65536 的取值
+	// 会被拒绝，且 2*ElectionTicks*TickInterval 加 ElectionStagger 必须能放入
+	// time.Duration。
 	ElectionTicks int
 	// ElectionStagger adds a deterministic delay of rank * ElectionStagger to
 	// the fine-grained election timeout, where rank is the zero-based position
@@ -146,12 +151,14 @@ type Config struct {
 	// different hosts; standalone nodes keep the sorted order. Zero disables
 	// stagger and keeps purely randomized timeouts. Keep the total stagger well
 	// below the election timeout so a failed preferred node does not delay
-	// failover excessively. | ElectionStagger 在细粒度选举超时上增加
-	// rank * ElectionStagger 的确定性延迟，rank 是节点在首选顺序中的零基位置。
-	// 较小 rank 优先竞选，可减少大集群的分裂投票。NodeHost 组（Group != 0）按组 ID
-	// 轮换 voter 排序，使不同组偏好不同主机；独立节点保持升序。零值关闭 stagger，
-	// 保持纯随机超时。总 stagger 应明显小于选举超时，避免首选节点故障时过度拖慢
-	// 故障转移。
+	// failover excessively. Values must be in [0, 1h], and
+	// 2*ElectionTicks*TickInterval + ElectionStagger must fit a time.Duration. |
+	// ElectionStagger 在细粒度选举超时上增加 rank * ElectionStagger 的确定性延迟，
+	// rank 是节点在首选顺序中的零基位置。较小 rank 优先竞选，可减少大集群的分裂投票。
+	// NodeHost 组（Group != 0）按组 ID 轮换 voter 排序，使不同组偏好不同主机；独立
+	// 节点保持升序。零值关闭 stagger，保持纯随机超时。总 stagger 应明显小于选举超时，
+	// 避免首选节点故障时过度拖慢故障转移。取值必须在 [0, 1h] 内，且
+	// 2*ElectionTicks*TickInterval + ElectionStagger 必须能放入 time.Duration。
 	ElectionStagger time.Duration
 	// PreVoteSubsetThreshold enables bounded pre-vote fanout once the voter set
 	// is larger than this value. Zero uses 16. Small clusters always contact
@@ -180,10 +187,12 @@ type Config struct {
 	// 已接受的日志项总能被复制。
 	MaxProposalBytes int
 	// MaxInflightMsgs caps pipelined AppendEntries messages per follower.
-	// Default 64. | MaxInflightMsgs 限制每个跟随者的流水线消息数，默认 64。
+	// Default 64; values above 1048576 are rejected. | MaxInflightMsgs 限制每个
+	// 跟随者的流水线消息数，默认 64；超过 1048576 的取值会被拒绝。
 	MaxInflightMsgs int
-	// MaxInflightBytes caps pipelined entry bytes per follower. Default 4 MiB.
-	// | MaxInflightBytes 限制每个跟随者的流水线日志字节数，默认 4 MiB。
+	// MaxInflightBytes caps pipelined entry bytes per follower. Default 4 MiB;
+	// values above 1 GiB are rejected. | MaxInflightBytes 限制每个跟随者的流水线
+	// 日志字节数，默认 4 MiB；超过 1 GiB 的取值会被拒绝。
 	MaxInflightBytes int
 	// SnapshotEntries triggers an automatic snapshot after this many applied
 	// entries since the last snapshot. Default 10000. | SnapshotEntries 表示距上次
@@ -247,23 +256,27 @@ type Config struct {
 	PersistBatchDelay time.Duration
 	// ProposalQueue is the bounded proposal intake size. The intake is striped
 	// across 64 locks; the limit is divided across stripes. A full stripe makes
-	// Propose return ErrBusy so callers can apply backpressure. Default 4096.
-	// | ProposalQueue 是有界提案入口大小。入口按 64 个锁分片；限额均分到各分片。
-	// 分片满时 Propose 返回 ErrBusy，调用方可施加背压。默认 4096。
+	// Propose return ErrBusy so callers can apply backpressure. Default 4096;
+	// values above 1048576 are rejected. | ProposalQueue 是有界提案入口大小。入口
+	// 按 64 个锁分片；限额均分到各分片。分片满时 Propose 返回 ErrBusy，调用方可施加
+	// 背压。默认 4096；超过 1048576 的取值会被拒绝。
 	ProposalQueue int
-	// MessageQueue is the buffered inbound message channel size. Default 8192.
-	// | MessageQueue 是入站消息通道缓冲区大小，默认 8192。
+	// MessageQueue is the buffered inbound message channel size. Default 8192;
+	// values above 1048576 are rejected. | MessageQueue 是入站消息通道缓冲区大小，
+	// 默认 8192；超过 1048576 的取值会被拒绝。
 	MessageQueue int
-	// OutboundQueue is the buffered outbound message channel size. Default 8192.
-	// | OutboundQueue 是出站消息通道缓冲区大小，默认 8192。
+	// OutboundQueue is the buffered outbound message channel size. Default 8192;
+	// values above 1048576 are rejected. | OutboundQueue 是出站消息通道缓冲区大小，
+	// 默认 8192；超过 1048576 的取值会被拒绝。
 	OutboundQueue int
 	// MaxPendingReads bounds local and, separately, forwarded ReadIndex calls
 	// parked until the new leader commits a current-term entry. Zero derives a
 	// capacity from MessageQueue: max(256, min(4096, MessageQueue/8)). This is a
-	// backpressure bound, not a parallelism target. | MaxPendingReads 分别限制
-	// 本地与转发的 ReadIndex 在新领导者提交当前任期日志项前的暂存量。零值时根据
-	// MessageQueue 推导：max(256, min(4096, MessageQueue/8))。这是背压上限，不是
-	// 并行度目标。
+	// backpressure bound, not a parallelism target. Negative values and values
+	// above 1048576 are rejected. | MaxPendingReads 分别限制本地与转发的
+	// ReadIndex 在新领导者提交当前任期日志项前的暂存量。零值时根据 MessageQueue
+	// 推导：max(256, min(4096, MessageQueue/8))。这是背压上限，不是并行度目标。
+	// 负值与超过 1048576 的取值会被拒绝。
 	MaxPendingReads int
 
 	// Join starts an empty node that waits to be added by a leader. Start it with
@@ -294,6 +307,24 @@ type Config struct {
 	// 领导权。
 	DisableLeaseRead bool
 }
+
+// Hard configuration bounds. They keep derived durations and queue allocations
+// sane: every election window (2*ElectionTicks*TickInterval plus
+// ElectionStagger) must fit a time.Duration, and no queue may request an
+// unbounded channel allocation. | 配置硬上限。它们保证派生时长与队列分配合理：
+// 每个选举窗口（2*ElectionTicks*TickInterval 加 ElectionStagger）必须能放入
+// time.Duration，且任何队列都不得请求无界的通道分配。
+const (
+	maxTickInterval      = time.Hour
+	maxElectionTicks     = 1 << 16
+	maxHeartbeatTicks    = 1 << 15
+	maxElectionStagger   = time.Hour
+	maxQueueSize         = 1 << 20
+	maxPendingReadsLimit = 1 << 20
+	maxInflightMsgsLimit = 1 << 20
+	maxInflightBytesLim  = 1 << 30
+	maxDuration          = time.Duration(1<<63 - 1)
+)
 
 // defaults fills unset fields. | defaults 填充未设置的字段。
 func (c *Config) defaults() {
@@ -370,9 +401,70 @@ func (c *Config) validate() error {
 	if c.TickInterval <= 0 {
 		return errs.Detail(ErrInvalidConfig, "TickInterval must be positive")
 	}
+	if c.TickInterval > maxTickInterval {
+		return errs.Detail(ErrInvalidConfig, "TickInterval %s exceeds limit %s",
+			c.TickInterval, maxTickInterval)
+	}
+	if c.HeartbeatTicks > maxHeartbeatTicks {
+		return errs.Detail(ErrInvalidConfig, "HeartbeatTicks %d exceeds limit %d",
+			c.HeartbeatTicks, maxHeartbeatTicks)
+	}
+	if c.ElectionTicks > maxElectionTicks {
+		return errs.Detail(ErrInvalidConfig, "ElectionTicks %d exceeds limit %d",
+			c.ElectionTicks, maxElectionTicks)
+	}
+	if c.ElectionStagger < 0 || c.ElectionStagger > maxElectionStagger {
+		return errs.Detail(ErrInvalidConfig, "ElectionStagger %s outside [0, %s]",
+			c.ElectionStagger, maxElectionStagger)
+	}
+	// The full election window must fit time.Duration: a leader may add the
+	// deterministic stagger on top of 2*ElectionTicks*TickInterval. Both factors
+	// are bounded above, so the multiplication itself cannot overflow here. |
+	// 完整选举窗口必须能放入 time.Duration：领导者可能在 2*ElectionTicks*TickInterval
+	// 之上叠加确定性 stagger。两个因子都已受上限约束，因此此处的乘法本身不会溢出。
+	if base := time.Duration(c.ElectionTicks) * c.TickInterval * 2; base <= 0 ||
+		base > maxDuration-c.ElectionStagger {
+		return errs.Detail(ErrInvalidConfig, "election window 2*%d*%s + %s exceeds time.Duration",
+			c.ElectionTicks, c.TickInterval, c.ElectionStagger)
+	}
+	if c.MaxPendingReads < 0 || c.MaxPendingReads > maxPendingReadsLimit {
+		return errs.Detail(ErrInvalidConfig, "MaxPendingReads %d outside [0, %d]",
+			c.MaxPendingReads, maxPendingReadsLimit)
+	}
+	if c.ProposalQueue < 1 || c.ProposalQueue > maxQueueSize {
+		return errs.Detail(ErrInvalidConfig, "ProposalQueue %d outside [1, %d]",
+			c.ProposalQueue, maxQueueSize)
+	}
+	if c.MessageQueue < 1 || c.MessageQueue > maxQueueSize {
+		return errs.Detail(ErrInvalidConfig, "MessageQueue %d outside [1, %d]",
+			c.MessageQueue, maxQueueSize)
+	}
+	if c.OutboundQueue < 1 || c.OutboundQueue > maxQueueSize {
+		return errs.Detail(ErrInvalidConfig, "OutboundQueue %d outside [1, %d]",
+			c.OutboundQueue, maxQueueSize)
+	}
+	if c.MaxInflightMsgs > maxInflightMsgsLimit {
+		return errs.Detail(ErrInvalidConfig, "MaxInflightMsgs %d exceeds limit %d",
+			c.MaxInflightMsgs, maxInflightMsgsLimit)
+	}
+	if c.MaxInflightBytes > maxInflightBytesLim {
+		return errs.Detail(ErrInvalidConfig, "MaxInflightBytes %d exceeds limit %d",
+			c.MaxInflightBytes, maxInflightBytesLim)
+	}
 	if c.MaxProposalBytes > maxEntryBytes {
 		return errs.Detail(ErrInvalidConfig, "MaxProposalBytes %d exceeds wire entry limit %d",
 			c.MaxProposalBytes, maxEntryBytes)
+	}
+	if c.MaxBatchEntries > 1<<20 {
+		return errs.Detail(ErrInvalidConfig, "MaxBatchEntries %d exceeds safety limit", c.MaxBatchEntries)
+	}
+	if c.MaxBatchBytes > maxEntryBytes {
+		// The receiver refuses an AppendEntries whose entry payload exceeds
+		// maxEntryBytes; a larger sender budget would permanently stall followers.
+		// | 接收方拒绝日志负载超过 maxEntryBytes 的 AppendEntries；更大的发送预算会让
+		// 跟随者永久无法追平。
+		return errs.Detail(ErrInvalidConfig, "MaxBatchBytes %d exceeds wire entry limit %d",
+			c.MaxBatchBytes, maxEntryBytes)
 	}
 	if c.SnapshotChunkBytes > maxSnapshotBytes {
 		return errs.Detail(ErrInvalidConfig, "SnapshotChunkBytes %d exceeds wire snapshot limit %d",
@@ -399,7 +491,12 @@ func (c *Config) validate() error {
 		}
 		seenID[p.ID] = struct{}{}
 		if p.Addr != "" {
-			if _, ok := seenAddr[p.Addr]; ok && p.ID != c.ID {
+			// Every member needs a distinct address. The check must not exempt the
+			// local ID: whether the local entry or the other peer is listed first
+			// would otherwise decide whether the duplicate is rejected. | 每个成员
+			// 都需要独立地址。该检查不得豁免本地 ID，否则本地条目与另一对端谁先出现
+			// 会决定重复地址是否被拒绝。
+			if _, ok := seenAddr[p.Addr]; ok {
 				return errs.Detail(ErrInvalidConfig, "duplicate peer address %q", p.Addr)
 			}
 			seenAddr[p.Addr] = struct{}{}

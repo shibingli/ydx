@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"os"
 	"sort"
@@ -67,15 +68,21 @@ type Reader struct {
 	w    *WAL
 	cond *sync.Cond
 
-	seg      *segment
-	file     *os.File
-	br       *bufio.Reader
-	done     chan struct{}
-	buf      []byte
-	scratch  []byte
-	pinned   []*segment
-	from     uint64
-	to       uint64
+	seg     *segment
+	file    *os.File
+	br      *bufio.Reader
+	done    chan struct{}
+	buf     []byte
+	scratch []byte
+	pinned  []*segment
+	from    uint64
+	to      uint64
+	// firstLSN is the snapshot FirstLSN captured at NewReader. Pinned readers
+	// use it instead of the live value so a concurrent Truncate cannot hide
+	// records that were present when the reader was created. | firstLSN 是
+	// NewReader 捕获的快照 FirstLSN；固定范围的读者使用它而不是实时值，避免并发
+	// Truncate 隐藏读者创建时仍存在的记录。
+	firstLSN uint64
 	inFlight int
 
 	off int64
@@ -119,10 +126,39 @@ func (w *WAL) NewReader(opts ...ReaderOption) (*Reader, error) {
 	}
 	first := w.firstLSN
 	last := w.LastLSN()
+	// Pin the segment view under the same lock that captured firstLSN. A
+	// concurrent Truncate takes w.mu for writing, so the pinned set and the
+	// snapshot FirstLSN always describe the same directory state. |
+	// 在捕获 firstLSN 的同一把锁下固定分段视图。并发 Truncate 需要写 w.mu，
+	// 因此固定集合与快照 FirstLSN 始终描述同一目录状态。
+	pinFrom, pinTo := ro.from, ro.to
+	hasTo := ro.hasTo
+	if pinFrom == 0 {
+		pinFrom = first
+	}
+	if hasTo && pinTo > last {
+		pinTo = last
+	}
+	var pinned []*segment
+	if ro.pinAll {
+		for _, seg := range w.segments {
+			seg.metaMu.RLock()
+			base, segLast := seg.baseLSN, seg.lastLSN
+			seg.metaMu.RUnlock()
+			if segLast < pinFrom || (hasTo && base > pinTo) {
+				continue
+			}
+			seg.retain()
+			pinned = append(pinned, seg)
+		}
+	}
 	w.mu.RUnlock()
 	if ro.from == 0 {
 		ro.from = first
 	} else if ro.from < first {
+		for _, seg := range pinned {
+			seg.release(w)
+		}
 		w.endRead()
 		return nil, errs.Detail(ErrNotFound, "LSN %[1]d is below FirstLSN %[2]d | LSN %[1]d 小于 FirstLSN %[2]d", ro.from, first)
 	}
@@ -136,31 +172,19 @@ func (w *WAL) NewReader(opts ...ReaderOption) (*Reader, error) {
 		w:             w,
 		from:          ro.from,
 		to:            ro.to,
+		firstLSN:      first,
 		hasTo:         ro.hasTo,
 		follow:        ro.follow,
 		followCounted: ro.follow,
 		bufSize:       ro.buffer,
 		buf:           make([]byte, 0, ro.buffer),
 		pinAll:        ro.pinAll,
+		pinned:        pinned,
 		done:          make(chan struct{}),
 	}
 	r.cond = sync.NewCond(&r.stateMu)
 	if ro.follow {
 		w.followReaders.Add(1)
-	}
-	if ro.pinAll {
-		w.mu.RLock()
-		for _, seg := range w.segments {
-			seg.metaMu.RLock()
-			base, segLast := seg.baseLSN, seg.lastLSN
-			seg.metaMu.RUnlock()
-			if segLast < ro.from || (ro.hasTo && base > ro.to) {
-				continue
-			}
-			seg.retain()
-			r.pinned = append(r.pinned, seg)
-		}
-		w.mu.RUnlock()
 	}
 	return r, nil
 }
@@ -251,7 +275,14 @@ func (r *Reader) NextContext(ctx context.Context) (Record, error) {
 		if hdr.flags&recordFlagCommitMark != 0 || hdr.codec == codecTxnControl {
 			continue
 		}
-		if hdr.lsn < r.from || hdr.lsn < r.w.FirstLSN() {
+		if r.pinAll {
+			// A pinned reader keeps the directory view captured at creation; a
+			// concurrent Truncate must not hide records it pinned. | 固定范围的
+			// 读者保留创建时捕获的目录视图；并发 Truncate 不得隐藏已固定的记录。
+			if hdr.lsn < r.from || hdr.lsn < r.firstLSN {
+				continue
+			}
+		} else if hdr.lsn < r.from || hdr.lsn < r.w.FirstLSN() {
 			continue
 		}
 		if r.hasTo && hdr.lsn > r.to {
@@ -272,12 +303,26 @@ var errNoMoreData = errs.New("wal: no more data | wal：没有更多数据")
 
 // openAt opens the first segment covering the Reader position. | openAt 打开覆盖读取位置的第一个分段。
 func (r *Reader) openAt(ctx context.Context) error {
-	seg, off, err := r.w.locateRead(r.from)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if seg == nil {
-		return errNoMoreData
+	var seg *segment
+	var off int64
+	if r.pinAll {
+		seg = r.pinnedSegmentAt(r.from)
+		if seg == nil {
+			return errNoMoreData
+		}
+		off = r.w.startOffset(ctx, seg, r.from)
+	} else {
+		var err error
+		seg, off, err = r.w.locateRead(ctx, r.from)
+		if err != nil {
+			return err
+		}
+		if seg == nil {
+			return errNoMoreData
+		}
 	}
 	f, err := os.Open(seg.path)
 	if err != nil {
@@ -297,9 +342,52 @@ func (r *Reader) openAt(ctx context.Context) error {
 		seg.release(r.w)
 		return errs.WrapDetail(err, ErrStorage, "seek segment %s | 定位分段 %s 失败", seg.path, seg.path)
 	}
-	r.seg, r.file, r.br, r.off = seg, f, bufio.NewReaderSize(f, readerReadAhead), off
+	r.seg, r.file, r.off = seg, f, off
+	r.resetBuffered(f)
 	r.segEnd = r.segmentSize()
 	return nil
+}
+
+// resetBuffered reuses one read-ahead buffer across segments. | resetBuffered
+// 跨分段复用一个预读缓冲。
+func (r *Reader) resetBuffered(f *os.File) {
+	if r.br == nil {
+		r.br = bufio.NewReaderSize(f, readerReadAhead)
+		return
+	}
+	r.br.Reset(f)
+}
+
+// pinnedSegmentAt returns the first pinned segment whose last LSN covers lsn,
+// retained for the open slot. The pinned list is ordered by sequence. |
+// pinnedSegmentAt 返回第一个 lastLSN 覆盖 lsn 的固定分段，并为打开槽位增加引用。
+// 固定列表按序号有序。
+func (r *Reader) pinnedSegmentAt(lsn uint64) *segment {
+	idx := sort.Search(len(r.pinned), func(i int) bool {
+		seg := r.pinned[i]
+		seg.metaMu.RLock()
+		last := seg.lastLSN
+		seg.metaMu.RUnlock()
+		return last >= lsn
+	})
+	if idx == len(r.pinned) {
+		return nil
+	}
+	seg := r.pinned[idx]
+	seg.retain()
+	return seg
+}
+
+// nextPinnedSegment returns the pinned segment after cur, retained for the open
+// slot. | nextPinnedSegment 返回 cur 之后的固定分段，并为打开槽位增加引用。
+func (r *Reader) nextPinnedSegment(cur *segment) *segment {
+	idx := sort.Search(len(r.pinned), func(i int) bool { return r.pinned[i].seq > cur.seq })
+	if idx == len(r.pinned) {
+		return nil
+	}
+	next := r.pinned[idx]
+	next.retain()
+	return next
 }
 
 // segmentSize returns the current readable end of the current segment. | segmentSize
@@ -313,11 +401,19 @@ func (r *Reader) segmentSize() int64 {
 // advanceSegment moves to the next segment, returning true when one was opened. | advanceSegment
 // 移动到下一分段；打开成功时返回 true。
 func (r *Reader) advanceSegment(ctx context.Context) (bool, error) {
-	next := r.w.nextReadSegment(r.seg)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var next *segment
+	if r.pinAll {
+		next = r.nextPinnedSegment(r.seg)
+	} else {
+		next = r.w.nextReadSegment(r.seg)
+	}
 	if next == nil {
 		return false, nil
 	}
-	off := r.w.startOffset(next, r.from)
+	off := r.w.startOffset(ctx, next, r.from)
 	f, err := os.Open(next.path)
 	if err != nil {
 		next.release(r.w)
@@ -337,7 +433,8 @@ func (r *Reader) advanceSegment(ctx context.Context) (bool, error) {
 		return false, errs.WrapDetail(err, ErrStorage, "seek segment %s | 定位分段 %s 失败", next.path, next.path)
 	}
 	oldSeg, oldFile := r.seg, r.file
-	r.seg, r.file, r.br, r.off = next, f, bufio.NewReaderSize(f, readerReadAhead), off
+	r.seg, r.file, r.off = next, f, off
+	r.resetBuffered(f)
 	r.segEnd = r.segmentSize()
 	if oldFile != nil {
 		_ = oldFile.Close()
@@ -431,33 +528,6 @@ func (w *WAL) resolveRecordView(seg *segment, f *os.File, refOff int64, hdr reco
 	return rec, scratch, nil
 }
 
-// decompress expands a compressed payload into a new buffer. | decompress 把压缩负载解开到新缓冲。
-func (r *Reader) decompress(hdr recordHeader, payload, buf []byte) ([]byte, []byte, error) {
-	if err := r.w.checkDecodedRecordLimit(hdr); err != nil {
-		return nil, buf, err
-	}
-	expected := int(hdr.keyLen) + int(hdr.dataLen)
-	if expected > formatHardLimit {
-		return nil, buf, errs.Detail(ErrTooLarge, "decompressed record exceeds 1 GiB | 解压记录超过 1 GiB")
-	}
-	codec, err := r.w.opts.compression.lookup(hdr.codec)
-	if err != nil {
-		return nil, buf, err
-	}
-	if codec == nil {
-		return nil, buf, errs.Detail(ErrCodecMismatch, "codec %[1]d is not registered | codec %[1]d 未注册", hdr.codec)
-	}
-	dst := make([]byte, 0, expected)
-	out, err := safeDecompress(codec, dst, payload)
-	if err != nil {
-		return nil, buf, err
-	}
-	if len(out) != expected {
-		return nil, buf, errs.Detail(ErrCorrupt, "decompressed length %[1]d, want %[2]d | 解压长度 %[1]d，期望 %[2]d", len(out), expected)
-	}
-	return out, out, nil
-}
-
 // LSN returns the last LSN returned by Next. | LSN 返回 Next 最后返回的 LSN。
 func (r *Reader) LSN() uint64 { return r.lastReturned }
 
@@ -493,7 +563,7 @@ func (r *Reader) Close() error {
 }
 
 // locateRead finds the segment and offset covering lsn. | locateRead 查找覆盖 lsn 的分段与偏移。
-func (w *WAL) locateRead(lsn uint64) (*segment, int64, error) {
+func (w *WAL) locateRead(ctx context.Context, lsn uint64) (*segment, int64, error) {
 	w.mu.RLock()
 	chosen := w.segmentForLSNLocked(lsn)
 	if chosen == nil {
@@ -502,13 +572,14 @@ func (w *WAL) locateRead(lsn uint64) (*segment, int64, error) {
 	}
 	chosen.retain()
 	w.mu.RUnlock()
-	off := w.startOffset(chosen, lsn)
+	off := w.startOffset(ctx, chosen, lsn)
 	return chosen, off, nil
 }
 
-// startOffset returns the first record offset at or before lsn. | startOffset
-// 返回不晚于 lsn 的第一条记录偏移。
-func (w *WAL) startOffset(seg *segment, lsn uint64) int64 {
+// startOffset returns the first record offset at or before lsn. ctx cancels a
+// lazy sparse/dense index build. | startOffset 返回不晚于 lsn 的第一条记录偏移；
+// ctx 可取消惰性稀疏/稠密索引构建。
+func (w *WAL) startOffset(ctx context.Context, seg *segment, lsn uint64) int64 {
 	if lsn == 0 || lsn <= seg.baseLSN {
 		return int64(segmentHeaderSize)
 	}
@@ -526,7 +597,7 @@ func (w *WAL) startOffset(seg *segment, lsn uint64) int64 {
 	// instead of O(history). | 只为最新分段构建稠密索引；更旧的分段使用有界
 	// 稀疏缓存，使稠密索引内存为 O(活动段) 而非 O(历史)。
 	if len(offsets) == 0 && seg.currentState() == segmentSealed && recordCount > 0 && recordCount <= maxDenseRecords && w.isNewestSegment(seg) {
-		w.ensureDense(seg)
+		w.ensureDense(ctx, seg)
 		seg.metaMu.RLock()
 		base = seg.baseLSN
 		offsets = seg.offsets
@@ -536,7 +607,7 @@ func (w *WAL) startOffset(seg *segment, lsn uint64) int64 {
 		}
 	}
 	if len(sparse) == 0 && seg.currentState() == segmentSealed {
-		w.ensureSparse(seg)
+		w.ensureSparse(ctx, seg)
 		seg.metaMu.RLock()
 		sparse = seg.sparse
 		seg.metaMu.RUnlock()
@@ -569,7 +640,10 @@ func (w *WAL) isNewestSegment(seg *segment) bool {
 
 // ensureDense builds the optional dense LSN-to-offset index for a sealed
 // segment. | ensureDense 为封段构建可选的稠密 LSN→偏移索引。
-func (w *WAL) ensureDense(seg *segment) {
+func (w *WAL) ensureDense(ctx context.Context, seg *segment) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	seg.metaMu.RLock()
 	if seg.denseLoaded || len(seg.offsets) > 0 || seg.recordCount > maxDenseRecords {
 		seg.metaMu.RUnlock()
@@ -589,6 +663,9 @@ func (w *WAL) ensureDense(seg *segment) {
 	offsets := make([]uint64, 0, int(count))
 	var hdr [recordHeaderSize]byte
 	for off := int64(segmentHeaderSize); off < size; {
+		if err := ctx.Err(); err != nil {
+			return
+		}
 		if err := w.readAtFull(f, hdr[:], off); err != nil {
 			break
 		}
@@ -612,22 +689,42 @@ func (w *WAL) ensureDense(seg *segment) {
 	seg.metaMu.Unlock()
 }
 
-// ensureSparse lazily loads a sealed segment's sparse index. | ensureSparse
-// 按需加载封段的稀疏索引。
-func (w *WAL) ensureSparse(seg *segment) {
+// ensureSparse lazily loads a sealed segment's sparse index. A missing or
+// unusable sidecar is negatively cached so random reads do not repeat
+// open/stat/decode on every access; the cache is cleared whenever a sidecar is
+// rewritten. | ensureSparse 按需加载封段的稀疏索引。缺失或不可用的侧车会被负缓存，
+// 避免随机读每次都重复 open/stat/decode；侧车被重写时会清除该缓存。
+func (w *WAL) ensureSparse(ctx context.Context, seg *segment) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	seg.metaMu.RLock()
 	loaded := seg.sparseLoaded
 	has := len(seg.sparse) > 0
-	seg.metaMu.RUnlock()
-	if loaded || has {
-		return
-	}
-	seg.metaMu.RLock()
+	miss := seg.missSidecar
 	segSize, segLast := seg.size, seg.lastLSN
 	seg.metaMu.RUnlock()
+	if loaded || has || miss {
+		return
+	}
 	entry, release, err := w.idxcache.acquire(seg.seq, func() (*indexEntry, error) {
-		sc, err := loadSidecar(seg.idxPath)
-		if err != nil || sc.seq != seg.seq || sc.baseLSN != seg.baseLSN || sc.walID != seg.walID {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		sc, err := loadSidecarCtx(ctx, seg.idxPath)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+				!errors.Is(err, ErrStorage) {
+				seg.metaMu.Lock()
+				seg.missSidecar = true
+				seg.metaMu.Unlock()
+			}
+			return nil, nil
+		}
+		if sc.seq != seg.seq || sc.baseLSN != seg.baseLSN || sc.walID != seg.walID {
+			seg.metaMu.Lock()
+			seg.missSidecar = true
+			seg.metaMu.Unlock()
 			return nil, nil
 		}
 		// A checkpoint sidecar can cover only a synced prefix. Loading it for a
@@ -635,9 +732,15 @@ func (w *WAL) ensureSparse(seg *segment) {
 		// tail from Key queries and sparse seeks. | 检查点侧车可能只覆盖已同步
 		// 前缀；把它当作封段完整索引加载会让 Key 查询和稀疏定位静默漏掉尾部。
 		if sc.segmentBytes != uint64(segSize) || sc.lastLSN != segLast {
+			seg.metaMu.Lock()
+			seg.missSidecar = true
+			seg.metaMu.Unlock()
 			return nil, nil
 		}
-		return &indexEntry{sparse: sc.sparse, keyIndex: sc.keyIndex, hasKeyIndex: sc.hasKeyIndex, keyIndexComplete: sc.keyIndexComplete}, nil
+		return &indexEntry{
+			sparse: sc.sparse, keyIndex: sc.keyIndex, offsets: sc.offsets,
+			hasKeyIndex: sc.hasKeyIndex, keyIndexComplete: sc.keyIndexComplete,
+		}, nil
 	})
 	if err != nil || entry == nil {
 		return
@@ -654,8 +757,13 @@ func (w *WAL) ensureSparse(seg *segment) {
 			seg.keyIndex = entry.keyIndex
 			seg.keyIndexLoaded = true
 		}
+		if len(entry.offsets) > 0 && len(seg.offsets) == 0 {
+			seg.offsets = entry.offsets
+			seg.denseLoaded = true
+		}
 		seg.keyIndexComplete = entry.keyIndexComplete
 		seg.sparseLoaded = true
+		seg.missSidecar = false
 	}
 	seg.metaMu.Unlock()
 	// Bind after releasing metaMu to preserve the cache -> segment lock order. |
@@ -770,7 +878,7 @@ func (w *WAL) decodeRecordWindow(seg *segment, f *os.File, off int64, buf, scrat
 // 从顺序缓冲读取器读取一条记录。
 func (w *WAL) decodeRecordStream(seg *segment, br *bufio.Reader, off, size int64, buf, scratch []byte, local *[recordHeaderSizeEncrypted]byte) (recordHeader, []byte, []byte, []byte, error) {
 	if _, err := io.ReadFull(br, local[:recordHeaderSize]); err != nil {
-		return recordHeader{}, nil, buf, scratch, errs.WrapDetail(err, ErrCorrupt, "read record header | 读取记录头失败")
+		return recordHeader{}, nil, buf, scratch, streamReadError(err, "read record header", "读取记录头失败")
 	}
 	hdr, err := parseRecordHeader(local[:recordHeaderSize])
 	if err != nil {
@@ -778,7 +886,7 @@ func (w *WAL) decodeRecordStream(seg *segment, br *bufio.Reader, off, size int64
 	}
 	if hdr.headerLen == recordHeaderSizeEncrypted {
 		if _, err := io.ReadFull(br, local[recordHeaderSize:recordHeaderSizeEncrypted]); err != nil {
-			return recordHeader{}, nil, buf, scratch, errs.WrapDetail(err, ErrCorrupt, "read record nonce | 读取记录 nonce 失败")
+			return recordHeader{}, nil, buf, scratch, streamReadError(err, "read record nonce", "读取记录 nonce 失败")
 		}
 	}
 	if err := validateRecordHeader(hdr); err != nil {
@@ -800,10 +908,22 @@ func (w *WAL) decodeRecordStream(seg *segment, br *bufio.Reader, off, size int64
 	buf = ensureCap(buf, payloadLen)
 	if payloadLen > 0 {
 		if _, err := io.ReadFull(br, buf[:payloadLen]); err != nil {
-			return recordHeader{}, nil, buf, scratch, errs.WrapDetail(err, ErrCorrupt, "read record payload | 读取记录负载失败")
+			return recordHeader{}, nil, buf, scratch, streamReadError(err, "read record payload", "读取记录负载失败")
 		}
 	}
 	return w.decodeRecordRaw(seg, off, hdr, local[:hdr.headerLen], buf[:payloadLen], buf, scratch)
+}
+
+// streamReadError classifies a short sequential read. EOF means the record is
+// truncated (corruption); any other error is a storage failure and must stay
+// matchable as ErrStorage so callers do not truncate or repair on transient I/O.
+// | streamReadError 分类顺序读取失败。EOF 表示记录被截断（损坏）；其它错误属于存储
+// 故障，必须保持可匹配 ErrStorage，避免调用方因瞬时 I/O 错误执行截断或修复。
+func streamReadError(err error, op, opZH string) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return errs.WrapDetail(err, ErrCorrupt, "%s | %s", op, opZH)
+	}
+	return errs.WrapDetail(err, ErrStorage, "%s | %s", op, opZH)
 }
 
 // decodeRecordRaw validates the record CRC and decodes its payload. | decodeRecordRaw

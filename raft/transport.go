@@ -20,7 +20,15 @@ type Transport interface {
 	Send(ctx context.Context, msgs []Message) error
 	// UpdatePeer installs or updates a peer address. | UpdatePeer 安装或更新对端地址。
 	UpdatePeer(id NodeID, addr string)
-	// Close stops listeners and releases resources. | Close 停止监听并释放资源。
+	// Close stops listeners and releases resources. It must be idempotent.
+	// Ownership: Node.New takes ownership of a caller-supplied Transport only when
+	// it returns a non-nil Node; on failure the caller must Close it itself.
+	// NodeHost owns the base transport and closes it once on start failure and on
+	// Close, and owns each GroupTransport, which closes only the group
+	// registration. | Close 停止监听并释放资源。它必须幂等。所有权：Node.New 仅在
+	// 返回非空 Node 时取得调用方提供的 Transport 所有权；失败时调用方必须自行 Close。
+	// NodeHost 拥有基础传输，启动失败与 Close 时各关闭一次，并拥有每个 GroupTransport，
+	// 后者只关闭组注册。
 	Close() error
 }
 
@@ -63,6 +71,44 @@ type PeerAddressTransport interface {
 // 分配。接收方取得所有权：必须入队或释放该消息。
 type messageSink interface {
 	StartSink(handler func(*Message)) error
+}
+
+// splitMessagesByGroup splits one destination batch into contiguous
+// single-group parts when per-group frame keys are enabled. Every encoded frame
+// then carries exactly one authenticated group. The input slice is reused when
+// it is empty, has one message, or is already uniform, so the common NodeHost
+// case of one group per Send call allocates nothing. |
+// splitMessagesByGroup 在启用按组帧密钥时把一个目的批次拆成连续的单组片段，使每个
+// 编码帧只携带一个被认证的组。输入为空、只有一条消息或本来就同组时直接复用，因此
+// NodeHost 每次 Send 只含一个组的常见情况不产生额外分配。
+func splitMessagesByGroup(batch []Message, enabled bool) [][]Message {
+	if !enabled || len(batch) < 2 {
+		return [][]Message{batch}
+	}
+	uniform := true
+	for i := 1; i < len(batch); i++ {
+		if batch[i].Group != batch[0].Group {
+			uniform = false
+			break
+		}
+	}
+	if uniform {
+		return [][]Message{batch}
+	}
+	order := make([]GroupID, 0, 4)
+	parts := make(map[GroupID][]Message, 4)
+	for i := range batch {
+		group := batch[i].Group
+		if _, ok := parts[group]; !ok {
+			order = append(order, group)
+		}
+		parts[group] = append(parts[group], batch[i])
+	}
+	out := make([][]Message, 0, len(order))
+	for _, group := range order {
+		out = append(out, parts[group])
+	}
+	return out
 }
 
 // noopTransport is used for a single-voter cluster. | noopTransport 用于单投票成员

@@ -123,17 +123,21 @@ func (c *flateCodec) ID() byte { return codecFlate }
 
 // Compress compresses src into dst. | Compress 把 src 压缩进 dst。
 func (c *flateCodec) Compress(dst, src []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	buf.Grow(cap(dst))
+	// Honor the Codec contract: append the compressed bytes to dst. | 遵守 Codec
+	// 约定：把压缩结果追加到 dst。
+	buf := bytes.NewBuffer(dst)
+	if extra := cap(dst) - len(dst); extra > 0 {
+		buf.Grow(extra)
+	}
 	w, _ := c.pool.Get().(*flate.Writer)
 	if w == nil {
 		var err error
-		w, err = flate.NewWriter(&buf, c.level)
+		w, err = flate.NewWriter(buf, c.level)
 		if err != nil {
 			return nil, errs.Wrap(err, ErrCodecFailure)
 		}
 	} else {
-		w.Reset(&buf)
+		w.Reset(buf)
 	}
 	if _, err := w.Write(src); err != nil {
 		c.pool.Put(w)
@@ -152,9 +156,6 @@ func (c *flateCodec) Decompress(dst, src []byte) ([]byte, error) {
 	expected := cap(dst)
 	if expected == 0 {
 		expected = len(dst)
-	}
-	if cap(dst) < expected {
-		return nil, errs.Detail(ErrTooShort, "decompression destination capacity %[1]d | 解压目标容量 %[1]d", cap(dst))
 	}
 	out := dst[:expected]
 	r := flate.NewReader(bytes.NewReader(src))

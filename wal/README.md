@@ -64,7 +64,7 @@ func main() {
 | 缺口 | 有序缺口区间集合持久化到锚点；默认自动接受并报告，可关闭自动修复 |
 | 保留 | 自动保留（年龄/总量），严格从最旧段开始 |
 | 读取 | `Reader`/`Follow`/`Scan`/`Query`/`ReadInto`，并发读；随机读 1 alloc；旧侧车 Key 索引按需重建 |
-| 只读 | 共享目录锁，不写入、不截断、不删除 |
+| 只读 | 共享目录锁；除缺失锁文件外不写入、不截断、不删除 |
 
 ## 持久性语义
 
@@ -176,16 +176,24 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   `SnapshotBackup`。发布快照前会校验每个分段的大小与 CRC；任何分段未完整上传
   都不会被快照引用。已有 `.bak` 但目标实现 `BackupVerifier` 且校验失败时，该
   标记不被信任：worker 会重新上传分段并重写标记，避免远端对象丢失后永远不再
-  上传。
+  上传。默认每次 `BackupNow`/保留检查都会完整重读并重算目标 CRC（只有完整读取
+  才能发现保持大小与修改时间的就地损坏）；单次 `BackupNow` 内校验与快照阶段
+  共享结果（目标实现 `VerifyBatcher`），每个引用目标每次调用最多读一次。新上传的
+  副本会先按目标字节重算 CRC，与封段摘要不一致时上传失败、不进入校验缓存，也
+  不会被快照引用（损坏的源段不会发布为完整恢复集）。
+  `WithBackupVerifyCacheTTL(d)` 可显式允许跨调用复用校验结果，以检测窗口换取
+  更少目标 I/O；`Stats.BackupVerifyCRCReads` 与 `Stats.BackupVerifyCacheHits`
+  暴露完整读取与复用次数。
+- 备份待办使用按到期时间排序的堆与 O(1) 待办计数，封段与唤醒不再扫描全部条目。
 - 自动保留必须看到匹配当前 `Backup.Target()` 的有效 `.bak`；目标实现
   `BackupVerifier` 时还要通过 `Verify`（目标对象存在且大小/CRC/walID 匹配）才
   删除。严格从最旧段开始，遇到未备份段停止。远程目标未实现 `BackupVerifier`
   时，自动保留的可靠性仅与远端一致，建议删除前人工或外部校验。
 - 待办分段被 `Truncate` 退休时标记为 deleted 并立即移出待办；worker 在打开
   前检查该标记，已删除/ENOENT 视为终态跳过，不重试、不调用 `ErrorHandler`。
-  `FlushBackups` 把 deleted 视为满足；`BackupNow` 取非严格语义：若并发的
-  `Truncate` 删除了集合中的分段，快照校验会失败并返回 `ErrBackup`，不会发布
-  缺段的恢复集。
+  `FlushBackups` 是非严格排空：等待期间被退休的分段直接忽略。`BackupNow` 是
+  严格语义：集合中的每个分段若已离开队列，必须有匹配的有效 `.bak` 标记，否则
+  返回 `ErrNotFound`；发布前再次校验标记与目标对象，绝不会发布缺段的恢复集。
 - `RestoreDir(ctx, backupDir, walDir)` 在私有临时目录中校验并复制全部分段、
   重建 META/恢复锚点，最后用一次 rename 发布；目标已存在且非空时拒绝。复制时
   除大小/CRC 外还校验段头的 `seq`/`baseLSN`/`walID` 与集合条目一致。备份集解码
@@ -196,10 +204,13 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 
 ## 只读与并发
 
-- 一个目录只允许一个写者（目录锁）；只读打开使用共享锁。只读打开**不会创建**锁文件；
-  锁文件不存在时直接打开（说明从未有写者），不会向目录写入任何内容。
+- 一个目录只允许一个写者（目录锁）；只读打开使用共享锁。锁文件不存在且未设置
+  `WithNoLock(true)` 时，只读打开会创建空锁文件作为读写双方的汇合点；这是只读打开
+  唯一的写入，WAL 数据文件绝不会被写入。不允许创建文件的目录需显式 `WithNoLock(true)`。
 - 需要旁路检查活动 WAL 时使用 `WithReadOnly(true)` + `WithNoLock(true)`，并接受可能读到尾部残缺。
-- 读者各有独立只读句柄；`Scan`/`Query` 会固定范围内的段引用，避免并发截断删段。
+- 读者各有独立只读句柄；`Scan`/`Query`（以及显式 `pinRange` 的 Reader）在创建时
+  原子捕获分段视图与快照 FirstLSN，并持有段引用。并发 `Truncate` 之后，读者仍会
+  返回启动时存在的记录，而不是按实时 `w.segments`/FirstLSN 静默跳过。
 - `Reader.Next`、`Scan`、`Query` 返回的 `Record.Key`/`Data` 指向复用读取缓冲，
   仅在下次 `Next` 或回调返回前有效；需要保留请调用 `Record.Clone()`。
 - WAL.Close 不等待读者；Reader 在 Close 前创建仍可读完。若跨进程删除不得影响它们，请先关闭 Reader。
@@ -212,6 +223,7 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 | 选项 | 默认 | 说明 |
 |---|---|---|
 | `WithSyncPolicy` | `SyncAlways()` | 持久性策略 |
+| `WithSyncOnRotate` | true | 轮转前刷新待同步数据；false 时封段记录同步证据，NoSync 恢复重扫未证明的封段 |
 | `WithSegmentMaxBytes` | 64 MiB | 分段大小 |
 | `WithSegmentMaxAge` | 0 | 分段年龄；0 关闭 |
 | `WithSegmentMaxRecords` | 0 | 分段记录数；0 关闭 |
@@ -233,6 +245,7 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 | `WithContentDedup` | 关闭 | 段内内容去重 |
 | `WithIdempotency` | 关闭 | `AppendOnce` 幂等窗口 |
 | `WithBackup` | nil | 异步备份 |
+| `WithBackupVerifyCacheTTL` | 0 | 跨调用校验缓存时长；0 表示每次完整重算 CRC |
 | `WithRetention` | 关闭 | 自动保留 |
 | `WithReadOnly` | false | 只读 |
 | `WithAllowLSNGaps` | false | 有损恢复 |
@@ -264,8 +277,13 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
    段头 + 记录扫描仍能恢复数据与 nextLSN/nextSeq；但“已截断但文件尚未删除”的
    旧段可能重新出现，因为没有任何持久化截断意图可读。常规的
    META+MANIFEST 同时丢失由锚点覆盖，不会触发此边界。
-3. **介质位腐**：坏记录之后若存在自身 CRC 有效的提交标记，恢复返回 `ErrCorrupt`；
-   若损坏位于未确认尾部且其后没有标记，则按撕裂尾截断。`Verify` 可全量校验。
+3. **介质位腐**：默认 `SyncOnRotate(true)` 下，坏记录之后任何自洽提交标记都视为
+   已确认损坏并返回 `ErrCorrupt`（META.nextLSN 只在 Open/轮转/截断/Close 写入，
+   对活动段是陈旧的，不能据此把已 fsync 批次当作撕裂尾）；有持久同步证据
+   （已同步封段摘要/锚点）时同样如此。只有无同步封印证据的显式 NoSync 分段才会把
+   未覆盖标记（包括同一撕裂批次或负载字节中的伪标记）按未确认尾部截断。检查点前缀
+   扫描在尾部链失败时会先重扫前缀；前缀自身损坏返回 `ErrCorrupt`，绝不在检查点处
+   截断已确认尾部。`Verify` 可全量校验。
 4. **META 同扇区**：两个 128 字节槽位于同一文件；同文件另一槽不作为独立原子单元，
    依靠 `META.mirror` 与恢复锚点兜底。
 5. **缺口集合上限**：恢复锚点最多保存 1024 个缺口区间，超出后坍缩为水位并置
@@ -278,7 +296,11 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 8. **控制请求**：`Sync`/`Rotate`/`SetActiveKey`/`Truncate` 无 ctx 参数，队列满时按背压等待。
 9. **KeyIndex**：可选内存索引。完整、未溢出的索引直接按 LSN 列表读取；索引缺失、
    旧格式、检查点前缀或溢出时只扫描/重建**该分段**，不再回退全 WAL 线性扫描。
-   重建成功会原子升级 `.idx`；溢出段按查询目标 Key 做单段扫描。
+   重建成功会原子升级 `.idx`；溢出段按查询目标 Key 做单段扫描。侧车 v2 持久化
+   每段用户记录的稠密偏移表（受 `maxDenseRecords` 限制），精确 Key 命中优先按
+   精确偏移一次位置读取；查询按有界窗口复制 LSN，不会整表复制。缺失或不可用的
+   侧车按分段负缓存，随机读不会重复 `open/stat/decode`；索引重建或侧车重写会清除
+   该缓存。新读取方接受 v1（无稠密偏移/无同步标志）与 v2 侧车。
    `WithIndexCacheBytes` 限制按需索引内存；`KeyIndexRebuilds`/`KeyIndexScans`
    暴露升级与扫描次数。
 10. **临时文件清理**：崩溃遗留的 `.tmp` 会被恢复忽略，并在目录扫描或同一路径的
@@ -306,6 +328,35 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
     由后续 Append 重建；空末尾段 base 过期时用原子整文件替换段头，不再原位重写。
     MANIFEST 已知分段短于段头视为损坏（`ErrCorrupt`），不会写退休水位而误伤更低
     序号的存活分段。恢复发现最高序号已退休时不会把退休段当作活动段。
+17. **封印同步证据**：封段 MANIFEST 记录的 flags 字节与侧车 v2 标志记录“封印时
+    数据已同步”，仅在确实于写元数据前完成 fsync（或默认 `SyncOnRotate(true)` 协议）
+    时置位。以 `WithSyncOnRotate(false)` 打开时，缺少该标记的封段会被重扫：未确认
+    尾部截断、缺口写入锚点并报告，随后 fsync 并重写带标记的侧车/MANIFEST。旧 WAL
+    没有标记仍安全：默认打开保留历史快速信任，NoSync 打开会重扫。
+18. **幽灵封段与空封段证据**：Open 对每个存活封段做 stat。缺失的封段默认返回
+    `ErrMissingSegment`（即使开启自动修复），因为其 LSN 区间曾被持久确认；
+    `WithAllowLSNGaps(true)` 把空洞记录为已接受缺口，摘要保留在存活集合中，读取
+    该区间仍返回 `ErrMissingSegment`，绝不静默返回空；该有损路径同样覆盖 META 与
+    锚点都已丢失、只剩 MANIFEST 的目录（缺失的最后一个封段也被接受）。两条路径都会
+    通过 `ErrorHandler` 上报缺失序号与精确 LSN 区间，并由
+    `Stats.RecoveryMissingSegments` 计数；严格 Open 在返回错误前投递排队的恢复
+    报告。只有 `lastLSN=base-1` 证明为空的封段会被自动接受（不丢记录），
+    kind=5 只有存在性证据，缺失仍严格拒绝。有损打开会保留 nextLSN，避免复用
+    已确认过的 LSN；缺失字节恢复之前，后续未设置 `WithAllowLSNGaps` 的严格打开
+    仍会因持久高水位超前或封段缺失而拒绝。`Close` 会为空活动段写入
+    `lastLSN=base-1` 的封段记录（kind=1）：之后丢失该文件不丢记录。侧车 v2 新增
+    可选稠密偏移段与“封印已同步”标志；读取方同时接受 v1 与 v2，旧版本读取方
+    遇到 v2 会安全地返回 `ErrUnsupported`，不会误读。
+19. **备份校验缓存**：默认 TTL 为 0，`DirBackup` 不会跨 `BackupNow`/保留检查
+    复用校验结果，每次都会完整重读并重算引用分段 CRC——这是检测“大小与修改时间
+    不变的就地损坏”的唯一方式。新上传的副本也只有按目标字节重算 CRC 且与封段
+    摘要一致后才会进入缓存，损坏源不会被快照引用。单次 `BackupNow` 内，目标实现
+    `VerifyBatcher` 时校验与快照阶段共享结果，因此每个引用目标每次调用最多读一次。
+    `WithBackupVerifyCacheTTL(d)` 显式允许跨调用复用，代价是 d 时间窗内的就地
+    损坏可能不被发现；`Stats.BackupVerifyCRCReads`/`BackupVerifyCacheHits`
+    暴露完整读取与复用次数。备份待办改为按到期时间排序的堆与原子计数，封段/唤醒
+    不再 O(N) 重扫；严格 `BackupNow` 对已离开队列的分段要求有效 `.bak` 标记，
+    否则返回 `ErrNotFound`。
 
 ## 测试与基准
 

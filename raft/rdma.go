@@ -1,6 +1,10 @@
 package raft
 
-import "time"
+import (
+	"time"
+
+	"github.com/shibingli/ydx/errs"
+)
 
 // RDMATransportOptions configures the optional RDMA transport. Real RDMA is
 // compiled on Linux/amd64 or Linux/arm64 with the "rdma" build tag; other
@@ -19,10 +23,17 @@ type RDMATransportOptions struct {
 	// the first device with an active port. | Device 选择 RDMA 设备，例如 "mlx5_0"；
 	// 为空时由 ydx/rdma 选择第一个存在活动端口的设备。
 	Device string
-	// SharedSecret enables frame-level HMAC-SHA256 authentication. RDMA provides
-	// reliable delivery, not encryption; use IPsec/MACsec for encryption. | SharedSecret
-	// 启用帧级 HMAC-SHA256 认证。RDMA 提供可靠传输，不提供加密；加密请使用 IPsec/MACsec。
+	// SharedSecret enables frame-level HMAC-SHA256 authentication. It is required
+	// unless AllowInsecure is set; RDMA provides reliable delivery, not encryption,
+	// so use IPsec/MACsec for encryption. | SharedSecret 启用帧级 HMAC-SHA256 认证，
+	// 除非设置 AllowInsecure，否则必须提供；RDMA 提供可靠传输，不提供加密，加密请使用
+	// IPsec/MACsec。
 	SharedSecret []byte
+	// AllowInsecure permits an empty SharedSecret. Use it only on a trusted fabric
+	// or when IPsec/MACsec already authenticates peers outside the transport. |
+	// AllowInsecure 允许空的 SharedSecret。仅在可信网络，或 IPsec/MACsec 已在传输之外
+	// 完成对端认证时使用。
+	AllowInsecure bool
 	// GIDIndex selects a GID table entry when positive. Zero lets ydx/rdma prefer
 	// a routable RoCE v2 GID. | GIDIndex 为正时选择 GID 表项；零表示由 ydx/rdma
 	// 优先选择可路由的 RoCE v2 GID。
@@ -78,6 +89,24 @@ type RDMATransportOptions struct {
 	// 新鲜度与重放拒绝；见 TCPTransportOptions.FrameMaxAge。必须配置 SharedSecret，
 	// 且所有对端都要理解 auth 帧标志。
 	FrameMaxAge time.Duration
+	// DerivePerGroupKeys derives one HKDF-SHA256 HMAC subkey per Raft group and
+	// binds the group ID into the authenticated frame header (wire version 2);
+	// see TCPTransportOptions.DerivePerGroupKeys. It requires SharedSecret and
+	// must be enabled on every peer at once. | DerivePerGroupKeys 为每个 Raft 组
+	// 派生 HKDF-SHA256 HMAC 子密钥，并把组 ID 绑定到被认证的帧头（线格式版本 2）；
+	// 见 TCPTransportOptions.DerivePerGroupKeys。它要求 SharedSecret，且必须所有
+	// 对端同时启用。
+	DerivePerGroupKeys bool
+	// GroupSecrets assigns explicit per-group HMAC keys for true isolation; see
+	// TCPTransportOptions.GroupSecrets. Listed groups use their own secret
+	// directly, unlisted groups fall back to HKDF(SharedSecret) or fail closed,
+	// and GroupSecrets implies the version 2 group-bound wire format. Each secret
+	// must be at least 16 bytes and is copied at construction. | GroupSecrets
+	// 为单个组指定显式 HMAC 密钥以实现真正隔离；见
+	// TCPTransportOptions.GroupSecrets。列出的组直接使用自己的密钥，未列出的组回退到
+	// HKDF(SharedSecret) 或直接拒绝，且 GroupSecrets 隐含版本 2 组绑定线格式。每个
+	// 密钥至少 16 字节，并在构造时复制。
+	GroupSecrets map[GroupID][]byte
 	// BusyPoll is retained for compatibility. ydx/rdma polls completion queues on
 	// the hot path with a bounded spin before yielding. | BusyPoll 为兼容保留。
 	// ydx/rdma 热路径轮询完成队列，并在有限自旋后让出处理器。
@@ -87,6 +116,38 @@ type RDMATransportOptions struct {
 	// UseHandshake 为兼容保留。ydx/rdma 始终通过 TCP 控制连接交换队列对参数，
 	// 负载走 RDMA。
 	UseHandshake bool
+}
+
+// validateRDMAOptions validates transport-independent options before the build
+// or device probe, so authentication policy fails closed on every platform. |
+// validateRDMAOptions 在构建标签或设备探测之前校验与平台无关的选项，使认证策略
+// 在所有平台都直接拒绝。
+func validateRDMAOptions(opts RDMATransportOptions) error {
+	if opts.ListenAddr == "" {
+		return errs.Detail(ErrInvalidConfig, "RDMA ListenAddr is required")
+	}
+	if len(opts.SharedSecret) > 0 && len(opts.SharedSecret) < 16 {
+		return errs.Detail(ErrInvalidConfig, "shared secret must be at least 16 bytes")
+	}
+	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
+		return errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
+	}
+	if opts.FrameMaxAge < 0 {
+		return errs.Detail(ErrInvalidConfig, "FrameMaxAge must not be negative")
+	}
+	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 {
+		return errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret or GroupSecrets")
+	}
+	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
+		return errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
+	}
+	// Validate group secrets on every build, including the stub, so a bad map
+	// fails closed before the platform check. | 在所有构建（含桩）中校验组密钥，
+	// 使错误配置在平台检查前直接失败。
+	if _, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets); err != nil {
+		return err
+	}
+	return nil
 }
 
 // RDMATransport is the concrete RDMA transport. | RDMATransport 是具体 RDMA 传输。

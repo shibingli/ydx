@@ -27,7 +27,13 @@ func (w *WAL) writeParts(f *os.File, parts [][]byte, off int64, total int, syncN
 	// so it also caps the batches the userspace buffer should absorb. |
 	// 只有当复制批次比它替代的写调用更便宜时，缓冲才划算。暂存阈值正好建模了这一
 	// 权衡，因此它同时限制用户态缓冲应吸收的批次大小。
-	batchMax := w.writeBufferBatchMax(len(parts))
+	batchMax := 0
+	if !syncNow && limit > 0 {
+		// The calibration copy is only relevant when buffering can absorb this
+		// batch; SyncAlways and disabled buffering must not pay for it. |
+		// 只有缓冲可能吸收本批次时才需要标定复制成本；SyncAlways 与关闭缓冲不得承担该开销。
+		batchMax = w.writeBufferBatchMax(len(parts))
+	}
 	if !syncNow && limit > 0 && batchMax > 0 && w.readersActive.Load() == 0 && total > 0 &&
 		total <= limit && total <= batchMax {
 		if len(w.writeBuf) > 0 && w.writeBufFile != f {

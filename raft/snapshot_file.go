@@ -8,6 +8,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -99,34 +100,69 @@ func (s *FileStorage) PersistLocalSnapshotMarkerBatch(snap *Snapshot, batch Pers
 	return nil
 }
 
-// writeSnapshotFile atomically writes one snapshot image. | writeSnapshotFile 原子
-// 写入一个快照镜像。
+// writeSnapshotFile atomically writes one snapshot image. Memory, raw staged
+// and already-finalized file-backed sources are supported: a finalized image is
+// decrypted or read through its payload and re-encoded into this storage's
+// canonical image, so a snapshot exported from FileStorage.Load can be
+// persisted by another store. | writeSnapshotFile 原子写入一个快照镜像。支持内存、
+// 原始暂存与已定稿文件镜像三种来源：已定稿镜像通过其负载读取或解密后重新编码为本存储
+// 的规范镜像，因此 FileStorage.Load 导出的快照可由另一个存储持久化。
 func (s *FileStorage) writeSnapshotFile(snap *Snapshot, noSync bool) error {
-	conf := appendConfState(nil, snap.ConfState)
-	if len(conf) > maxConfBytes {
-		return errs.Detail(ErrTooLarge, "snapshot conf state %d bytes", len(conf))
-	}
-	// A received chunked snapshot is staged in a temp file and must be copied
-	// through the normal header/checksum/encryption writer without loading it
-	// into the heap. | 接收的分块快照暂存在临时文件，必须经过正常的头部/校验/加密
-	// 写入器复制，而不能载入堆内存。
-	dataLen := int64(len(snap.Data))
-	var dataSrc io.Reader
-	if snap.file != "" {
+	switch {
+	case snap.file != "" && snap.dataOffset > 0:
+		// A finalized image stores its payload at dataOffset. Open it through the
+		// authenticating payload reader instead of treating it as a raw stream. |
+		// 已定稿镜像的负载从 dataOffset 开始。通过认证负载读取器打开，而不是当作原始
+		// 字节流。
+		payload, err := openSnapshotPayload(snap)
+		if err != nil {
+			return err
+		}
+		if snap.dataSize < 0 {
+			_ = payload.Close()
+			return errs.Detail(ErrStorage, "invalid snapshot length %d | 快照长度非法 %d",
+				snap.dataSize, snap.dataSize)
+		}
+		return s.writeSnapshotStream(snap, payload, snap.dataSize, false, noSync)
+	case snap.file != "":
 		src, err := os.Open(snap.file)
 		if err != nil {
 			return errs.Wrap(err, ErrStorage)
 		}
-		defer src.Close()
-		if snap.dataSize > 0 {
-			dataLen = snap.dataSize
-		} else if info, err := src.Stat(); err == nil {
-			dataLen = info.Size()
-		}
+		dataLen := snap.dataSize
 		if dataLen <= 0 {
-			return errs.Detail(ErrStorage, "empty staged snapshot")
+			if info, statErr := src.Stat(); statErr == nil {
+				dataLen = info.Size()
+			}
 		}
-		dataSrc = src
+		if dataLen < 0 {
+			_ = src.Close()
+			return errs.Detail(ErrStorage, "invalid staged snapshot length %d | 暂存快照长度非法 %d", dataLen, dataLen)
+		}
+		return s.writeSnapshotStream(snap, src, dataLen, true, noSync)
+	default:
+		return s.writeSnapshotStream(snap, io.NopCloser(bytes.NewReader(snap.Data)), int64(len(snap.Data)), false, noSync)
+	}
+}
+
+// writeSnapshotStream writes one image from src with the normal
+// header/checksum/encryption pipeline. rawStaged keeps snap.file pointing at the
+// staged payload and records the final fields for the persistence callback;
+// other sources become the snapshot's file-backed image directly. |
+// writeSnapshotStream 用正常的头部/校验/加密流程从 src 写入一个镜像。rawStaged 保持
+// snap.file 指向暂存负载，并记录供持久化回调使用的最终字段；其它来源直接成为快照的
+// 文件镜像。
+func (s *FileStorage) writeSnapshotStream(snap *Snapshot, dataSrc io.ReadCloser, dataLen int64, rawStaged bool, noSync bool) error {
+	// The source is closed as soon as the payload is copied, before the rename.
+	// Windows opens files without FILE_SHARE_DELETE, so re-encoding a finalized
+	// image over its own path requires the source handle to be gone first; the
+	// deferred close covers early-return error paths. | 负载复制完成后、重命名之前
+	// 立即关闭来源。Windows 打开文件时不带 FILE_SHARE_DELETE，因此把已定稿镜像重新
+	// 编码回自身路径要求先释放来源句柄；延迟关闭用于覆盖提前返回的错误路径。
+	defer dataSrc.Close()
+	conf := appendConfState(nil, snap.ConfState)
+	if len(conf) > maxConfBytes {
+		return errs.Detail(ErrTooLarge, "snapshot conf state %d bytes", len(conf))
 	}
 	// Compute checksums while the payload is written, not in separate full
 	// passes over a potentially large image. CRC-only mode skips the SHA-256
@@ -162,22 +198,28 @@ func (s *FileStorage) writeSnapshotFile(snap *Snapshot, noSync bool) error {
 	var seal *snapshotSealWriter
 	if encrypted {
 		key := s.cipher.activeKey()
+		if key == nil {
+			return errs.Detail(ErrInvalidKey, "snapshot encryption key is unavailable | 快照加密密钥不可用")
+		}
 		salt, err := snapshotSalt()
 		if err != nil {
 			return err
 		}
+		kcv := key.kcv()
 		meta = &snapshotCrypto{
 			cipher:    s.cipher,
 			keyID:     key.id,
 			suite:     key.suite,
 			salt:      salt,
+			kcv:       kcv,
 			chunkSize: s.cipher.chunkSize,
 			index:     snap.Index,
 			term:      snap.Term,
 			dataLen:   dataLen,
 			headerLen: int64(headerLen),
-			prefixHash: snapshotPrefixHash(snap.Index, snap.Term, key.id, key.suite,
-				snapshotChecksumFlag(useSHA), salt, s.cipher.chunkSize, conf),
+			hasKCV:    true,
+			prefixHash: snapshotPrefixHash(snapshotVersionEncrypted, snap.Index, snap.Term, key.id,
+				key.suite, snapshotChecksumFlag(useSHA), salt, s.cipher.chunkSize, kcv, true, conf),
 		}
 		seal, err = newSnapshotSealWriter(tmp, meta)
 		if err != nil {
@@ -191,17 +233,15 @@ func (s *FileStorage) writeSnapshotFile(snap *Snapshot, noSync bool) error {
 		dataHash = sha256.New()
 		writers = append(writers, dataHash)
 	}
-	var written int64
-	var writeErr error
-	if dataSrc != nil {
-		written, writeErr = io.Copy(io.MultiWriter(writers...), dataSrc)
-	} else {
-		var n int
-		n, writeErr = io.MultiWriter(writers...).Write(snap.Data)
-		written = int64(n)
-	}
+	written, writeErr := io.Copy(io.MultiWriter(writers...), dataSrc)
 	if writeErr != nil {
 		return errs.Wrap(writeErr, ErrStorage)
+	}
+	// Release the source before finalizing and renaming (critical on Windows for
+	// in-place re-encoding). | 在定稿与重命名前释放来源（Windows 上就地重新编码时
+	// 尤其关键）。
+	if err := dataSrc.Close(); err != nil {
+		return errs.Wrap(err, ErrStorage)
 	}
 	if written != dataLen {
 		return errs.Detail(ErrStorage, "short snapshot write %d/%d | 快照写入不完整 %d/%d", written, dataLen, written, dataLen)
@@ -219,7 +259,7 @@ func (s *FileStorage) writeSnapshotFile(snap *Snapshot, noSync bool) error {
 	if encrypted {
 		header = encodeEncryptedSnapshotHeader(make([]byte, 0, headerLen), conf,
 			snap.Index, snap.Term, uint64(dataLen), dataCRC.Sum32(), sum, useSHA,
-			meta.keyID, meta.suite, meta.salt, meta.chunkSize)
+			meta.keyID, meta.suite, meta.salt, meta.chunkSize, meta.kcv)
 	} else {
 		header = encodeSnapshotFileHeader(make([]byte, 0, headerLen), conf,
 			snap.Index, snap.Term, uint64(dataLen), dataCRC.Sum32(), sum, useSHA)
@@ -258,7 +298,7 @@ func (s *FileStorage) writeSnapshotFile(snap *Snapshot, noSync bool) error {
 			return errs.Wrap(err, ErrStorage)
 		}
 	}
-	if dataSrc != nil {
+	if rawStaged {
 		// The input was a staged raw payload. Keep snap.file pointing at it for
 		// the apply restore; the event loop publishes the final image fields
 		// after this write is acknowledged. | 输入是暂存的原始负载。保持 snap.file
@@ -269,19 +309,44 @@ func (s *FileStorage) writeSnapshotFile(snap *Snapshot, noSync bool) error {
 		return nil
 	}
 	// Record the backing file so a completed local image can release its heap
-	// payload and later senders can read it on demand. | 记录底层文件，使完成的本地
-	// 镜像可释放堆负载，后续发送方也能按需读取。
+	// payload and later senders can read it on demand. A finalized source is
+	// replaced by this store's re-encoded canonical image. | 记录底层文件，使完成的
+	// 本地镜像可释放堆负载，后续发送方也能按需读取。已定稿来源被本存储重新编码的规范
+	// 镜像替换。
 	snap.file = final
 	snap.dataSize = dataLen
 	snap.dataOffset = int64(headerLen)
 	snap.crypto = meta
+	snap.finalFile = ""
+	snap.finalOffset = 0
+	snap.finalCrypto = nil
 	return nil
 }
 
-// readSnapshotFileWith loads and validates one snapshot image, decrypting a
-// version 3 image when cipher is configured. | readSnapshotFileWith 加载并校验快照
-// 镜像；配置 cipher 时解密版本 3 镜像。
+// readSnapshotFileWith loads and validates one snapshot image, decrypting an
+// encrypted image when cipher is configured. | readSnapshotFileWith 加载并校验快照
+// 镜像；配置 cipher 时解密加密镜像。
 func readSnapshotFileWith(path string, cipher *dataCipher) (*Snapshot, error) {
+	return readSnapshotFile(path, cipher, true)
+}
+
+// readSnapshotMetadataWith validates a snapshot image and returns its file-backed
+// metadata without retaining the payload. The caller must keep the image file
+// and the storage directory lock for as long as it uses the snapshot. |
+// readSnapshotMetadataWith 校验快照镜像并返回文件支持的元数据，不保留负载。使用该
+// 快照期间，调用方必须保持镜像文件与存储目录锁。
+func readSnapshotMetadataWith(path string, cipher *dataCipher) (*Snapshot, error) {
+	return readSnapshotFile(path, cipher, false)
+}
+
+// readSnapshotFile parses one image header, verifies every checksum and
+// authenticates encrypted chunks, optionally retaining the payload. Old v1/v2
+// plaintext and v3 encrypted files remain readable; new files carry a header
+// digest covering index, term, configuration, flags and checksums. |
+// readSnapshotFile 解析一个镜像头部、校验全部校验和并认证加密分块，可选保留负载。
+// 旧 v1/v2 明文与 v3 加密文件仍可读取；新文件带覆盖索引、任期、配置、标志与校验和的
+// 头部摘要。
+func readSnapshotFile(path string, cipher *dataCipher, retain bool) (*Snapshot, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, errs.Wrap(err, ErrStorage)
@@ -299,14 +364,20 @@ func readSnapshotFileWith(path string, cipher *dataCipher) (*Snapshot, error) {
 		return nil, errs.Detail(ErrCorrupt, "bad snapshot magic %s", path)
 	}
 	version := prefix[8]
-	if version != snapshotVersion && version != snapshotVersionCRCOnly &&
-		version != snapshotVersionEncrypted {
+	switch version {
+	case snapshotVersionLegacySHA, snapshotVersionLegacyCRC, snapshotVersion,
+		snapshotVersionEncryptedLegacy, snapshotVersionEncrypted:
+	default:
 		return nil, errs.Detail(ErrCorrupt, "snapshot version %d", version)
 	}
-	if version != snapshotVersionEncrypted && cipher != nil &&
-		cipher.encrypts(EncryptSnapshots) && !cipher.allowPlaintextFiles {
+	encrypted := version == snapshotVersionEncryptedLegacy || version == snapshotVersionEncrypted
+	if !encrypted && cipher != nil && cipher.encrypts(EncryptSnapshots) && !cipher.allowPlaintextFiles {
 		return nil, errs.Detail(ErrInvalidConfig,
 			"plaintext snapshot with snapshot encryption enabled | 启用快照加密时遇到明文快照")
+	}
+	if encrypted && cipher == nil {
+		return nil, errs.Detail(ErrInvalidConfig,
+			"encrypted snapshot requires encryption keys | 加密快照需要加密密钥")
 	}
 	var fixed [20]byte
 	if _, err := io.ReadFull(f, fixed[:]); err != nil {
@@ -332,12 +403,23 @@ func readSnapshotFileWith(path string, cipher *dataCipher) (*Snapshot, error) {
 	}
 	dataLen := binary.LittleEndian.Uint64(tail[:8])
 	wantCRC := binary.LittleEndian.Uint32(tail[8:12])
-	if version == snapshotVersionEncrypted {
-		return readEncryptedSnapshot(path, f, info, conf, confData, confLen, index, term, dataLen, wantCRC, cipher)
-	}
-	hasSHA := version == snapshotVersion
-	trailerLen := int64(32)
-	if version == snapshotVersionCRCOnly {
+	headerHash := sha256.New()
+	headerHash.Write(prefix[:])
+	headerHash.Write(fixed[:])
+	headerHash.Write(confData)
+	headerHash.Write(tail[:])
+	hasSHA := false
+	var wantSum [32]byte
+	var headerLen int64
+	var meta *snapshotCrypto
+	switch version {
+	case snapshotVersionLegacySHA:
+		if _, err := io.ReadFull(f, wantSum[:]); err != nil {
+			return nil, errs.Detail(ErrCorrupt, "short snapshot header %s", path)
+		}
+		hasSHA = true
+		headerLen = int64(9 + 20 + confLen + 12 + 32)
+	case snapshotVersionLegacyCRC, snapshotVersion:
 		var flags [1]byte
 		if _, err := io.ReadFull(f, flags[:]); err != nil {
 			return nil, errs.Detail(ErrCorrupt, "short snapshot flags %s", path)
@@ -346,17 +428,131 @@ func readSnapshotFileWith(path string, cipher *dataCipher) (*Snapshot, error) {
 			return nil, errs.Detail(ErrCorrupt, "snapshot checksum flags %d", flags[0])
 		}
 		hasSHA = flags[0]&snapshotFlagSHA256 != 0
-		trailerLen = 1 + 32
+		if _, err := io.ReadFull(f, wantSum[:]); err != nil {
+			return nil, errs.Detail(ErrCorrupt, "short snapshot header %s", path)
+		}
+		headerLen = int64(9 + 20 + confLen + 12 + 1 + 32)
+		if version == snapshotVersion {
+			var wantDigest [snapshotHeaderDigestSize]byte
+			if _, err := io.ReadFull(f, wantDigest[:]); err != nil {
+				return nil, errs.Detail(ErrCorrupt, "short snapshot header digest %s", path)
+			}
+			headerHash.Write(flags[:])
+			headerHash.Write(wantSum[:])
+			if !bytes.Equal(headerHash.Sum(nil), wantDigest[:]) {
+				return nil, errs.Detail(ErrCorrupt, "snapshot header digest mismatch %s", path)
+			}
+			headerLen += snapshotHeaderDigestSize
+		}
+	case snapshotVersionEncryptedLegacy, snapshotVersionEncrypted:
+		var flags [1]byte
+		if _, err := io.ReadFull(f, flags[:]); err != nil {
+			return nil, errs.Detail(ErrCorrupt, "short snapshot flags %[1]s | 快照标志过短 %[1]s", path)
+		}
+		if flags[0]&^snapshotFlagSHA256 != 0 {
+			return nil, errs.Detail(ErrCorrupt, "snapshot checksum flags %[1]d | 快照校验标志 %[1]d", flags[0])
+		}
+		hasSHA = flags[0]&snapshotFlagSHA256 != 0
+		var enc [4 + 1 + streamSaltSize + 4]byte
+		if _, err := io.ReadFull(f, enc[:]); err != nil {
+			return nil, errs.Detail(ErrCorrupt, "short snapshot encryption header %[1]s | 快照加密头部过短 %[1]s", path)
+		}
+		keyID := binary.LittleEndian.Uint32(enc[0:4])
+		suite := EncryptionSuite(enc[4])
+		if !suite.valid() {
+			return nil, errs.Detail(ErrCorrupt, "snapshot suite %[1]d | 快照套件 %[1]d", enc[4])
+		}
+		var salt [streamSaltSize]byte
+		copy(salt[:], enc[5:21])
+		chunkSize := int(binary.LittleEndian.Uint32(enc[21:25]))
+		if chunkSize <= 0 || chunkSize > maxEncryptionChunkSize {
+			return nil, errs.Detail(ErrCorrupt, "snapshot chunk size %[1]d | 快照分块大小 %[1]d", chunkSize)
+		}
+		if _, err := io.ReadFull(f, wantSum[:]); err != nil {
+			return nil, errs.Detail(ErrCorrupt, "short snapshot SHA-256 %[1]s | 快照 SHA-256 过短 %[1]s", path)
+		}
+		var kcv [snapshotKCVSize]byte
+		headerHash.Write(flags[:])
+		headerHash.Write(enc[:])
+		headerHash.Write(wantSum[:])
+		if version == snapshotVersionEncrypted {
+			if _, err := io.ReadFull(f, kcv[:]); err != nil {
+				return nil, errs.Detail(ErrCorrupt, "short snapshot key check value %[1]s | 快照密钥校验值过短 %[1]s", path)
+			}
+			var wantDigest [snapshotHeaderDigestSize]byte
+			if _, err := io.ReadFull(f, wantDigest[:]); err != nil {
+				return nil, errs.Detail(ErrCorrupt, "short snapshot header digest %[1]s | 快照头部摘要过短 %[1]s", path)
+			}
+			headerHash.Write(kcv[:])
+			if !bytes.Equal(headerHash.Sum(nil), wantDigest[:]) {
+				return nil, errs.Detail(ErrCorrupt, "snapshot header digest mismatch %[1]s | 快照头部摘要不匹配 %[1]s", path)
+			}
+			headerLen = int64(encryptedSnapshotHeaderSize(confLen))
+		} else {
+			headerLen = int64(encryptedSnapshotLegacyHeaderSize(confLen))
+		}
+		if pos, err := f.Seek(0, io.SeekCurrent); err != nil || pos != headerLen {
+			return nil, errs.Detail(ErrCorrupt, "snapshot header position %d, want %d | 快照头部位置 %d，期望 %d",
+				pos, headerLen, pos, headerLen)
+		}
+		hasKCV := version == snapshotVersionEncrypted
+		meta = &snapshotCrypto{
+			cipher:     cipher,
+			keyID:      keyID,
+			suite:      suite,
+			salt:       salt,
+			kcv:        kcv,
+			chunkSize:  chunkSize,
+			index:      index,
+			term:       term,
+			dataLen:    int64(dataLen),
+			headerLen:  headerLen,
+			hasKCV:     hasKCV,
+			prefixHash: snapshotPrefixHash(version, index, term, keyID, suite, flags[0], salt, chunkSize, kcv, hasKCV, confData),
+		}
 	}
-	var wantSum [32]byte
-	if _, err := io.ReadFull(f, wantSum[:]); err != nil {
-		return nil, errs.Detail(ErrCorrupt, "short snapshot header %s", path)
+	if index == 0 || term == 0 {
+		return nil, errs.Detail(ErrCorrupt, "snapshot index=%d term=%d", index, term)
 	}
-	headerLen := int64(9+20+confLen+12) + trailerLen
+	if encrypted {
+		if err := validateEncryptedSnapshotSize(info.Size(), meta); err != nil {
+			return nil, err
+		}
+		if !retain {
+			gotCRC, sum, err := verifyEncryptedSnapshotPayload(f, info.Size(), meta, hasSHA)
+			if err != nil {
+				return nil, err
+			}
+			if gotCRC != wantCRC {
+				return nil, errs.Detail(ErrCorrupt, "snapshot CRC mismatch %[1]s | 快照 CRC 不匹配 %[1]s", path)
+			}
+			if hasSHA && !bytes.Equal(sum, wantSum[:]) {
+				return nil, errs.Detail(ErrCorrupt, "snapshot SHA-256 mismatch %[1]s | 快照 SHA-256 不匹配 %[1]s", path)
+			}
+			return &Snapshot{Index: index, Term: term, ConfState: conf, file: path,
+				dataSize: int64(dataLen), dataOffset: headerLen, crypto: meta}, nil
+		}
+		payload, err := readSnapshotPayloadWhole(f, meta)
+		if err != nil {
+			return nil, err
+		}
+		if crc32.Checksum(payload, castagnoli) != wantCRC {
+			return nil, errs.Detail(ErrCorrupt, "snapshot CRC mismatch %[1]s | 快照 CRC 不匹配 %[1]s", path)
+		}
+		if hasSHA {
+			sum := sha256.Sum256(payload)
+			if !bytes.Equal(sum[:], wantSum[:]) {
+				return nil, errs.Detail(ErrCorrupt, "snapshot SHA-256 mismatch %[1]s | 快照 SHA-256 不匹配 %[1]s", path)
+			}
+		}
+		return &Snapshot{Index: index, Term: term, ConfState: conf, Data: payload, crypto: meta}, nil
+	}
 	if headerLen > info.Size() || dataLen != uint64(info.Size()-headerLen) {
 		return nil, errs.Detail(ErrCorrupt, "snapshot data length %d", dataLen)
 	}
-	payload := make([]byte, int(dataLen))
+	if dataLen > uint64(math.MaxInt) {
+		return nil, errs.Detail(ErrCorrupt, "snapshot data length %d", dataLen)
+	}
 	gotCRC := crc32.New(castagnoli)
 	writers := []io.Writer{gotCRC}
 	var gotHash hash.Hash
@@ -364,6 +560,21 @@ func readSnapshotFileWith(path string, cipher *dataCipher) (*Snapshot, error) {
 		gotHash = sha256.New()
 		writers = append(writers, gotHash)
 	}
+	if !retain {
+		n, err := io.CopyN(io.MultiWriter(writers...), f, int64(dataLen))
+		if err != nil || n != int64(dataLen) {
+			return nil, errs.Detail(ErrCorrupt, "short snapshot payload %s", path)
+		}
+		if gotCRC.Sum32() != wantCRC {
+			return nil, errs.Detail(ErrCorrupt, "snapshot CRC mismatch %s", path)
+		}
+		if hasSHA && !bytes.Equal(gotHash.Sum(nil), wantSum[:]) {
+			return nil, errs.Detail(ErrCorrupt, "snapshot SHA-256 mismatch %s", path)
+		}
+		return &Snapshot{Index: index, Term: term, ConfState: conf, file: path,
+			dataSize: int64(dataLen), dataOffset: headerLen}, nil
+	}
+	payload := make([]byte, int(dataLen))
 	if _, err := io.ReadFull(io.TeeReader(f, io.MultiWriter(writers...)), payload); err != nil {
 		return nil, errs.Detail(ErrCorrupt, "short snapshot payload %s", path)
 	}
@@ -372,9 +583,6 @@ func readSnapshotFileWith(path string, cipher *dataCipher) (*Snapshot, error) {
 	}
 	if hasSHA && !bytes.Equal(gotHash.Sum(nil), wantSum[:]) {
 		return nil, errs.Detail(ErrCorrupt, "snapshot SHA-256 mismatch %s", path)
-	}
-	if index == 0 || term == 0 {
-		return nil, errs.Detail(ErrCorrupt, "snapshot index=%d term=%d", index, term)
 	}
 	return &Snapshot{Index: index, Term: term, ConfState: conf, Data: payload}, nil
 }

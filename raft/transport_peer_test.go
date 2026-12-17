@@ -209,16 +209,28 @@ func (nopConn) Close() error { return nil }
 // TestStreamTransportMaxConns verifies the configurable connection cap. |
 // TestStreamTransportMaxConns 验证可配置的连接上限。
 func TestStreamTransportMaxConns(t *testing.T) {
-	t1 := &streamTransport{maxConns: 2, conns: make(map[io.ReadWriteCloser]struct{})}
-	if !t1.track(&nopConn{id: 1}) || !t1.track(&nopConn{id: 2}) {
-		t.Fatal("track rejected a connection before the cap")
+	t1 := &streamTransport{maxConns: 2, conns: make(map[io.ReadWriteCloser]bool)}
+	inbound := &nopConn{id: 1}
+	outbound := &nopConn{id: 2}
+	if !t1.track(inbound, true) || !t1.track(outbound, false) {
+		t.Fatal("track rejected one connection in each direction")
 	}
-	if t1.track(&nopConn{id: 3}) {
-		t.Fatal("track accepted a connection past the cap")
+	// Each direction has its own half of the cap, so an inbound-flooding peer
+	// cannot starve outbound reconnects. | 每个方向各占一半名额，入站洪泛无法饿死
+	// 出站重连。
+	if t1.track(&nopConn{id: 3}, true) {
+		t.Fatal("track accepted an inbound connection past its half")
 	}
-	unlimited := &streamTransport{maxConns: 0, conns: make(map[io.ReadWriteCloser]struct{})}
+	if t1.track(&nopConn{id: 3}, false) {
+		t.Fatal("track accepted an outbound connection past its half")
+	}
+	t1.untrack(inbound)
+	if !t1.track(&nopConn{id: 4}, true) {
+		t.Fatal("track did not release the inbound slot")
+	}
+	unlimited := &streamTransport{maxConns: 0, conns: make(map[io.ReadWriteCloser]bool)}
 	for i := 0; i < 64; i++ {
-		if !unlimited.track(&nopConn{id: i}) {
+		if !unlimited.track(&nopConn{id: i}, i%2 == 0) {
 			t.Fatalf("unlimited transport rejected connection %d", i)
 		}
 	}

@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"container/heap"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -32,6 +33,7 @@ type backupItem struct {
 	nextTry  time.Time
 	seg      *segment
 	attempts int
+	gen      uint64
 	state    backupState
 	// deleted is set when Truncate retires the segment before upload. A worker
 	// that already took the item checks it before opening or uploading. |
@@ -52,8 +54,11 @@ func (w *WAL) enqueueBackup(seg *segment) {
 		w.backupMu.Unlock()
 		return
 	}
-	w.backupItems[seg.seq] = &backupItem{seg: seg}
-	pending := w.backupPendingLocked()
+	item := &backupItem{seg: seg}
+	w.backupItems[seg.seq] = item
+	w.backupPendingN++
+	w.scheduleBackupLocked(item)
+	pending := w.backupPendingN
 	warn := w.opts.backupMaxPending > 0 && pending > w.opts.backupMaxPending && !w.backupWarned
 	if warn {
 		w.backupWarned = true
@@ -67,16 +72,11 @@ func (w *WAL) enqueueBackup(seg *segment) {
 	w.notifyBackup()
 }
 
-// backupPendingLocked counts pending/running items; the caller holds backupMu. |
-// backupPendingLocked 统计待办/运行中的条目；调用方持有 backupMu。
+// backupPendingLocked counts pending/running items in O(1); the caller holds
+// backupMu. | backupPendingLocked 以 O(1) 统计待办/运行中的条目；调用方持有
+// backupMu。
 func (w *WAL) backupPendingLocked() int {
-	n := 0
-	for _, item := range w.backupItems {
-		if item.state == backupPending || item.state == backupRunning {
-			n++
-		}
-	}
-	return n
+	return w.backupPendingN
 }
 
 // startBackupReconciliation enqueues every sealed segment; workers skip ones
@@ -129,7 +129,7 @@ func (w *WAL) backupLoop() {
 		case err == nil:
 			w.finishBackup(item, backupDone, nil)
 		case errors.Is(err, errBackupDeleted):
-			w.finishBackup(item, backupDeleted, nil)
+			w.finishBackupDeleted(item)
 		default:
 			w.counters.backupFailed.Add(1)
 			// Schedule a retry without blocking this worker or reporting the
@@ -142,35 +142,30 @@ func (w *WAL) backupLoop() {
 }
 
 // takeBackup removes one eligible pending item and returns the current wake
-// channel when the queue is empty. | takeBackup 取出一个可执行的待办条目；队列为空时
-// 返回当前唤醒通道。
+// channel when the queue is empty. The heap keeps this O(log n) instead of
+// rescanning every tracked segment on each seal. | takeBackup 取出一个可执行的
+// 待办条目；队列为空时返回当前唤醒通道。堆使该操作保持 O(log n)，无需在每次
+// 封段时重扫全部跟踪条目。
 func (w *WAL) takeBackup() (*backupItem, chan struct{}, time.Time) {
 	w.backupMu.Lock()
 	defer w.backupMu.Unlock()
 	now := time.Now()
-	var best *backupItem
-	var nextTry time.Time
-	for _, item := range w.backupItems {
-		if item.state != backupPending {
+	for w.backupQ.Len() > 0 {
+		e := heap.Pop(&w.backupQ).(backupQueueEntry)
+		item := e.item
+		if item.state != backupPending || item.gen != e.gen {
 			continue
 		}
 		if item.nextTry.After(now) {
-			if nextTry.IsZero() || item.nextTry.Before(nextTry) {
-				nextTry = item.nextTry
-			}
-			continue
+			w.scheduleBackupLocked(item)
+			return nil, w.backupCh, item.nextTry
 		}
-		if best == nil || item.seg.seq < best.seg.seq {
-			best = item
-		}
+		item.state = backupRunning
+		item.attempts++
+		item.seg.retain()
+		return item, nil, time.Time{}
 	}
-	if best == nil {
-		return nil, w.backupCh, nextTry
-	}
-	best.state = backupRunning
-	best.attempts++
-	best.seg.retain()
-	return best, nil, time.Time{}
+	return nil, w.backupCh, time.Time{}
 }
 
 // backoffFor returns an exponential retry delay. | backoffFor 返回指数退避延迟。
@@ -271,22 +266,25 @@ func (w *WAL) finishBackup(item *backupItem, state backupState, cause error) {
 	item.state = state
 	if state == backupPending {
 		item.nextTry = time.Now().Add(backoffFor(item))
+		w.scheduleBackupLocked(item)
 	} else {
-		// Done/deleted items need no durable in-memory record; the .bak marker
-		// is the durable evidence. Keeping every historical item would pin
-		// segments and make takeBackup O(total segments). | 完成/已删除条目无需
-		// 常驻内存；.bak 标记是持久证据。保留全部历史条目会钉住分段并使
-		// takeBackup 退化为 O(总段数)。
-		delete(w.backupItems, item.seg.seq)
+		// Done items need no durable in-memory record; the .bak marker is the
+		// durable evidence. Keeping every historical item would pin segments
+		// and grow the queue without bound. | 完成条目无需常驻内存；.bak 标记是
+		// 持久证据。保留全部历史条目会钉住分段并使队列无限增长。
+		if cur, ok := w.backupItems[item.seg.seq]; ok && cur == item {
+			delete(w.backupItems, item.seg.seq)
+			if w.backupPendingN > 0 {
+				w.backupPendingN--
+			}
+		}
 	}
-	if w.opts.backupMaxPending > 0 && w.backupPendingLocked() <= w.opts.backupMaxPending {
+	if w.opts.backupMaxPending > 0 && w.backupPendingN <= w.opts.backupMaxPending {
 		w.backupWarned = false
 	}
 	w.backupMu.Unlock()
 	if state == backupDone {
 		w.counters.backupDone.Add(1)
-	}
-	if state == backupDone {
 		// Drop page cache before retention can delete the segment. | 在保留策略
 		// 可能删除分段前回收页缓存。
 		w.maybeFadvise(item.seg)
@@ -301,6 +299,27 @@ func (w *WAL) finishBackup(item *backupItem, state backupState, cause error) {
 	}
 }
 
+// finishBackupDeleted retires an in-flight item whose segment was truncated.
+// Pending items are removed synchronously by markBackupDeleted, so this only
+// handles a running upload that observed the deletion flag. |
+// finishBackupDeleted 结束一个分段已被截断的在途条目。待办条目由
+// markBackupDeleted 同步移除，因此这里只处理观察到删除标志的运行中上传。
+func (w *WAL) finishBackupDeleted(item *backupItem) {
+	w.backupMu.Lock()
+	if cur, ok := w.backupItems[item.seg.seq]; ok && cur == item {
+		delete(w.backupItems, item.seg.seq)
+		if w.backupPendingN > 0 {
+			w.backupPendingN--
+		}
+	}
+	if w.opts.backupMaxPending > 0 && w.backupPendingN <= w.opts.backupMaxPending {
+		w.backupWarned = false
+	}
+	w.backupMu.Unlock()
+	item.seg.release(w)
+	w.notifyBackup()
+}
+
 // markBackupDeleted marks an item as deleted by truncation. Pending items are
 // removed from the queue immediately; a running item keeps its in-flight
 // reference and observes the flag before its next upload step. | markBackupDeleted
@@ -311,11 +330,17 @@ func (w *WAL) markBackupDeleted(seq uint64) {
 	if item, ok := w.backupItems[seq]; ok {
 		item.deleted.Store(true)
 		if item.state == backupPending {
+			// The heap entry becomes stale because its state is no longer
+			// pending; no map rescan is needed. | 该堆条目因状态不再是 pending 而
+			// 失效；无需重扫映射。
 			item.state = backupDeleted
 			delete(w.backupItems, seq)
+			if w.backupPendingN > 0 {
+				w.backupPendingN--
+			}
 		}
 	}
-	if w.opts.backupMaxPending > 0 && w.backupPendingLocked() <= w.opts.backupMaxPending {
+	if w.opts.backupMaxPending > 0 && w.backupPendingN <= w.opts.backupMaxPending {
 		w.backupWarned = false
 	}
 	w.backupMu.Unlock()
@@ -362,7 +387,7 @@ func (w *WAL) FlushBackups(ctx context.Context) error {
 		}
 	}
 	w.backupMu.Unlock()
-	return w.waitBackups(ctx, seqs, false)
+	return w.waitBackups(ctx, seqs, nil)
 }
 
 // BackupNow rotates the active segment, waits for every referenced segment,
@@ -384,6 +409,18 @@ func (w *WAL) BackupNow(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Capture and publication are one ordered operation; concurrent calls must
+	// not let an older capture overwrite a newer BACKUP.snap. | 捕获与发布是一次有序
+	// 操作；并发调用不得让较旧捕获覆盖较新的 BACKUP.snap。
+	w.backupNowMu.Lock()
+	defer w.backupNowMu.Unlock()
+	// Share verifications between the upload/verify/snapshot phases of this one
+	// BackupNow. The default has no cross-call trust. | 在本次 BackupNow 的上传/
+	// 校验/快照阶段共享校验结果。默认不跨调用信任。
+	if vb, ok := w.opts.backup.(VerifyBatcher); ok {
+		vb.BeginVerifyBatch()
+		defer vb.EndVerifyBatch()
+	}
 	if err := w.Rotate(); err != nil {
 		return err
 	}
@@ -398,7 +435,7 @@ func (w *WAL) BackupNow(ctx context.Context) error {
 	if set == nil {
 		return errs.Detail(ErrBackup, "no backup set was captured | 未捕获到备份集")
 	}
-	if err := w.waitBackups(ctx, backupSetSeqs(set), true); err != nil {
+	if err := w.waitBackups(ctx, backupSetSeqs(set), set); err != nil {
 		return err
 	}
 	if err := w.verifyBackupSet(ctx, set); err != nil {
@@ -457,37 +494,53 @@ func safeSnapshotBackup(ctx context.Context, b SnapshotBackup, set BackupSet) (e
 	return b.BackupSnapshot(ctx, set)
 }
 
-// waitBackups waits for the given sequences to reach a terminal state. | waitBackups
-// 等待给定序号进入终态。
-func (w *WAL) waitBackups(ctx context.Context, seqs []uint64, strict bool) error {
+// waitBackups waits for the given sequences to reach a terminal state. In
+// strict mode (set non-nil, used by BackupNow) a sequence that left the queue
+// must still have a valid .bak marker; otherwise the referenced segment can no
+// longer be proven backed up and ErrNotFound is returned. Non-strict
+// FlushBackups ignores segments retired while it waited. |
+// waitBackups 等待给定序号进入终态。严格模式（set 非 nil，用于 BackupNow）下，
+// 已离开队列的序号仍必须有有效 .bak 标记；否则被引用分段无法证明已备份，返回
+// ErrNotFound。非严格的 FlushBackups 忽略等待期间被退休的分段。
+func (w *WAL) waitBackups(ctx context.Context, seqs []uint64, set *BackupSet) error {
 	if len(seqs) == 0 {
 		return nil
 	}
+	strict := set != nil
+	bySeq := make(map[uint64]SegmentMeta, len(seqs))
+	if strict {
+		for _, m := range set.Segments {
+			bySeq[m.Seq] = m
+		}
+	}
+	targetID := backupTargetID(w.backupTarget)
 	for {
 		w.backupMu.Lock()
-		done := true
-		deleted := false
+		allTerminal := true
+		var verify []uint64
 		for _, seq := range seqs {
 			item, ok := w.backupItems[seq]
-			if !ok || item.state == backupDone {
+			if !ok || item.state == backupDone || item.state == backupDeleted {
+				verify = append(verify, seq)
 				continue
 			}
-			if item.state == backupDeleted {
-				deleted = true
-				continue
-			}
-			done = false
+			allTerminal = false
 			break
-		}
-		if done {
-			w.backupMu.Unlock()
-			if strict && deleted {
-				return ErrNotFound
-			}
-			return nil
 		}
 		ch := w.backupCh
 		w.backupMu.Unlock()
+		if allTerminal {
+			if !strict {
+				return nil
+			}
+			for _, seq := range verify {
+				m, ok := bySeq[seq]
+				if !ok || !validBackupMarker(backupPath(w.dir, seq), targetID, m) {
+					return ErrNotFound
+				}
+			}
+			return nil
+		}
 		select {
 		case <-ch:
 		case <-ctx.Done():
@@ -585,6 +638,152 @@ type dirBackup struct {
 	// BACKUP.snap 发布；并发 BackupNow 共用固定的 BACKUP.snap.tmp 路径，未加锁
 	// 的写入可能混合两份快照并发布损坏的提交点。
 	snapshotMu sync.Mutex
+	// verified caches successful CRC checks keyed by segment sequence for an
+	// explicitly configured TTL. The default TTL is zero: cross-call trust is
+	// off, because only a full re-read detects in-place corruption that keeps
+	// size and modification time. | verified 按分段序号缓存成功的 CRC 校验，仅供
+	// 显式配置的 TTL 使用。默认 TTL 为零：跨调用信任关闭，因为只有完整重读才能
+	// 检测保持大小与修改时间的就地损坏。
+	verifiedMu sync.Mutex
+	verified   map[uint64]verifiedTarget
+	cacheTTL   atomic.Int64
+	// batchMu/batchN/batchCache share verification results only within one
+	// BackupNow verify+snapshot operation. | batchMu/batchN/batchCache 只在单次
+	// BackupNow 的校验+快照操作内共享校验结果。
+	batchMu    sync.Mutex
+	batchCache map[uint64]verifiedTarget
+	batchN     int
+	// crcChecks counts full target CRC computations and cacheHits counts reused
+	// verifications for observability and tests. | crcChecks 统计目标 CRC 全量
+	// 计算次数，cacheHits 统计复用的校验次数，用于观测与测试。
+	crcChecks atomic.Int64
+	cacheHits atomic.Int64
+}
+
+// verifiedTarget is one cached verification result. | verifiedTarget 是一条缓存
+// 的校验结果。
+type verifiedTarget struct {
+	modTime time.Time
+	checked time.Time
+	size    int64
+	crc     uint32
+}
+
+// backupVerifiedMax bounds the cross-call verified cache; exceeding it prunes
+// expired entries and then clears the map. | backupVerifiedMax 限制跨调用校验
+// 缓存；超出时先清理过期条目，仍超出则清空。
+const backupVerifiedMax = 8192
+
+// setCacheTTL configures cross-call verification trust. Zero disables it and
+// clears any previously cached results. | setCacheTTL 配置跨调用校验信任。零值
+// 关闭并清空此前缓存的结果。
+func (b *dirBackup) setCacheTTL(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	b.cacheTTL.Store(int64(d))
+	if d == 0 {
+		b.verifiedMu.Lock()
+		b.verified = nil
+		b.verifiedMu.Unlock()
+	}
+}
+
+// BeginVerifyBatch starts one operation-scoped verification cache. |
+// BeginVerifyBatch 启动一个操作级校验缓存。
+func (b *dirBackup) BeginVerifyBatch() {
+	b.batchMu.Lock()
+	if b.batchN == 0 {
+		b.batchCache = make(map[uint64]verifiedTarget)
+	}
+	b.batchN++
+	b.batchMu.Unlock()
+}
+
+// EndVerifyBatch releases one operation-scoped verification cache. |
+// EndVerifyBatch 释放一个操作级校验缓存。
+func (b *dirBackup) EndVerifyBatch() {
+	b.batchMu.Lock()
+	if b.batchN > 0 {
+		b.batchN--
+	}
+	if b.batchN == 0 {
+		b.batchCache = nil
+	}
+	b.batchMu.Unlock()
+}
+
+// VerifyStats reports full CRC scans and reused verifications. | VerifyStats
+// 报告完整 CRC 扫描与复用校验次数。
+func (b *dirBackup) VerifyStats() (crcReads, cacheHits uint64) {
+	return uint64(b.crcChecks.Load()), uint64(b.cacheHits.Load())
+}
+
+// cachedVerified reports whether seq was verified for exactly this size, CRC,
+// and modification time. The operation-scoped batch cache is always consulted;
+// the cross-call cache only while a positive TTL is configured. |
+// cachedVerified 返回 seq 是否以完全相同的大小、CRC 与修改时间通过校验。操作级
+// 批次缓存总会查询；跨调用缓存仅在配置了正 TTL 时查询。
+func (b *dirBackup) cachedVerified(seq uint64, size int64, crc uint32, info os.FileInfo) bool {
+	if info == nil || info.Size() != size {
+		return false
+	}
+	b.batchMu.Lock()
+	e, ok := b.batchCache[seq]
+	b.batchMu.Unlock()
+	if ok && e.size == size && e.crc == crc && e.modTime.Equal(info.ModTime()) {
+		b.cacheHits.Add(1)
+		return true
+	}
+	ttl := time.Duration(b.cacheTTL.Load())
+	if ttl <= 0 {
+		return false
+	}
+	b.verifiedMu.Lock()
+	e, ok = b.verified[seq]
+	b.verifiedMu.Unlock()
+	if ok && e.size == size && e.crc == crc && e.modTime.Equal(info.ModTime()) &&
+		time.Since(e.checked) < ttl {
+		b.cacheHits.Add(1)
+		return true
+	}
+	return false
+}
+
+// recordVerified caches one successful verification. The operation-scoped cache
+// always receives it; the cross-call cache only while a positive TTL is set. |
+// recordVerified 缓存一次成功的校验。操作级缓存总会记录；跨调用缓存仅在设置了
+// 正 TTL 时记录。
+func (b *dirBackup) recordVerified(seq uint64, size int64, crc uint32, info os.FileInfo) {
+	if info == nil {
+		return
+	}
+	entry := verifiedTarget{size: size, crc: crc, modTime: info.ModTime(), checked: time.Now()}
+	b.batchMu.Lock()
+	if b.batchN > 0 {
+		b.batchCache[seq] = entry
+	}
+	b.batchMu.Unlock()
+	ttl := time.Duration(b.cacheTTL.Load())
+	if ttl <= 0 {
+		return
+	}
+	b.verifiedMu.Lock()
+	if b.verified == nil {
+		b.verified = make(map[uint64]verifiedTarget)
+	}
+	if len(b.verified) >= backupVerifiedMax {
+		for k, e := range b.verified {
+			if time.Since(e.checked) >= ttl {
+				delete(b.verified, k)
+			}
+		}
+		if len(b.verified) >= backupVerifiedMax {
+			b.verified = make(map[uint64]verifiedTarget)
+		}
+	}
+	b.verified[seq] = entry
+	b.verifiedMu.Unlock()
 }
 
 // DirBackup returns a local-directory backup implementation. | DirBackup 返回本地目录备份实现。
@@ -608,17 +807,48 @@ func (b *dirBackup) Backup(ctx context.Context, bundle SegmentBundle) error {
 	copyNeeded := true
 	if info, err := os.Stat(walPath); err == nil && uint64(info.Size()) == bundle.Meta.Bytes {
 		// A same-size destination is only trustworthy when its CRC matches the
-		// source summary; otherwise retention could delete the only good copy. |
-		// 只有 CRC 与源摘要一致时才能信任同尺寸目标；否则保留策略可能删掉唯一
-		// 的好副本。
-		if crc, err := segmentFileCRC(ctx, walPath); err == nil && crc == bundle.Meta.SegmentCRC {
+		// source summary; otherwise retention could delete the only good copy.
+		// A recently verified target with the same size and modification time is
+		// reused without re-reading it. | 只有 CRC 与源摘要一致时才能信任同尺寸
+		// 目标；否则保留策略可能删掉唯一的好副本。近期校验过且大小、修改时间
+		// 相同的目标直接复用，不重复读取。
+		if b.cachedVerified(bundle.Meta.Seq, int64(bundle.Meta.Bytes), bundle.Meta.SegmentCRC, info) {
 			copyNeeded = false
+		} else {
+			b.crcChecks.Add(1)
+			if crc, err := segmentFileCRC(ctx, walPath); err == nil && crc == bundle.Meta.SegmentCRC {
+				b.recordVerified(bundle.Meta.Seq, int64(bundle.Meta.Bytes), crc, info)
+				copyNeeded = false
+			}
 		}
 	}
 	if copyNeeded {
 		if err := copyBackupFile(ctx, walPath, bundle.Data); err != nil {
 			return errs.WrapDetail(err, ErrBackup, "copy wal %d | 复制 wal %d 失败", bundle.Meta.Seq, bundle.Meta.Seq)
 		}
+		// A copied target is only trusted after its bytes are CRC-verified
+		// against the sealed summary. Recording the expected CRC without reading
+		// the copy would let a corrupted source publish a non-restore-complete
+		// BACKUP.snap when the snapshot phase reuses the batch cache. |
+		// 复制后的目标只有在字节 CRC 与封段摘要一致时才可信。未读取副本就记录期望
+		// CRC，会让损坏的源在快照阶段复用批次缓存时发布不可完整恢复的 BACKUP.snap。
+		info, statErr := os.Stat(walPath)
+		if statErr != nil {
+			return errs.WrapDetail(statErr, ErrBackup, "stat copied wal %d | 检查复制后的 wal %d 失败", bundle.Meta.Seq, bundle.Meta.Seq)
+		}
+		if uint64(info.Size()) != bundle.Meta.Bytes {
+			return errs.Detail(ErrBackup, "copied segment %[1]d has %[2]d bytes, want %[3]d | 复制后的分段 %[1]d 为 %[2]d 字节，期望 %[3]d",
+				bundle.Meta.Seq, info.Size(), bundle.Meta.Bytes)
+		}
+		b.crcChecks.Add(1)
+		crc, err := segmentFileCRC(ctx, walPath)
+		if err != nil {
+			return errs.WrapDetail(err, ErrBackup, "checksum copied wal %d | 校验复制后的 wal %d 失败", bundle.Meta.Seq, bundle.Meta.Seq)
+		}
+		if crc != bundle.Meta.SegmentCRC {
+			return errs.Detail(ErrBackup, "copied segment %[1]d CRC mismatch: source bytes disagree with its sealed summary | 复制后的分段 %[1]d CRC 不匹配：源字节与封段摘要不一致", bundle.Meta.Seq)
+		}
+		b.recordVerified(bundle.Meta.Seq, int64(bundle.Meta.Bytes), crc, info)
 	}
 	if bundle.Index != nil {
 		idxPath := filepath.Join(b.dir, fmt.Sprintf(indexNameFormat, bundle.Meta.Seq))
@@ -656,12 +886,16 @@ func (b *dirBackup) BackupSnapshot(ctx context.Context, set BackupSet) error {
 			return errs.Detail(ErrBackup, "backup segment %[1]d size %[2]d, want %[3]d | 备份分段 %[1]d 大小 %[2]d，期望 %[3]d",
 				m.Seq, info.Size(), m.Bytes)
 		}
-		crc, err := segmentFileCRC(ctx, path)
-		if err != nil {
-			return errs.WrapDetail(err, ErrBackup, "checksum backup segment %d | 校验备份分段 %d 失败", m.Seq, m.Seq)
-		}
-		if crc != m.SegmentCRC {
-			return errs.Detail(ErrBackup, "backup segment %[1]d CRC mismatch | 备份分段 %[1]d CRC 不匹配", m.Seq)
+		if !b.cachedVerified(m.Seq, int64(m.Bytes), m.SegmentCRC, info) {
+			b.crcChecks.Add(1)
+			crc, err := segmentFileCRC(ctx, path)
+			if err != nil {
+				return errs.WrapDetail(err, ErrBackup, "checksum backup segment %d | 校验备份分段 %d 失败", m.Seq, m.Seq)
+			}
+			if crc != m.SegmentCRC {
+				return errs.Detail(ErrBackup, "backup segment %[1]d CRC mismatch | 备份分段 %[1]d CRC 不匹配", m.Seq)
+			}
+			b.recordVerified(m.Seq, int64(m.Bytes), crc, info)
 		}
 		if m.IdxCRC != 0 {
 			idxPath := filepath.Join(b.dir, fmt.Sprintf(indexNameFormat, m.Seq))
@@ -688,13 +922,28 @@ func (b *dirBackup) Verify(ctx context.Context, meta SegmentMeta) error {
 		return errs.Detail(ErrBackup, "backup %[1]s size %[2]d, want %[3]d | 备份 %[1]s 大小 %[2]d，期望 %[3]d",
 			path, info.Size(), meta.Bytes)
 	}
+	if b.cachedVerified(meta.Seq, int64(meta.Bytes), meta.SegmentCRC, info) {
+		// The cheap header identity check still runs on a cache hit. | 命中缓存
+		// 时仍执行廉价的段头身份校验。
+		h, _, err := readSegmentHeaderFile(path)
+		if err != nil {
+			return errs.Wrap(err, ErrBackup)
+		}
+		if h.seq != meta.Seq || h.baseLSN != meta.BaseLSN ||
+			(meta.WalID != ([16]byte{}) && h.walID != meta.WalID) {
+			return errs.Detail(ErrBackup, "backup %s header mismatch | 备份 %s 段头不匹配", path, path)
+		}
+		return nil
+	}
 	h, _, err := readSegmentHeaderFile(path)
 	if err != nil {
 		return errs.Wrap(err, ErrBackup)
 	}
-	if h.seq != meta.Seq || h.walID != meta.WalID {
+	if h.seq != meta.Seq || h.baseLSN != meta.BaseLSN ||
+		(meta.WalID != ([16]byte{}) && h.walID != meta.WalID) {
 		return errs.Detail(ErrBackup, "backup %s header mismatch | 备份 %s 段头不匹配", path, path)
 	}
+	b.crcChecks.Add(1)
 	crc, err := segmentFileCRC(ctx, path)
 	if err != nil {
 		return errs.WrapDetail(err, ErrBackup, "checksum backup %s | 校验备份 %s 失败", path, path)
@@ -702,6 +951,7 @@ func (b *dirBackup) Verify(ctx context.Context, meta SegmentMeta) error {
 	if crc != meta.SegmentCRC {
 		return errs.Detail(ErrBackup, "backup %[1]s CRC mismatch | 备份 %[1]s CRC 不匹配", path)
 	}
+	b.recordVerified(meta.Seq, int64(meta.Bytes), crc, info)
 	return nil
 }
 

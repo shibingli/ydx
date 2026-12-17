@@ -2,6 +2,7 @@ package wal
 
 import (
 	"os"
+	"reflect"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
@@ -91,6 +92,7 @@ type options struct {
 	backupWorkers          int
 	backupMaxPending       int
 	backupVerifyTimeout    time.Duration
+	backupVerifyCacheTTL   time.Duration
 	retentionVerifyTimeout time.Duration
 	fileMode               os.FileMode
 	dirMode                os.FileMode
@@ -254,7 +256,13 @@ func WithTxnConflictScanBytes(n int64) Option {
 	return func(o *options) { o.txnConflictScanBytes = n }
 }
 
-// WithKeyIndex enables the in-memory Key index. | WithKeyIndex 启用内存 Key 索引。
+// WithKeyIndex enables the in-memory Key index. Sealed sidecars persist a dense
+// per-record offset table (when the segment fits the bounded table) so an exact
+// Key hit is one positional read; queries copy at most a bounded window of LSNs
+// at a time. Segments without a usable sidecar are negatively cached and
+// rebuilt once on demand. | WithKeyIndex 启用内存 Key 索引。封段侧车会持久化
+// 稠密逐记录偏移表（分段在受限表容量内时），使精确 Key 命中只需一次位置读；查询
+// 每次至多复制一个有界 LSN 窗口。没有可用侧车的分段会被负缓存，并按需重建一次。
 func WithKeyIndex(enabled bool) Option { return func(o *options) { o.keyIndex = enabled } }
 
 // WithKeyIndexMaxEntries sets the Key index entry limit. | WithKeyIndexMaxEntries 设置 Key 索引条目上限。
@@ -327,6 +335,23 @@ func WithBackupVerifyTimeout(d time.Duration) Option {
 	return func(o *options) { o.backupVerifyTimeout = d }
 }
 
+// WithBackupVerifyCacheTTL lets a backup target reuse a full target verification
+// across BackupNow/retention calls for up to d. The default is zero: every new
+// BackupNow or retention pass re-reads and re-CRCs each referenced segment,
+// which is the only way to detect in-place corruption that preserves size and
+// modification time. Within one BackupNow the verification is always shared
+// between the verify and snapshot phases, so setting a TTL only affects
+// cross-call reuse. A positive value trades that detection window for less
+// target I/O; negative values are rejected. | WithBackupVerifyCacheTTL 允许
+// 备份目标在最多 d 内跨 BackupNow/保留调用复用一次完整目标校验。默认值为零：
+// 每次新的 BackupNow 或保留检查都会重新读取并重算每个引用分段的 CRC，这是检测
+// “大小与修改时间不变的就地损坏”的唯一方式。单次 BackupNow 内校验总会在校验与
+// 快照阶段共享，因此设置 TTL 只影响跨调用复用。正值以该检测窗口换取更少的目标
+// I/O；负值被拒绝。
+func WithBackupVerifyCacheTTL(d time.Duration) Option {
+	return func(o *options) { o.backupVerifyCacheTTL = d }
+}
+
 // WithRetention enables automatic retention. | WithRetention 启用自动保留。
 func WithRetention(r Retention) Option {
 	return func(o *options) {
@@ -385,9 +410,20 @@ func WithSizePolicy(p SizePolicy) Option { return func(o *options) { o.sizePolic
 // writes segment metadata. Default true. Disable it only together with
 // SyncNever and when losing unsynced records on a crash is acceptable; raft
 // uses it for its NoSync test mode to avoid a full-segment flush at every
-// rotation. | WithSyncOnRotate 控制轮转在写分段元数据前是否刷新待同步数据，默认
-// true。仅在与 SyncNever 搭配且接受崩溃丢失未同步记录时关闭；raft 的 NoSync 测试
-// 模式用它避免每次轮转都刷新整个分段。
+// rotation. A later Sync/Close still flushes every sealed segment it skipped.
+// Sealed metadata records whether its bytes were actually synchronized at
+// seal: a WAL opened with this option disabled rescans any sealed segment
+// without that marker instead of trusting metadata that may describe bytes
+// which never reached the disk. Corroboration follows the same expectation:
+// enabled (the default) treats any self-consistent commit marker after damage
+// as confirmed corruption, while disabled only confirms markers covered by
+// durable evidence and truncates uncovered ones as an unconfirmed tail. |
+// WithSyncOnRotate 控制轮转在写分段元数据前是否刷新待同步数据，默认 true。仅在与
+// SyncNever 搭配且接受崩溃丢失未同步记录时关闭；之后的 Sync/Close 仍会补刷被跳过的
+// 已封段。封段元数据会记录其字节在封印时是否确实已同步：以关闭该选项的方式打开时，
+// 缺少该标记的封段会被重扫，而不是信任可能描述从未落盘字节的元数据。标记佐证遵循
+// 同一预期：启用（默认）时损坏之后的任何自洽提交标记都视为已确认损坏；禁用时只有
+// 持久证据覆盖的标记才被确认，未覆盖的按未确认尾部截断。
 func WithSyncOnRotate(enabled bool) Option { return func(o *options) { o.syncOnRotate = enabled } }
 
 // WithMacOSFullFsync selects F_FULLFSYNC on macOS. | WithMacOSFullFsync 选择 macOS 上使用 F_FULLFSYNC。
@@ -404,7 +440,21 @@ func WithReadOnly(enabled bool) Option { return func(o *options) { o.readOnly = 
 func WithNoLock(enabled bool) Option { return func(o *options) { o.noLock = enabled } }
 
 // WithAllowLSNGaps allows lossy recovery when segments or directory entries were
-// lost. | WithAllowLSNGaps 在分段或目录项丢失时允许有损恢复。
+// lost. Open stat-checks live sealed segments; without this option a missing
+// sealed segment returns ErrMissingSegment even when automatic metadata repair
+// is enabled, because the lost LSN range was durably acknowledged. With it, the
+// hole is recorded as accepted gap evidence and the summary stays live so reads
+// of the lost range return ErrMissingSegment instead of silently returning
+// nothing. Every missing sealed segment is reported through ErrorHandler and
+// counted by Stats.RecoveryMissingSegments; empty sealed ghosts proven by
+// lastLSN=base-1 are adopted automatically because no records were lost. |
+// WithAllowLSNGaps 在分段或目录项丢失时允许有损恢复。Open 会对存活封段做
+// stat；未设置该选项时，即使开启自动元数据修复，缺失的封段仍返回
+// ErrMissingSegment，因为丢失的 LSN 区间曾被持久确认。设置后，空洞会记录为已接受
+// 缺口证据，摘要保留在存活集合中，使丢失区间的读取返回 ErrMissingSegment，而不是
+// 静默返回空结果。每个缺失封段都会通过 ErrorHandler 上报并由
+// Stats.RecoveryMissingSegments 计数；lastLSN=base-1 证明的空封段不丢记录，会被
+// 自动接受。
 func WithAllowLSNGaps(enabled bool) Option { return func(o *options) { o.allowLSNGaps = enabled } }
 
 // WithAutoRepair controls automatic metadata repair (default true). When META,
@@ -537,6 +587,15 @@ func (o *options) normalize() error {
 		}
 	}
 	if o.backup != nil {
+		// Reject a typed-nil target before Option.Target is called on it. |
+		// 在调用 Option.Target 前拒绝类型化 nil 目标。
+		v := reflect.ValueOf(o.backup)
+		switch v.Kind() {
+		case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+			if v.IsNil() {
+				return errs.Detail(ErrInvalidOptions, "backup target is nil | 备份目标为 nil")
+			}
+		}
 		if o.backupWorkers <= 0 {
 			o.backupWorkers = defaultBackupWorkers
 		}
@@ -545,6 +604,9 @@ func (o *options) normalize() error {
 		}
 		if o.backupVerifyTimeout <= 0 {
 			o.backupVerifyTimeout = defaultVerifyTimeout
+		}
+		if o.backupVerifyCacheTTL < 0 {
+			return errs.Detail(ErrInvalidOptions, "BackupVerifyCacheTTL must not be negative | BackupVerifyCacheTTL 不得为负数")
 		}
 	}
 	if o.retentionEnabled {

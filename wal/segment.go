@@ -147,8 +147,19 @@ type segment struct {
 
 	walID [16]byte
 
-	missing          bool
-	retired          bool
+	missing bool
+	retired bool
+	// syncedSeal records durable proof that this segment's bytes were
+	// synchronized before its sealed metadata was written. NoSync recovery
+	// rescans sealed segments without it instead of trusting the metadata. |
+	// syncedSeal 记录该分段字节在写封段元数据前已同步的持久证据；NoSync 恢复会
+	// 重新扫描缺少该证据的封段，而不是信任元数据。
+	syncedSeal bool
+	// missSidecar negatively caches an absent or unusable sidecar so random reads
+	// do not repeat open/stat/decode on every access. It is cleared whenever a
+	// sidecar is written for the segment. | missSidecar 负缓存缺失或不可用的侧车，
+	// 避免随机读每次都重复 open/stat/decode；为分段写入侧车时会清除该标记。
+	missSidecar      bool
 	sparseLoaded     bool
 	sparseComplete   bool
 	denseLoaded      bool
@@ -373,6 +384,7 @@ func (s *segment) cloneSummary() *segment {
 		size: s.size, minTime: s.minTime, maxTime: s.maxTime, crc: s.crc,
 		idxCRC: s.idxCRC, commitSeq: s.commitSeq, createdNano: s.createdNano, walID: s.walID,
 		missing: s.missing, retired: s.retired, dedupRefs: s.dedupRefs, compressed: s.compressed,
+		syncedSeal: s.syncedSeal, missSidecar: s.missSidecar,
 		path: s.path, idxPath: s.idxPath, bakPath: s.bakPath,
 	}
 	s.metaMu.RUnlock()

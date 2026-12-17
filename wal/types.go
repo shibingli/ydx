@@ -176,10 +176,13 @@ type Stats struct {
 	BackupPending              uint64
 	BackupSnapshots            uint64
 	BackupSnapshotErrors       uint64
+	BackupVerifyCRCReads       uint64
+	BackupVerifyCacheHits      uint64
 	RetentionSkipped           uint64
 	CleanupErrors              uint64
 	RecoveryTruncatedBytes     int64
 	RecoveryMissingLSNs        uint64
+	RecoveryMissingSegments    uint64
 	RecoveryGapIntervals       int
 	RecoveryGapDegraded        bool
 	RecoveredFromAnchor        bool
@@ -348,6 +351,27 @@ type Backup interface {
 // target. | BackupVerifier 是可选接口，用于证实分段确实完整存在于目标端。
 type BackupVerifier interface {
 	Verify(ctx context.Context, meta SegmentMeta) error
+}
+
+// VerifyBatcher is optionally implemented by a BackupVerifier that can share
+// verification results between the verify and snapshot phases of one
+// BackupNow. BeginVerifyBatch/EndVerifyBatch may be called concurrently by
+// multiple WALs sharing one target; implementations must tolerate that. |
+// VerifyBatcher 由可在单次 BackupNow 的校验与快照阶段之间共享校验结果的
+// BackupVerifier 可选实现。多个 WAL 共享同一目标时 Begin/EndVerifyBatch 可能并发
+// 调用，实现必须容忍。
+type VerifyBatcher interface {
+	BeginVerifyBatch()
+	EndVerifyBatch()
+}
+
+// VerifyStats reports target verification work. CRCReads counts full target
+// CRC scans; CacheHits counts verifications reused within one BackupNow batch
+// or from a configured WithBackupVerifyCacheTTL window. | VerifyStats 报告目标
+// 校验工作量。CRCReads 统计完整目标 CRC 扫描次数；CacheHits 统计在单次 BackupNow
+// 批次内或按 WithBackupVerifyCacheTTL 窗口复用的校验次数。
+type VerifyStats interface {
+	VerifyStats() (crcReads, cacheHits uint64)
 }
 
 // Indexer is an optional post-commit hook. | Indexer 是可选的提交后索引钩子。

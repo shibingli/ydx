@@ -109,7 +109,7 @@ func TestFileStorageEncryptionRoundTrip(t *testing.T) {
 			if rec.HardState.Term != hs.Term || rec.HardState.Vote != hs.Vote || rec.HardState.Commit != hs.Commit {
 				t.Fatalf("recovered hard state = %+v", rec.HardState)
 			}
-			if rec.Snapshot == nil || !bytes.Equal(rec.Snapshot.Data, snapMarker) {
+			if rec.Snapshot == nil || !bytes.Equal(snapshotPayloadBytes(t, rec.Snapshot), snapMarker) {
 				t.Fatalf("recovered snapshot = %+v", rec.Snapshot)
 			}
 			if len(rec.Entries) != 0 {
@@ -160,7 +160,7 @@ func TestFileStorageEncryptionCRCOnlySnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || !bytes.Equal(rec.Snapshot.Data, data) {
+	if rec.Snapshot == nil || !bytes.Equal(snapshotPayloadBytes(t, rec.Snapshot), data) {
 		t.Fatalf("recovered snapshot = %+v", rec.Snapshot)
 	}
 }

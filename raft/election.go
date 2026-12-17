@@ -32,6 +32,12 @@ func (n *Node) startPreVote() {
 	}
 	n.setState(StatePreCandidate)
 	n.setLeader(0)
+	// A campaign invalidates forwarded reads: their replies are matched against
+	// the old leader/term and would otherwise be dropped, leaving callers blocked.
+	// | 竞选会使转发读失效：其应答按旧领导者/任期匹配，否则会被丢弃并让调用方永久阻塞。
+	if n.remoteReads != nil {
+		n.remoteReads.failAll(ErrNotLeader)
+	}
 	n.discardIncomingSnapshot()
 	n.selfVoteDurable = false
 	n.resetElection()
@@ -178,6 +184,9 @@ func (n *Node) startVote() {
 	n.vote = n.id
 	n.setState(StateCandidate)
 	n.setLeader(0)
+	if n.remoteReads != nil {
+		n.remoteReads.failAll(ErrNotLeader)
+	}
 	n.discardIncomingSnapshot()
 	n.resetElection()
 	n.logf("info", "raft election started | raft 选举开始",
@@ -473,8 +482,7 @@ func (n *Node) becomeFollower(term uint64, leader NodeID, persist bool) uint64 {
 	}
 	n.failPendingReads(ErrLeadershipLost)
 	if wasLeader {
-		n.futures.failAll(ErrLeadershipLost)
-		n.metrics.futuresFailed.Add(1)
+		n.metrics.futuresFailed.Add(uint64(n.futures.failAll(ErrLeadershipLost)))
 		// resolveReads clears and fails the active round; calling it after
 		// clearing readRound would leave local and forwarded readers blocked
 		// until their contexts expire. | resolveReads 会清除并结束活动轮次；若在清除

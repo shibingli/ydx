@@ -158,6 +158,13 @@ type progress struct {
 	recentActive     bool
 	snapshotChunked  bool
 	snapshotInFlight bool
+	// probeBelowMatch marks a re-probe below an already acknowledged match after
+	// a heartbeat reported a shorter log. match is never lowered; this flag lets
+	// next move below match+1 until AppendEntries acknowledgements prove the
+	// prefix again. | probeBelowMatch 表示心跳报告更短日志后，在既有 match 之下
+	// 重新探测。match 绝不降低；该标志允许 next 低于 match+1，直到 AppendEntries
+	// 确认重新证明该前缀。
+	probeBelowMatch bool
 }
 
 // newProgress builds a follower starting at next. | newProgress 构建从 next 开始的
@@ -170,25 +177,41 @@ func newProgress(next uint64, maxMsgs, maxBytes int) *progress {
 	}
 }
 
-// update records a successful append through match. | update 记录一次成功追加到
-// match 的进度。
+// update records a successful append through match. It also ends any
+// below-match re-probe: an acknowledgement at or beyond match proves the prefix
+// again. | update 记录一次成功追加到 match 的进度，并结束任何 match 之下的重新
+// 探测：match 及以上的确认重新证明了该前缀。
 func (p *progress) update(match uint64) {
 	if match > p.match {
 		p.match = match
 	}
 	p.next = p.match + 1
 	p.state = replicate
+	p.probeBelowMatch = false
 	p.inflights.freeTo(p.match)
 }
 
 // maybeDecrTo moves next back after a rejected append. hint is the leader's
-// computed restart index; the method never moves below match+1 and always makes
-// progress when next was beyond match. | maybeDecrTo 在追加被拒后回退 next。hint 是
-// 领导者计算出的重启索引；结果不低于 match+1，且当 next 超过 match 时必定前进。
+// computed restart index; in normal mode the result never moves below match+1
+// and always makes progress when next was beyond match. During a below-match
+// re-probe the hint may legitimately stay below match, and the floor is not
+// applied; a hint that reaches match+1 ends the re-probe. | maybeDecrTo 在追加被拒
+// 后回退 next。hint 是领导者计算出的重启索引；普通模式下结果不低于 match+1，且当
+// next 超过 match 时必定前进。match 之下的重新探测期间，提示可以合法地低于 match，
+// 此时不应用下限；提示达到 match+1 时结束重新探测。
 func (p *progress) maybeDecrTo(hint uint64) {
 	if p.state == replicate {
 		p.state = probe
 	}
+	if p.probeBelowMatch && hint <= p.match {
+		if hint < 1 {
+			hint = 1
+		}
+		p.next = hint
+		p.inflights.reset()
+		return
+	}
+	p.probeBelowMatch = false
 	if hint <= p.match {
 		hint = p.match + 1
 	}
@@ -202,6 +225,43 @@ func (p *progress) maybeDecrTo(hint uint64) {
 	p.inflights.reset()
 }
 
+// beginProbeBelow starts a re-probe from the follower-reported last index
+// without lowering match. Stale snapshot bookkeeping is cleared so a later
+// snapshot attempt is not suppressed by an error from the previous incarnation.
+// | beginProbeBelow 从跟随者报告的最后索引开始重新探测，不降低 match。它会清除
+// 陈旧的快照记账，避免上一实例的错误压制后续快照尝试。
+func (p *progress) beginProbeBelow(reported, lastIndex uint64) {
+	next := reported + 1
+	if next < 1 {
+		next = 1
+	}
+	if next > lastIndex+1 {
+		next = lastIndex + 1
+	}
+	p.probeBelowMatch = true
+	p.next = next
+	p.state = probe
+	p.pendingSnapshot = 0
+	p.snapshotErr = nil
+	p.snapshotErrIndex = 0
+	p.snapshotSentAt = time.Time{}
+	p.resetSnapshotChunks()
+	p.inflights.reset()
+}
+
+// advanceProbe records an AppendEntries acknowledgement below match while a
+// follower is re-probing a shorter log. It advances next and releases the
+// covered pipeline range but leaves match untouched; only an acknowledgement at
+// or above match re-establishes normal replication. | advanceProbe 记录跟随者以更短
+// 日志重新探测期间、低于 match 的 AppendEntries 确认。它推进 next 并释放对应流水线
+// 区间，但不修改 match；只有 match 及以上的确认才恢复正常复制。
+func (p *progress) advanceProbe(ack uint64) {
+	if ack+1 > p.next {
+		p.next = ack + 1
+	}
+	p.inflights.freeTo(ack)
+}
+
 // becomesSnapshot switches to snapshot transfer. | becomesSnapshot 切换到快照传输。
 func (p *progress) becomesSnapshot(index uint64) {
 	p.state = snapshot
@@ -209,8 +269,23 @@ func (p *progress) becomesSnapshot(index uint64) {
 	p.inflights.reset()
 }
 
-// snapshotDone finishes snapshot transfer. | snapshotDone 结束快照传输。
+// snapshotDone finishes snapshot transfer. A base below a previously
+// acknowledged match proves only [1, index]: it must not rewrite match or clear
+// a below-match re-probe, otherwise the leader would jump next to match+1 and
+// lose the follower again. Only an acknowledgement at or above match (or an
+// installed base >= match) ends the prober. | snapshotDone 结束快照传输。低于既有
+// 已确认 match 的基点只证明了 [1, index]：不得改写 match 或清除 match 之下的重新
+// 探测，否则领导者会把 next 跳到 match+1 并再次失去该跟随者。只有 match 及以上
+// 的确认（或 >= match 的安装基点）才结束探测。
 func (p *progress) snapshotDone(index uint64) {
+	if p.probeBelowMatch && index < p.match {
+		p.pendingSnapshot = 0
+		p.next = index + 1
+		p.state = probe
+		p.inflights.reset()
+		p.resetSnapshotChunks()
+		return
+	}
 	p.update(index)
 	p.pendingSnapshot = 0
 	p.state = probe

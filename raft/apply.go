@@ -234,12 +234,22 @@ func (n *Node) processApplyTask(task applyTask) bool {
 			if openErr != nil {
 				err = openErr
 			} else {
-				err = n.restoreFromSafe(file)
+				var payload io.Reader = file
+				if size := task.snapshot.dataSize; size > 0 {
+					// Bound the non-streaming fallback by the declared payload; it
+					// must never grow into an unbounded read. | 用声明的负载长度约束
+					// 非流式回退，绝不能变成无界读取。
+					payload = io.LimitReader(file, size)
+				}
+				err = n.restoreFromSafe(payload)
 				_ = file.Close()
 			}
 			_ = os.Remove(task.snapshotFile)
 		} else {
-			err = n.restoreSafe(task.snapshot.Data)
+			// In-memory or already-final file-backed image; the latter streams
+			// through the authenticating reader without leaving plaintext on disk.
+			// | 内存镜像或已定稿的文件镜像；后者经认证读取器流式还原，磁盘上不留明文。
+			err = n.restoreSnapshot(task.snapshot)
 		}
 		if err != nil {
 			n.metrics.applyErrors.Add(1)

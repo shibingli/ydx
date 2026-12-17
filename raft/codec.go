@@ -23,6 +23,13 @@ const (
 	// | minEntryWireBytes 是单条日志项的最小可能编码：索引、任期、类型与数据长度。
 	// 它在分配前约束声明的数量。
 	minEntryWireBytes = 4
+	// entryInitialCapacity is the largest Entry slice preallocated from a
+	// claimed count. The remainder grows only as entries actually decode, so a
+	// dense count with a truncated or malformed body cannot force a maximum-size
+	// slice up front. | entryInitialCapacity 是按声明数量预分配的最大 Entry 切片。
+	// 其余容量只在日志项真正解码时增长，因此声明密集数量但帧体被截断或畸形的载荷无法
+	// 在一开始就迫使分配最大切片。
+	entryInitialCapacity = 1024
 )
 
 // marshalFlags packs optional Message fields. | marshalFlags 打包 Message 的可选字段。
@@ -375,10 +382,22 @@ func (d *decoder) entries() []Entry {
 		d.fail(errs.Detail(ErrTooLarge, "entries %d for %d bytes", count, len(d.src)-d.pos))
 		return nil
 	}
-	entries := make([]Entry, count)
+	// Allocate incrementally. A claimed count that passes the byte-budget check
+	// but whose body is truncated, malformed, or ends early can otherwise make a
+	// post-authentication peer allocate up to maxMessageEntries Entry values
+	// (tens of MiB) from a few MiB of wire bytes. Valid frames pay only append
+	// growth, and the byte-budget check above still caps the final slice. |
+	// 增量分配。通过字节预算检查、但帧体被截断、畸形或提前结束的声明数量，否则可能让
+	// 已认证对端仅用几 MiB 线字节就分配最多 maxMessageEntries 个 Entry（数十 MiB）。
+	// 合法帧只承担 append 增长成本，且上面的字节预算检查仍限制最终切片。
+	capacity := count
+	if capacity > entryInitialCapacity {
+		capacity = entryInitialCapacity
+	}
+	entries := make([]Entry, 0, capacity)
 	total := 0
 	var prev uint64
-	for i := range entries {
+	for i := uint64(0); i < count; i++ {
 		var index uint64
 		if i == 0 {
 			index = d.uvarint()
@@ -411,7 +430,7 @@ func (d *decoder) entries() []Entry {
 			d.fail(errs.Detail(ErrTooLarge, "entries total %d bytes", total))
 			return nil
 		}
-		entries[i] = Entry{Index: index, Term: term, Type: typ, Data: data}
+		entries = append(entries, Entry{Index: index, Term: term, Type: typ, Data: data})
 		prev = index
 	}
 	return entries

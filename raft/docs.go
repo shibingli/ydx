@@ -18,6 +18,34 @@
 // 否则通过心跳法定人数确认领导权。跟随者将 ReadIndex 转发给领导者，并等待本地应用
 // 循环追上。
 //
+// Heartbeat responses never lower a follower's match index. If a restarted
+// follower reports a shorter log, the leader starts a probe from that position
+// and only AppendEntries acknowledgements re-establish progress; a heartbeat is
+// a hint, not a negative acknowledgement, so a delayed or rolled-back report
+// cannot rewrite the replication ledger used for commit quorum, which keeps the
+// previously acknowledged match. The boundary is observable:
+// Status.Peers[].ProbeBelowMatch (JSON probe_below_match) marks a follower that
+// is re-proving a shorter log, and Stats.ProbeBelowStarts/ProbeBelowRecoveries
+// (JSON probe_below_starts/probe_below_recoveries) count entries into and
+// recoveries from that state. Alert when starts persistently exceed recoveries:
+// it means the follower has not proved the previously acknowledged prefix. If
+// storage violates fail-stop and acknowledged data disappears, the probe can
+// detect the divergence, but no Raft implementation can preserve safety
+// retrospectively; treat it as a storage incident. A snapshot installed below
+// the previously matched index keeps the probe state and resumes appends after
+// the base; a retried chunked install re-sends the install response when the
+// final one was lost. | 心跳响应绝不降低跟随者的
+// match 索引。若重启后的跟随者报告更短日志，领导者从该位置开始探测，只有
+// AppendEntries 确认才重新建立进度；心跳是提示而非否定确认，迟到或回滚的报告无法
+// 改写提交多数所依赖的复制账本，提交多数继续使用此前已确认的 match。该边界可观测：
+// Status.Peers[].ProbeBelowMatch（JSON probe_below_match）标记正在重新证明更短日志
+// 的跟随者，Stats.ProbeBelowStarts/ProbeBelowRecoveries（JSON
+// probe_below_starts/probe_below_recoveries）统计进入与恢复次数。start 持续多于
+// recovery 时应告警：跟随者尚未重新证明此前确认的前缀。若存储违反 fail-stop、已确认
+// 数据消失，探测能发现分叉，但任何 Raft 实现都无法在事后维持安全性；应按存储事故处理。
+// 低于既有 match 的快照安装保持探测状态，并从基点之后继续追加；分块安装的最终响应丢失
+// 时，重试会重发安装响应。
+//
 // # Quick start | 快速开始
 //
 // A single-node node with memory storage is useful for tests: | 单节点内存存储示例：
@@ -86,11 +114,11 @@
 //
 // # Security and limits | 安全与上限
 //
-// Inbound messages are not authenticated by default. NewTCPTransport and
-// NewHTTPTransport therefore reject an empty SharedSecret unless AllowInsecure
-// is set explicitly; every multi-node deployment must configure TLS and/or
-// SharedSecret (at least 16 bytes), and should use both for encryption plus
-// frame integrity. FrameMaxAge adds HMAC-covered timestamps and monotonic
+// Inbound messages are not authenticated by default. NewTCPTransport,
+// NewHTTPTransport and NewRDMATransport therefore reject an empty SharedSecret
+// unless AllowInsecure is set explicitly; every multi-node deployment must
+// configure TLS and/or SharedSecret (at least 16 bytes), and should use both for
+// encryption plus frame integrity. FrameMaxAge adds HMAC-covered timestamps and monotonic
 // counters, rejecting stale, future-dated and replayed frames; it requires a
 // shared secret and an all-upgraded cluster, and TLS remains the preferred
 // defense on untrusted networks. RDMA needs HMAC plus IPsec/MACsec for
@@ -108,8 +136,8 @@
 // messages are an opt-in extension and require every peer to support them.
 // Without chunking, a leader logs an explicit error when a snapshot cannot fit
 // instead of retrying silently. |
-// 入站消息默认不认证。因此 NewTCPTransport 与 NewHTTPTransport 在 SharedSecret 为空
-// 时拒绝创建，除非显式设置 AllowInsecure；所有多节点部署必须配置 TLS 和/或至少
+// 入站消息默认不认证。因此 NewTCPTransport、NewHTTPTransport 与 NewRDMATransport 在
+// SharedSecret 为空时拒绝创建，除非显式设置 AllowInsecure；所有多节点部署必须配置 TLS 和/或至少
 // 16 字节的 SharedSecret，并建议同时使用以获得加密与帧完整性。FrameMaxAge 增加
 // HMAC 覆盖的时间戳与单调计数器，拒绝过期、未来时间与重放帧；它要求共享密钥且全
 // 集群已升级，不可信网络仍应优先使用 TLS。RDMA 需要 HMAC 与 IPsec/MACsec 才能
@@ -276,12 +304,17 @@
 // across producers, and a synchronous Propose reuses its Future and proposal
 // after completion to keep the hot path allocation-light. PersistBatchDelay
 // adds an optional group-commit window for fsync-bound storage; it delays only
-// the durable acknowledgement and never blocks the Raft event loop. | 控制流量
+// the durable acknowledgement and never blocks the Raft event loop. Config
+// rejects clock settings whose election window would overflow time.Duration and
+// queue sizes above sane allocation bounds; duplicate member addresses are
+// rejected regardless of list order, including the local ID. | 控制流量
 // （选举、心跳、领导权转移与快照）使用独立高优先级队列，饱和的复制积压无法饿死维持
 // 集群存活的消息。提案按批追加；保持多个 ProposeAsync 在途的客户端可分摊持久化、
 // 复制与应用成本。提案入口按生产者锁分片，同步 Propose 在完成后复用 Future 与提案
 // 对象，使热路径保持低分配。PersistBatchDelay 为 fsync 主导的存储提供可选组提交
-// 窗口；它只延迟持久化确认，绝不阻塞 Raft 事件循环。
+// 窗口；它只延迟持久化确认，绝不阻塞 Raft 事件循环。Config 拒绝会让选举窗口溢出
+// time.Duration 的时钟参数与超出合理分配上界的队列大小；成员地址重复与列表顺序无关
+// 地被拒绝，本地 ID 也不例外。
 //
 // # Durability | 持久化
 //
@@ -307,9 +340,14 @@
 //
 // FSM.Apply, FSM.Snapshot and FSM.Restore run on one goroutine in log order.
 // Do not call them concurrently. Entry data is owned by the node after Propose;
-// Propose copies it, while ProposeOwned transfers ownership. | FSM.Apply、
+// Propose copies it, while ProposeOwned transfers ownership. A Future's Index
+// and Term are atomic: they read as zero until the proposal enters the log and
+// are final once Wait succeeds. A canceled Wait context stops waiting only; an
+// entry that already entered the log may still commit. | FSM.Apply、
 // FSM.Snapshot 与 FSM.Restore 在单个协程上按日志顺序运行，不得并发调用。Propose
-// 后日志项数据归节点所有；Propose 会复制数据，ProposeOwned 转移所有权。
+// 后日志项数据归节点所有；Propose 会复制数据，ProposeOwned 转移所有权。Future 的
+// Index 与 Term 是原子值：提案进入日志前读作零，Wait 成功后为最终值。Wait 的上下文
+// 取消只停止等待；已经进入日志的日志项仍可能提交。
 //
 // # Membership | 成员变更
 //

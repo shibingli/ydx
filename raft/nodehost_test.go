@@ -243,6 +243,63 @@ func TestNodeHostTCPGroups(t *testing.T) {
 }
 
 // TestListGroups scans persisted group directories. | TestListGroups 扫描持久化组目录。
+// TestNodeHostStartGroupDoesNotHoldHostLock verifies a slow Storage/FSM factory
+// cannot block existing host reads or deadlock a factory that calls back into
+// the host. | TestNodeHostStartGroupDoesNotHoldHostLock 验证慢速 Storage/FSM 工厂
+// 不会阻塞主机上的读取，也不会让回调主机的工厂死锁。
+func TestNodeHostStartGroupDoesNotHoldHostLock(t *testing.T) {
+	net := NewMemNetwork()
+	defer net.Close()
+	tr, err := net.NewTransport(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var host *NodeHost
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	groups := make(chan int, 1)
+	host, err = NewNodeHost(NodeHostConfig{
+		ID: 1, Transport: tr,
+		Storage: func(GroupID) (Storage, error) {
+			close(entered)
+			groups <- len(host.Groups())
+			<-proceed
+			return NewMemStorage(), nil
+		},
+		FSM: func(GroupID) (FSM, error) { return newKVFSM(), nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := host.StartGroup(GroupConfig{
+			ID: 1, Peers: []Peer{{ID: 1}},
+			TickInterval: 5 * time.Millisecond, HeartbeatTicks: 1, ElectionTicks: 8,
+		})
+		errCh <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("storage factory was not called")
+	}
+	select {
+	case <-groups:
+	case <-time.After(3 * time.Second):
+		// The old implementation held the host write lock across the factory and
+		// deadlocked here. | 旧实现在工厂调用期间持有主机写锁，会在此死锁。
+		t.Fatal("host.Groups deadlocked inside the storage factory")
+	}
+	close(proceed)
+	if err := <-errCh; err != nil {
+		t.Fatalf("StartGroup: %v", err)
+	}
+	if err := host.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestListGroups(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, groupDirPrefix+"3"), 0o700); err != nil {

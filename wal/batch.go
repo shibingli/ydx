@@ -2,6 +2,7 @@ package wal
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"time"
 
@@ -75,7 +76,7 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		return
 	}
 	if err := w.poisonedErr(); err != nil {
-		completeAll(reqs, appendResult{err: err})
+		w.completeAll(reqs, appendResult{err: err})
 		return
 	}
 	now := time.Now().UnixNano()
@@ -108,13 +109,63 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 			plan.err = err
 		}
 	}
-	// Normalize timestamps and enforce the monotonic promise per request, so a
-	// rejected request cannot move the shared timestamp watermark or abort its
-	// batch peers. | 按请求归一化时间戳并执行单调承诺，使被拒请求既不能推进共享
-	// 时间戳水位，也不能中止同批其它请求。
+	// Classify AppendOnce before timestamp validation; idempotency outcomes do not
+	// depend on record timestamps. | 在时间戳校验前完成 AppendOnce 幂等分类；
+	// 幂等结果不依赖记录时间戳。
+	var pendingOnce map[[32]byte]int
+	for i, plan := range plans {
+		if plan.err != nil {
+			continue
+		}
+		req := plan.req
+		if req.kind != kindData || !req.once {
+			continue
+		}
+		if len(req.recs) != 1 || w.idem == nil {
+			plan.err = errs.Detail(ErrInvalidOptions, "AppendOnce requires one record and an idempotency window | AppendOnce 需要一条记录与幂等窗口")
+			continue
+		}
+		rec := req.recs[0]
+		keyDigest := digestKeyData(w.hashAlg, req.dedupKey, nil)
+		contentDigest := digestRecordContent(w.hashAlg, rec.Key, rec.Data)
+		plan.keyDigest = keyDigest
+		plan.contentDigest = contentDigest
+		w.idem.dropIfBefore(keyDigest, w.firstLSN)
+		if e, dup, conflict := w.idem.lookup(keyDigest, contentDigest, time.Unix(0, now)); e != nil {
+			if dup {
+				w.counters.idemHits.Add(1)
+				plan.immediate = &appendResult{lsn: e.lsn, duplicate: true}
+			} else if conflict {
+				w.counters.idemConflicts.Add(1)
+				plan.immediate = &appendResult{lsn: e.lsn, err: ErrIdempotencyConflict}
+			}
+			continue
+		}
+		if winner, ok := pendingOnce[keyDigest]; ok {
+			if plans[winner].contentDigest == contentDigest {
+				plan.pendingDup = true
+				plan.winner = winner
+			} else {
+				plan.pendingConflict = true
+				plan.winner = winner
+			}
+			continue
+		}
+		if pendingOnce == nil {
+			pendingOnce = make(map[[32]byte]int)
+		}
+		pendingOnce[keyDigest] = i
+		plan.onceWinner = true
+	}
+	// Validate and normalize timestamps in a pre-pass BEFORE transaction OCC
+	// classification. A timestamp-rejected transaction must never stage write
+	// keys or consume a commit sequence, otherwise same-batch peers observe a
+	// commit that will not happen and future snapshots inherit a phantom write. |
+	// 在事务 OCC 分类前先校验/归一化时间戳。被时间戳拒绝的事务绝不能登记写键或
+	// 消耗提交序号，否则同批次其它事务会看到不会发生的提交，后续快照也会继承幽灵写入。
 	lastTS := w.lastTimestamp
 	for _, plan := range plans {
-		if plan.err != nil {
+		if plan.err != nil || plan.immediate != nil || plan.pendingDup || plan.pendingConflict {
 			continue
 		}
 		req := plan.req
@@ -140,131 +191,96 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 				}
 				req.txn.timestamps[i] = ts
 			}
-			if plan.err == nil {
-				lastTS = reqTS
+		} else {
+			if cap(req.timestamps) < len(req.recs) {
+				req.timestamps = make([]int64, len(req.recs))
+			} else {
+				req.timestamps = req.timestamps[:len(req.recs)]
 			}
-			continue
-		}
-		for i := range req.recs {
-			ts := req.recs[i].Timestamp
-			if ts == 0 {
-				ts = now
-				if w.opts.monotonicTimestamps && ts < reqTS {
-					ts = reqTS
+			plan.timestamps = req.timestamps
+			for i := range req.recs {
+				ts := req.recs[i].Timestamp
+				if ts == 0 {
+					ts = now
+					if w.opts.monotonicTimestamps && ts < reqTS {
+						ts = reqTS
+					}
 				}
+				if w.opts.monotonicTimestamps && ts < reqTS {
+					plan.err = errs.Detail(ErrInvalidRecord, "timestamp moved backwards | 时间戳倒退")
+					break
+				}
+				if ts > reqTS {
+					reqTS = ts
+				}
+				req.timestamps[i] = ts
 			}
-			if w.opts.monotonicTimestamps && ts < reqTS {
-				plan.err = errs.Detail(ErrInvalidRecord, "timestamp moved backwards | 时间戳倒退")
-				break
-			}
-			if ts > reqTS {
-				reqTS = ts
-			}
-			req.recs[i].Timestamp = ts
 		}
 		if plan.err == nil {
 			lastTS = reqTS
 		}
 	}
-	// Classify AppendOnce and run transaction OCC before any LSN allocation. | 在分配 LSN 前完成幂等分类与事务 OCC。
+	// Classify transaction OCC after timestamps are validated. | 时间戳校验后再
+	// 分类事务 OCC。
 	nextCommit := w.commitSeq
-	// Allocate these tables only when the batch actually uses them; ordinary
-	// Append/AppendBatch batches must not allocate. | 仅当批次实际使用幂等或
-	// Serializable 时才分配；普通批次不得分配。
-	var pendingOnce map[[32]byte]int
+	// Allocate the staged table only when the batch actually uses Serializable;
+	// ordinary Append/AppendBatch batches must not allocate. | 仅当批次实际使用
+	// Serializable 时才分配暂存表；普通批次不得分配。
 	var staged map[[32]byte]uint64
-	for i, plan := range plans {
+	for _, plan := range plans {
 		if plan.err != nil {
 			continue
 		}
 		req := plan.req
-		switch req.kind {
-		case kindData:
-			if !req.once {
+		if req.kind != kindTxnCommit {
+			continue
+		}
+		tx := req.txn
+		if tx == nil {
+			plan.err = ErrTxnClosed
+			continue
+		}
+		if tx.isolation == IsolationSerializable {
+			if tx.snapshot.CommitSeq < w.occ.minSeq {
+				plan.err = ErrTxnTooOld
+				w.counters.txnConflicts.Add(1)
 				continue
 			}
-			if len(req.recs) != 1 || w.idem == nil {
-				plan.err = errs.Detail(ErrInvalidOptions, "AppendOnce requires one record and an idempotency window | AppendOnce 需要一条记录与幂等窗口")
-				continue
-			}
-			rec := req.recs[0]
-			keyDigest := digestKeyData(w.hashAlg, req.dedupKey, nil)
-			contentDigest := digestRecordContent(w.hashAlg, rec.Key, rec.Data)
-			plan.keyDigest = keyDigest
-			plan.contentDigest = contentDigest
-			w.idem.dropIfBefore(keyDigest, w.firstLSN)
-			if e, dup, conflict := w.idem.lookup(keyDigest, contentDigest, time.Unix(0, now)); e != nil {
-				if dup {
-					w.counters.idemHits.Add(1)
-					plan.immediate = &appendResult{lsn: e.lsn, duplicate: true}
-				} else if conflict {
-					w.counters.idemConflicts.Add(1)
-					plan.immediate = &appendResult{lsn: e.lsn, err: ErrIdempotencyConflict}
+			conflict := false
+			for _, k := range tx.readKeys {
+				if w.occ.version(k) > tx.snapshot.CommitSeq || staged[k] > tx.snapshot.CommitSeq {
+					conflict = true
+					break
 				}
-				continue
 			}
-			if winner, ok := pendingOnce[keyDigest]; ok {
-				if plans[winner].contentDigest == contentDigest {
-					plan.pendingDup = true
-					plan.winner = winner
-				} else {
-					plan.pendingConflict = true
-					plan.winner = winner
-				}
-				continue
-			}
-			if pendingOnce == nil {
-				pendingOnce = make(map[[32]byte]int)
-			}
-			pendingOnce[keyDigest] = i
-			plan.onceWinner = true
-		case kindTxnCommit:
-			tx := req.txn
-			if tx == nil {
-				plan.err = ErrTxnClosed
-				continue
-			}
-			if tx.isolation == IsolationSerializable {
-				if tx.snapshot.CommitSeq < w.occ.minSeq {
-					plan.err = ErrTxnTooOld
-					w.counters.txnConflicts.Add(1)
-					continue
-				}
-				conflict := false
-				for _, k := range tx.readKeys {
+			if !conflict {
+				for _, k := range tx.writeKeys {
 					if w.occ.version(k) > tx.snapshot.CommitSeq || staged[k] > tx.snapshot.CommitSeq {
 						conflict = true
 						break
 					}
 				}
-				if !conflict {
-					for _, k := range tx.writeKeys {
-						if w.occ.version(k) > tx.snapshot.CommitSeq || staged[k] > tx.snapshot.CommitSeq {
-							conflict = true
-							break
-						}
-					}
-				}
-				if conflict {
-					plan.err = ErrTxnConflict
-					w.counters.txnConflicts.Add(1)
-					continue
-				}
 			}
-			nextCommit++
-			plan.txnSeq = nextCommit
-			plan.txnAccepted = true
-			if tx.isolation == IsolationSerializable {
-				if staged == nil {
-					staged = make(map[[32]byte]uint64)
-				}
-				for _, k := range tx.writeKeys {
-					staged[k] = nextCommit
-				}
+			if conflict {
+				plan.err = ErrTxnConflict
+				w.counters.txnConflicts.Add(1)
+				continue
+			}
+		}
+		nextCommit++
+		plan.txnSeq = nextCommit
+		plan.txnAccepted = true
+		if tx.isolation == IsolationSerializable {
+			if staged == nil {
+				staged = make(map[[32]byte]uint64)
+			}
+			for _, k := range tx.writeKeys {
+				staged[k] = nextCommit
 			}
 		}
 	}
-	// Decide whether any request will write. | 判断是否存在实际写入。
+	// Decide whether any request will write after timestamp validation. | 在时间戳
+	// 校验后判断是否存在实际写入。
 	hasWrites := false
 	totalRecords := 0
 	totalControls := 1 // commit marker | 提交标记
@@ -290,7 +306,7 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 	}
 	if err := w.ensureActive(); err != nil {
 		w.setPoison(err)
-		completeAll(reqs, appendResult{err: err})
+		w.completeAll(reqs, appendResult{err: err})
 		return
 	}
 	active := w.active
@@ -303,7 +319,7 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		// Leave MaxUint64 itself unused so nextLSN can never wrap to zero. |
 		// 保留 MaxUint64 不使用，确保 nextLSN 永远不会回绕为零。
 		err := errs.Detail(ErrTooLarge, "WAL LSN space is exhausted | WAL LSN 空间已耗尽")
-		completeAll(reqs, appendResult{err: err})
+		w.completeAll(reqs, appendResult{err: err})
 		return
 	}
 	if cap(w.preparedArena) < totalRecords+totalControls {
@@ -312,11 +328,14 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 	arena := w.preparedArena[:totalRecords+totalControls]
 	slot := 0
 	defer func() {
+		// Release caller slices even when the arena itself is too large to keep;
+		// otherwise the pooled item buffers can pin an otherwise dropped arena. |
+		// 即使 arena 因过大而不保留，也必须释放调用方切片；否则池化条目缓冲会间接
+		// 钉住已丢弃的 arena。
+		releasePrepared(arena)
 		if cap(arena) > preparedArenaKeep {
 			w.preparedArena = nil
-			return
 		}
-		releasePrepared(arena)
 	}()
 	totalItems := totalRecords + totalControls
 	if cap(w.itemBuf) < totalItems {
@@ -331,20 +350,81 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 	lastUserLSN := active.lastLSN
 	var minTime, maxTime int64
 	haveTime := false
+	// Size one reusable txn-control buffer for the whole batch; encoding copies
+	// the write-key digests immediately, so the payload can live in a per-WAL
+	// buffer without pinning user slices. | 为整批事务控制负载准备一块复用缓冲；
+	// 编码会立即复制写键摘要，因此负载可以驻留在按 WAL 复用的缓冲中，无需钉住
+	// 调用方切片。
+	ctrlNeed := 0
+	for _, plan := range plans {
+		if plan.err != nil || plan.immediate != nil || plan.pendingDup || plan.pendingConflict {
+			continue
+		}
+		if plan.req.kind == kindTxnCommit && plan.req.txn != nil {
+			ctrlNeed += txnControlBaseSize + len(w.txnWriteKeys(plan.req.txn))*txnKeyDigestSize
+		}
+	}
+	if cap(w.txnCtrlBuf) < ctrlNeed {
+		w.txnCtrlBuf = make([]byte, ctrlNeed)
+	}
+	ctrlBuf := w.txnCtrlBuf[:0]
+plansLoop:
 	for _, plan := range plans {
 		if plan.err != nil || plan.immediate != nil || plan.pendingDup || plan.pendingConflict {
 			continue
 		}
 		req := plan.req
+		// Snapshot the batch state so a pre-write codec failure can fail only
+		// this request while the surviving batch keeps contiguous LSNs. |
+		// 记录批次状态，使写入前的 codec 失败只让本请求失败，存活批次保持 LSN 连续。
+		offBefore, crcBefore, nextLSNBefore, slotBefore := off, crc, nextLSN, slot
+		itemsBefore, userBefore := len(items), len(userItems)
+		userCountBefore, lastUserBefore := userCount, lastUserLSN
+		minTimeBefore, maxTimeBefore, haveTimeBefore := minTime, maxTime, haveTime
+		isolate := func(err error) bool {
+			if !errors.Is(err, ErrCodecFailure) {
+				return false
+			}
+			off, crc, nextLSN, slot = offBefore, crcBefore, nextLSNBefore, slotBefore
+			for i := itemsBefore; i < len(items); i++ {
+				items[i] = nil
+			}
+			items = items[:itemsBefore]
+			for i := userBefore; i < len(userItems); i++ {
+				userItems[i] = nil
+			}
+			userItems = userItems[:userBefore]
+			userCount, lastUserLSN = userCountBefore, lastUserBefore
+			minTime, maxTime, haveTime = minTimeBefore, maxTimeBefore, haveTimeBefore
+			plan.err = err
+			plan.writeFirst, plan.writeLast = 0, 0
+			plan.txnAccepted = false
+			if req.kind == kindTxnCommit && req.txn != nil {
+				req.txn.lsns = nil
+				for _, k := range req.txn.writeKeys {
+					if staged[k] == plan.txnSeq {
+						delete(staged, k)
+					}
+				}
+			}
+			return true
+		}
 		switch req.kind {
 		case kindData:
 			for i := range req.recs {
 				lsn := nextLSN
 				nextLSN++
-				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, req.recs[i], lsn, 0)
+				rec := req.recs[i]
+				if i < len(plan.timestamps) {
+					rec.Timestamp = plan.timestamps[i]
+				}
+				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, 0)
 				if err != nil {
+					if isolate(err) {
+						continue plansLoop
+					}
 					w.setPoison(err)
-					completeAll(reqs, appendResult{err: err})
+					w.completeAll(reqs, appendResult{err: err})
 					return
 				}
 				items = append(items, p)
@@ -367,7 +447,11 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 			}
 		case kindTxnCommit:
 			tx := req.txn
-			tx.lsns = make([]uint64, 0, len(tx.records))
+			if cap(tx.lsns) < len(tx.records) {
+				tx.lsns = make([]uint64, 0, len(tx.records))
+			} else {
+				tx.lsns = tx.lsns[:0]
+			}
 			for i := range tx.records {
 				lsn := nextLSN
 				nextLSN++
@@ -375,8 +459,11 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 				rec.Timestamp = tx.timestamps[i]
 				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, plan.txnSeq)
 				if err != nil {
+					if isolate(err) {
+						continue plansLoop
+					}
 					w.setPoison(err)
-					completeAll(reqs, appendResult{err: err})
+					w.completeAll(reqs, appendResult{err: err})
 					return
 				}
 				items = append(items, p)
@@ -398,16 +485,21 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 				}
 				haveTime = true
 			}
-			ctrlPayload := encodeTxnControlPayload(txnControl{
+			keys := w.txnWriteKeys(tx)
+			need := txnControlBaseSize + len(keys)*txnKeyDigestSize
+			start := len(ctrlBuf)
+			ctrlBuf = ctrlBuf[:start+need]
+			ctrlPayload := ctrlBuf[start : start+need]
+			encodeTxnControlPayloadInto(ctrlPayload, txnControl{
 				kind: txnKindCommit, hashAlg: byte(w.hashAlg), commitSeq: plan.txnSeq,
 				firstLSN: plan.writeFirst, lastLSN: plan.writeLast,
 				recordCount: uint64(len(tx.records)), bytes: uint64(tx.payloadBytes),
-				writeKeys: w.txnWriteKeys(tx),
+				writeKeys: keys,
 			})
 			p, err := w.prepareControlRecord(takePrepared(arena, &slot), active, off, 0, plan.txnSeq, 0, codecTxnControl, 0, 0, ctrlPayload, now)
 			if err != nil {
 				w.setPoison(err)
-				completeAll(reqs, appendResult{err: err})
+				w.completeAll(reqs, appendResult{err: err})
 				return
 			}
 			items = append(items, p)
@@ -422,6 +514,25 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 			}
 		}
 	}
+	// An idempotent duplicate follows its winner; if the winner failed before
+	// writing, the duplicate must fail with the same error instead of reporting
+	// a bogus LSN. | 幂等重复请求跟随其胜者；胜者在写入前失败时，重复请求必须
+	// 以同一错误失败，而不是返回伪造的 LSN。
+	for _, plan := range plans {
+		if !plan.pendingDup && !plan.pendingConflict {
+			continue
+		}
+		if plan.winner >= 0 && plan.winner < len(plans) && plans[plan.winner].err != nil {
+			plan.err = plans[plan.winner].err
+			plan.pendingDup, plan.pendingConflict = false, false
+		}
+	}
+	if len(items) == 0 {
+		// Every write failed before any byte was written; no marker is needed. |
+		// 所有写入都在落字节前失败；无需写提交标记。
+		w.completePlans(plans, nil)
+		return
+	}
 	// Append the batch commit marker. The payload lives in the prepared-record
 	// arena so the steady-state path does not allocate a heap buffer. | 追加批
 	// 提交标记；负载放在已准备记录复用区中，稳态路径不分配堆缓冲。
@@ -431,7 +542,7 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 	marker, err := w.prepareControlRecord(marker, active, markerOffset, 0, 0, recordFlagCommitMark, codecNone, 0, 0, marker.inlinePayload[:], now)
 	if err != nil {
 		w.setPoison(err)
-		completeAll(reqs, appendResult{err: err})
+		w.completeAll(reqs, appendResult{err: err})
 		return
 	}
 	items = append(items, marker)
@@ -452,11 +563,21 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		}
 	}
 	defer func() {
-		// partBuf holds caller Key/Data slices; clear them so a pooled buffer
-		// does not pin caller memory between batches. | partBuf 持有调用方
-		// Key/Data 切片；清空以免池化缓冲在批次之间钉住调用方内存。
-		for i := range parts {
-			parts[i] = nil
+		// Clear the full capacity, not just the used length: reslicing to zero
+		// keeps the tail reachable and would pin caller Key/Data or arena
+		// pointers across batches. | 清空整个容量而非已用长度：reslice 到零长度
+		// 后尾部仍可达，会在批次之间钉住调用方 Key/Data 或 arena 指针。
+		fullParts := parts[:cap(parts)]
+		for i := range fullParts {
+			fullParts[i] = nil
+		}
+		fullItems := items[:cap(items)]
+		for i := range fullItems {
+			fullItems[i] = nil
+		}
+		fullUser := userItems[:cap(userItems)]
+		for i := range fullUser {
+			fullUser[i] = nil
 		}
 		w.partBuf = parts[:0]
 		w.itemBuf = items[:0]
@@ -465,7 +586,7 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 	syncNow := w.opts.syncPolicy.Mode == SyncModeAlways
 	if err := w.writeParts(active.f, parts, baseOff, int(off-baseOff), syncNow); err != nil {
 		w.setPoison(err)
-		completeAll(reqs, appendResult{err: err})
+		w.completeAll(reqs, appendResult{err: err})
 		return
 	}
 	if syncNow {
@@ -480,7 +601,12 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 	if nextCommit > w.commitSeq {
 		w.commitSeq = nextCommit
 	}
-	w.lastTimestamp = lastTS
+	// Advance the monotonic timestamp floor only with records that were actually
+	// written. Requests rejected by OCC or codec isolation must not raise it. |
+	// 只用实际写入记录推进单调时间戳水位；被 OCC 或 codec 隔离拒绝的请求不得推高它。
+	if haveTime && maxTime > w.lastTimestamp {
+		w.lastTimestamp = maxTime
+	}
 	wasEmpty := active.recordCount == 0
 	active.metaMu.Lock()
 	for _, p := range userItems {
@@ -527,9 +653,14 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		w.idem.put(plan.keyDigest, plan.contentDigest, plan.writeLast, time.Unix(0, now))
 	}
 	for _, plan := range plans {
-		if plan.req.kind == kindTxnCommit && plan.txnAccepted && plan.req.txn.isolation == IsolationSerializable {
-			w.occ.apply(plan.txnSeq, plan.req.txn.writeKeys)
+		// A transaction only reaches OCC after timestamps and classification
+		// succeeded, and only if it was not isolated out during preparation. |
+		// 事务只有在时间戳与分类均成功、且准备阶段未被隔离时才能进入 OCC。
+		if plan.req.kind != kindTxnCommit || plan.err != nil || !plan.txnAccepted ||
+			plan.req.txn == nil || plan.req.txn.isolation != IsolationSerializable {
+			continue
 		}
+		w.occ.apply(plan.txnSeq, plan.req.txn.writeKeys)
 	}
 	for _, p := range userItems {
 		w.counters.records.Add(1)
@@ -585,14 +716,15 @@ func (w *WAL) validateRequest(req *appendRequest) error {
 	return nil
 }
 
-// txnWriteKeys returns the persisted write-key digests. | txnWriteKeys 返回持久化的写键摘要。
+// txnWriteKeys returns the persisted write-key digests. The slice is borrowed
+// for the duration of control-payload encoding; the encoder copies each digest
+// immediately. | txnWriteKeys 返回持久化的写键摘要。切片仅在控制负载编码期间
+// 借用；编码器会立即复制每个摘要。
 func (w *WAL) txnWriteKeys(tx *Tx) [][txnKeyDigestSize]byte {
 	if !w.serializableDurable || tx.isolation != IsolationSerializable {
 		return nil
 	}
-	out := make([][txnKeyDigestSize]byte, len(tx.writeKeys))
-	copy(out, tx.writeKeys)
-	return out
+	return tx.writeKeys
 }
 
 // appendPreparedCRC updates the segment CRC with one prepared record. | appendPreparedCRC
@@ -652,7 +784,10 @@ func (w *WAL) prepareUserRecord(p *preparedRecord, active *segment, off int64, r
 			plain = append(plain, rec.Data...)
 			out, err := safeCompress(codecImpl, nil, plain)
 			if err != nil {
-				return nil, err
+				// Any codec error is isolated to the affected request; it must
+				// never poison the WAL before any byte is written. | 任何 codec
+				// 错误都只影响该请求；在写入任何字节前绝不能 poison WAL。
+				return nil, errs.Wrap(err, ErrCodecFailure)
 			}
 			if len(out) < len(plain) {
 				plain = out
@@ -879,7 +1014,11 @@ func (w *WAL) completePlans(plans []*reqPlan, override *appendResult) {
 			if w.indexer != nil {
 				res.timestamps = make([]int64, len(plan.req.recs))
 				for i := range plan.req.recs {
-					res.timestamps[i] = plan.req.recs[i].Timestamp
+					if i < len(plan.timestamps) {
+						res.timestamps[i] = plan.timestamps[i]
+					} else {
+						res.timestamps[i] = plan.req.recs[i].Timestamp
+					}
 				}
 			}
 		}
@@ -888,9 +1027,9 @@ func (w *WAL) completePlans(plans []*reqPlan, override *appendResult) {
 }
 
 // completeAll fails every request with one error. | completeAll 用一个错误完成全部请求。
-func completeAll(reqs []*appendRequest, res appendResult) {
+func (w *WAL) completeAll(reqs []*appendRequest, res appendResult) {
 	for _, req := range reqs {
-		req.complete(res)
+		w.completeOne(req, res)
 	}
 }
 
@@ -909,7 +1048,17 @@ func (req *appendRequest) complete(res appendResult) {
 	}
 }
 
-// completeOne delivers one result in the WAL context. | completeOne 在 WAL 上下文投递一个结果。
+// completeOne delivers one result in the WAL context. Asynchronous requests are
+// pooled, so the writer returns them after the future is completed. |
+// completeOne 在 WAL 上下文投递一个结果。异步请求来自池，写入方在 future 完成
+// 后归还。
 func (w *WAL) completeOne(req *appendRequest, res appendResult) {
+	// Decide ownership before delivering the result: a synchronous caller may
+	// recycle req immediately after receiving it. | 在投递结果前确定归属：同步
+	// 调用方可能在收到结果后立即复用 req。
+	pooled := req.async && req.future != nil
 	req.complete(res)
+	if pooled {
+		w.releaseRequest(req)
+	}
 }

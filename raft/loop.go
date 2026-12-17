@@ -95,7 +95,7 @@ func (n *Node) run() {
 			default:
 			}
 		case result := <-n.snapshotFileCh:
-			n.handleSnapshotFileResult(result)
+			n.handleSnapshotFileCompletion(result)
 		case ack := <-n.persistAckCh:
 			n.handlePersistAck(ack)
 		case err := <-n.fatalCh:
@@ -232,7 +232,7 @@ func (n *Node) drainLocalRequests() bool {
 	}
 	select {
 	case result := <-n.snapshotFileCh:
-		n.handleSnapshotFileResult(result)
+		n.handleSnapshotFileCompletion(result)
 		worked = true
 	default:
 	}
@@ -401,6 +401,9 @@ func (n *Node) send(m Message) {
 		return
 	}
 	n.metrics.messagesOut.Add(1)
+	if m.Type == MsgHeartbeat {
+		n.metrics.heartbeatsOut.Add(1)
+	}
 	if isControlMessage(m.Type) {
 		n.outControls++
 	}
@@ -595,13 +598,22 @@ func (n *Node) tickLeader() {
 			n.abortTransfer(ErrTimeout)
 		}
 	}
-	if n.cfg.DisableCheckQuorum {
-		return
-	}
 	if n.electionElapsed < n.electionTimeout {
 		return
 	}
+	// Reset the interval even when check-quorum is disabled. Otherwise the
+	// counter grows without bound and, after one election timeout, a healthy
+	// leader would grant pre-votes because the stickiness window appears to have
+	// elapsed. A leader that cannot check quorum still refuses to be deposed by
+	// a pre-vote; a majority that no longer reaches it elects a new leader
+	// without its pre-vote. | 即使关闭法定人数检查也要重置区间。否则计数器无界增长，
+	// 一个选举超时后健康领导者会因粘性窗口看似已过而授予预投票。无法检查法定人数的
+	// 领导者仍拒绝被预投票罢免；不再能联系到它的多数派会在没有其预投票的情况下选出
+	// 新领导者。
 	n.electionElapsed = 0
+	if n.cfg.DisableCheckQuorum {
+		return
+	}
 	if !n.quorumActive() {
 		n.logf("warn", "raft leader lost quorum | raft 领导者失去法定人数",
 			ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("term", n.term))
@@ -636,19 +648,27 @@ func (n *Node) failWaiters(err error) {
 	// Fail them too so callers do not wait for their context to expire. | 节点
 	// 停止时仍在队列中的提案从未进入 Future 存储；同样让它们失败，避免调用方等待
 	// 上下文超时。
+	queuedFutures := 0
 	for _, p := range n.proposals.drainAndClose() {
 		if p != nil && p.future != nil {
 			p.future.fail(err)
+			queuedFutures++
 		}
 	}
-	n.futures.failAll(err)
+	failedFutures := n.futures.failAll(err)
 	n.remoteReads.failAll(err)
 	n.failPendingReads(err)
-	n.metrics.futuresFailed.Add(1)
 	if n.pendingConf != nil && n.pendingConf.future != nil && !n.pendingConf.resolved {
 		n.pendingConf.future.fail(err)
 		n.pendingConf.resolved = true
+		failedFutures++
 	}
+	// Count queued proposals and an in-flight membership future as well as the
+	// registered store, so futures_failed covers every Future this shutdown
+	// resolves rather than only those that reached the log. | 除已注册存储外，
+	// 也统计排队提案与在途成员变更 Future，使 futures_failed 覆盖本次停机结束的
+	// 每个 Future，而不只是已进入日志的那些。
+	n.metrics.futuresFailed.Add(uint64(failedFutures + queuedFutures))
 	n.resolveReads(err)
 	for _, ch := range n.campaignWaiters {
 		sendErr(ch, err)

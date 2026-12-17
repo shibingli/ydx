@@ -44,7 +44,7 @@ func TestFileStoragePlaintextFilesWithDisabledTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || string(rec.Snapshot.Data) != "plain-target-snapshot" {
+	if rec.Snapshot == nil || string(snapshotPayloadBytes(t, rec.Snapshot)) != "plain-target-snapshot" {
 		t.Fatalf("recovered snapshot = %+v", rec.Snapshot)
 	}
 	if rec.HardState.Term != hs.Term || rec.HardState.Vote != hs.Vote {
@@ -89,7 +89,7 @@ func TestFileStoragePlaintextSnapshotMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || string(rec.Snapshot.Data) != "legacy-plaintext" {
+	if rec.Snapshot == nil || string(snapshotPayloadBytes(t, rec.Snapshot)) != "legacy-plaintext" {
 		t.Fatalf("recovered snapshot = %+v", rec.Snapshot)
 	}
 }

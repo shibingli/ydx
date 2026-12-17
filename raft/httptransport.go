@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -20,6 +21,12 @@ import (
 )
 
 const (
+	// httpBodySlots bounds concurrent inbound bodies buffered before HMAC
+	// verification, so an unauthenticated client cannot make the server hold an
+	// unbounded number of MaxBodyBytes buffers. | httpBodySlots 限制 HMAC 校验前
+	// 并发缓冲的入站请求体数量，避免未认证客户端让服务端持有无界的 MaxBodyBytes
+	// 缓冲区。
+	httpBodySlots = 8
 	// defaultHTTPPath is the endpoint used when HTTPTransportOptions.Path is
 	// empty; scheme prefixes are recognized in peer addresses. | defaultHTTPPath
 	// 是 HTTPTransportOptions.Path 为空时的端点；scheme 前缀用于识别对端地址。
@@ -29,10 +36,17 @@ const (
 	schemeHTTPS       = "https://"
 
 	httpFrameMagic    = "YDRF"
-	httpFrameVersion  = byte(1)
+	httpFrameVersion  = httpFrameVersionLegacy
 	httpFlagHMAC      = byte(1)
 	httpSignatureHead = "X-Ydx-Raft-Signature"
 	maxFrameMessages  = 1 << 16
+	// httpFrameHeaderLen is the version 1 header size: magic, version, flags and
+	// CRC. | httpFrameHeaderLen 是版本 1 帧头大小：magic、版本、标志与 CRC。
+	httpFrameHeaderLen = 10
+	// httpFrameGroupHeaderLen is the version 2 header size: magic, version,
+	// flags, an eight-byte group ID and CRC. | httpFrameGroupHeaderLen 是版本 2
+	// 帧头大小：magic、版本、标志、八字节组 ID 与 CRC。
+	httpFrameGroupHeaderLen = 18
 	// minMessageWireBytes is the smallest encoded message: protocol version,
 	// type, flags and ten one-byte varints. It bounds a claimed batch count
 	// before the message slice is allocated. | minMessageWireBytes 是最小编码消息：
@@ -66,7 +80,14 @@ type HTTPTransportOptions struct {
 	// 节点的入站消息。
 	ID NodeID
 	// MaxBodyBytes caps inbound frame size. Default 64 MiB. Snapshots must fit.
-	// | MaxBodyBytes 限制入站帧大小，默认 64 MiB；快照必须能放下。
+	// The sender cannot learn a peer's inbound limit: a single batch whose frame
+	// exceeds the receiver's MaxBodyBytes is still posted, rejected with 413 and
+	// left to Raft retransmission, so keep this value consistent across peers or
+	// lower MaxProposalBytes/SnapshotChunkBytes below the smallest peer limit. |
+	// MaxBodyBytes 限制入站帧大小，默认 64 MiB；快照必须能放下。发送方无法得知对端
+	// 的入站上限：单批次的帧超过接收方 MaxBodyBytes 时仍会被投递，被 413 拒绝后交由
+	// Raft 重传；因此请在对端之间保持一致，或把 MaxProposalBytes/SnapshotChunkBytes
+	// 降到最小对端上限以下。
 	MaxBodyBytes int64
 	// Queue is the per-peer outbound queue length. Default 64. | Queue 是每对端
 	// 出站队列长度，默认 64。
@@ -77,6 +98,26 @@ type HTTPTransportOptions struct {
 	// 新鲜度与重放拒绝；见 TCPTransportOptions.FrameMaxAge。必须配置 SharedSecret，
 	// 且所有对端都要理解 auth 帧标志。
 	FrameMaxAge time.Duration
+	// DerivePerGroupKeys derives one HKDF-SHA256 HMAC subkey per Raft group from
+	// SharedSecret and binds the group ID into the authenticated frame header
+	// (wire version 2). See TCPTransportOptions.DerivePerGroupKeys. It requires
+	// SharedSecret, changes the wire format, and must be enabled on every peer
+	// at once; frames from a peer in the other mode are rejected as corrupt. |
+	// DerivePerGroupKeys 从 SharedSecret 为每个 Raft 组派生 HKDF-SHA256 HMAC 子密钥，
+	// 并把组 ID 绑定到被认证的帧头（线格式版本 2）。见
+	// TCPTransportOptions.DerivePerGroupKeys。它要求 SharedSecret，会改变线格式，且
+	// 必须所有对端同时启用；另一模式的对端帧会以损坏帧拒绝。
+	DerivePerGroupKeys bool
+	// GroupSecrets assigns explicit per-group HMAC keys for true isolation; see
+	// TCPTransportOptions.GroupSecrets. Listed groups use their own secret
+	// directly, unlisted groups fall back to HKDF(SharedSecret) or fail closed,
+	// and GroupSecrets implies the version 2 group-bound wire format. Each secret
+	// must be at least 16 bytes and is copied at construction. | GroupSecrets
+	// 为单个组指定显式 HMAC 密钥以实现真正隔离；见
+	// TCPTransportOptions.GroupSecrets。列出的组直接使用自己的密钥，未列出的组回退到
+	// HKDF(SharedSecret) 或直接拒绝，且 GroupSecrets 隐含版本 2 组绑定线格式。每个
+	// 密钥至少 16 字节，并在构造时复制。
+	GroupSecrets map[GroupID][]byte
 }
 
 // HTTPTransport carries Raft messages as authenticated binary POST bodies. It is
@@ -89,7 +130,7 @@ type HTTPTransport struct {
 	handler     atomic.Pointer[func(Message)]
 	stopCh      chan struct{}
 	path        string
-	secret      []byte
+	keys        *frameKeyring
 	id          NodeID
 	maxBody     int64
 	queue       int
@@ -101,6 +142,10 @@ type HTTPTransport struct {
 
 	drops atomic.Uint64
 
+	bodySlots chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 	mu        sync.RWMutex
 	once      sync.Once
 	stopped   atomic.Bool
@@ -136,20 +181,28 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 	if len(opts.SharedSecret) > 0 && len(opts.SharedSecret) < 16 {
 		return nil, errs.Detail(ErrInvalidConfig, "shared secret must be at least 16 bytes")
 	}
-	if len(opts.SharedSecret) == 0 && !opts.AllowInsecure {
-		return nil, errs.Detail(ErrInvalidConfig, "shared secret is required unless AllowInsecure is set")
+	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
+		return nil, errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
 	}
 	if opts.FrameMaxAge < 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge must not be negative")
 	}
-	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret")
+	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 {
+		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret or GroupSecrets")
 	}
+	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
+		return nil, errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
+	}
+	keys, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
 	t := &HTTPTransport{
 		id:          opts.ID,
 		path:        opts.Path,
 		client:      opts.Client,
-		secret:      append([]byte(nil), opts.SharedSecret...),
+		keys:        keys,
 		maxBody:     opts.MaxBodyBytes,
 		queue:       opts.Queue,
 		frameMaxAge: opts.FrameMaxAge,
@@ -157,6 +210,9 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 		replay:      newReplayGuard(opts.FrameMaxAge),
 		peers:       make(map[NodeID]*httpPeer),
 		stopCh:      make(chan struct{}),
+		bodySlots:   make(chan struct{}, httpBodySlots),
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	if t.client == nil {
 		t.client = &http.Client{Timeout: 30 * time.Second}
@@ -182,6 +238,9 @@ func (t *HTTPTransport) UpdatePeer(id NodeID, addr string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.stopped.Load() {
+		return
+	}
 	if p, ok := t.peers[id]; ok {
 		p.addr = addr
 		return
@@ -197,6 +256,7 @@ func (t *HTTPTransport) UpdatePeer(id NodeID, addr string) {
 		stop: make(chan struct{}),
 	}
 	t.peers[id] = p
+	t.wg.Add(1)
 	go t.peerLoop(p)
 }
 
@@ -254,7 +314,34 @@ func (t *HTTPTransport) Send(_ context.Context, msgs []Message) error {
 			}
 			continue
 		}
-		control, data := splitTransportMessages(batch)
+		if err := t.enqueuePeerBatch(p, id, batch); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// enqueuePeerBatch places one destination batch on the control and data lanes.
+// With per-group keys a batch that mixes groups is split so every posted frame
+// carries one authenticated group. | enqueuePeerBatch 将一个目的批次放入控制与
+// 数据通道。启用按组密钥时，混合多个组的批次会被拆分，使每个 POST 帧只携带一个被
+// 认证的组。
+func (t *HTTPTransport) enqueuePeerBatch(p *httpPeer, id NodeID, batch []Message) error {
+	var firstErr error
+	for _, part := range splitMessagesByGroup(batch, t.keys.groupBound()) {
+		if len(part) == 0 {
+			continue
+		}
+		// A group without a configured key fails closed before queueing. |
+		// 缺少密钥的组在入队前直接失败。
+		if err := t.keys.checkGroup(part[0].Group); err != nil {
+			t.drops.Add(uint64(len(part)))
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		control, data := splitTransportMessages(part)
 		if len(control) > 0 {
 			select {
 			case p.ctrl <- control:
@@ -286,6 +373,7 @@ func (t *HTTPTransport) Send(_ context.Context, msgs []Message) error {
 // peerLoop serializes posts to one peer, preferring the control lane. | peerLoop
 // 串行化发往一个对端的 POST，并优先控制通道。
 func (t *HTTPTransport) peerLoop(p *httpPeer) {
+	defer t.wg.Done()
 	for {
 		batch, control, ok := t.nextBatchClass(p)
 		if !ok {
@@ -308,7 +396,14 @@ func (t *HTTPTransport) peerLoop(p *httpPeer) {
 		if t.frameMaxAge > 0 {
 			auth = t.nextAuth()
 		}
-		frame, err := encodeHTTPFrameInto(nil, mergeBatches(batches), auth)
+		frame, err := encodeHTTPFrameKeys(nil, mergeBatches(batches), t.keys, auth)
+		if err == nil && int64(len(frame)) > t.maxBody {
+			// A merged frame that exceeds the receiver's body limit must fall back
+			// to the original batches, like an encode failure. | 合并帧超过接收方请求体
+			// 上限时，和编码失败一样回退到原始批次。
+			err = errs.Detail(ErrTooLarge, "http frame %d bytes exceeds body limit %d",
+				len(frame), t.maxBody)
+		}
 		if err != nil {
 			// Split a merged frame that exceeded the body limit. | 合并帧超过请求体
 			// 上限时拆回原始批次。
@@ -317,7 +412,7 @@ func (t *HTTPTransport) peerLoop(p *httpPeer) {
 				if t.frameMaxAge > 0 {
 					oneAuth = t.nextAuth()
 				}
-				frame, err := encodeHTTPFrameInto(nil, one, oneAuth)
+				frame, err := encodeHTTPFrameKeys(nil, one, t.keys, oneAuth)
 				if err != nil {
 					t.drops.Add(uint64(len(one)))
 					continue
@@ -386,18 +481,25 @@ func (t *HTTPTransport) nextAuth() *frameAuth {
 	}
 }
 
-// post delivers one frame. Failures are left to Raft retransmission. | post 投递
-// 一个帧。失败交由 Raft 重传。
+// post delivers one frame. Failures are left to Raft retransmission. The
+// signature key is selected from the frame header so per-group transports sign
+// with the group subkey. | post 投递一个帧。失败交由 Raft 重传。签名密钥按帧头
+// 选择，因此按组传输会用该组的子密钥签名。
 func (t *HTTPTransport) post(addr string, frame []byte) {
+	key, err := t.keys.keyForFrame(frame)
+	if err != nil {
+		t.drops.Add(1)
+		return
+	}
 	url := t.peerURL(addr)
-	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(frame))
+	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, url, bytes.NewReader(frame))
 	if err != nil {
 		t.drops.Add(1)
 		return
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	if len(t.secret) > 0 {
-		req.Header.Set(httpSignatureHead, signFrame(t.secret, frame))
+	if len(key) > 0 {
+		req.Header.Set(httpSignatureHead, signFrame(key, frame))
 	}
 	resp, err := t.client.Do(req)
 	if err != nil {
@@ -420,8 +522,22 @@ func (t *HTTPTransport) peerURL(addr string) string {
 }
 
 // Handler returns the inbound HTTP handler. Mount it with net/http or
-// router.HandleRaw. | Handler 返回入站 HTTP 处理器，可用 net/http 或
-// router.HandleRaw 挂载。
+// router.HandleRaw.
+//
+// Handler only manages the request body: it does not configure the surrounding
+// http.Server. The server MUST set ReadHeaderTimeout (for example 5s) so a
+// slow-header client cannot pin a goroutine before this handler runs, and it
+// SHOULD set ReadTimeout large enough to receive one maximum-sized frame (for
+// example 60s), WriteTimeout (for example 30s), IdleTimeout, and a
+// MaxHeaderBytes bound. The transport's own pre-authentication body slots and
+// MaxBodyBytes limit apply only after the handler is entered. | Handler 返回入站
+// HTTP 处理器，可用 net/http 或 router.HandleRaw 挂载。
+//
+// Handler 只管理请求体，不配置外层 http.Server。服务端必须设置
+// ReadHeaderTimeout（例如 5 秒），避免慢速帧头客户端在进入本处理器前占住协程；还应
+// 设置足以接收一个最大帧的 ReadTimeout（例如 60 秒）、WriteTimeout（例如 30 秒）、
+// IdleTimeout 与 MaxHeaderBytes 上限。传输自身的认证前请求体名额与 MaxBodyBytes
+// 限制只在进入处理器后生效。
 func (t *HTTPTransport) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -433,19 +549,56 @@ func (t *HTTPTransport) Handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, t.maxBody))
-		if err != nil {
+		if r.ContentLength > t.maxBody {
 			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		if len(t.secret) > 0 {
+		// Bound concurrent pre-authentication bodies; a full budget makes the
+		// caller retry later instead of allocating another MaxBodyBytes buffer. A
+		// request cancellation also releases the wait immediately, so a client
+		// that disconnects while the budget is full cannot park the handler. |
+		// 限制认证前的并发请求体；名额耗尽时让调用方稍后重试，而不是再分配一个
+		// MaxBodyBytes 缓冲区。请求取消也会立即结束等待，因此预算耗尽时断开的客户端
+		// 无法滞留处理器。
+		select {
+		case t.bodySlots <- struct{}{}:
+			defer func() { <-t.bodySlots }()
+		case <-r.Context().Done():
+			return
+		case <-t.stopCh:
+			http.Error(w, "transport stopped", http.StatusServiceUnavailable)
+			return
+		}
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, t.maxBody))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "cannot read body", http.StatusBadRequest)
+			return
+		}
+		// Select the signature key from the frame's (not yet authenticated)
+		// group header. The group label only becomes trusted after this MAC over
+		// the whole body verifies. A legacy frame on a per-group transport, or a
+		// per-group frame on a legacy transport, is rejected here instead of being
+		// reinterpreted. | 按帧中尚未认证的组头选择签名密钥。只有覆盖整个请求体的
+		// MAC 校验通过后，组标签才可信。按组传输上的旧格式帧，或旧传输上的按组帧，会
+		// 在这里被拒绝，而不是被重新解释。
+		if t.keys.secured() {
+			key, kerr := t.keys.keyForFrame(body)
+			if kerr != nil {
+				http.Error(w, "bad frame", http.StatusBadRequest)
+				return
+			}
 			sig := r.Header.Get(httpSignatureHead)
-			if !hmac.Equal([]byte(sig), []byte(signFrame(t.secret, body))) {
+			if len(key) > 0 && !hmac.Equal([]byte(sig), []byte(signFrame(key, body))) {
 				http.Error(w, "bad signature", http.StatusUnauthorized)
 				return
 			}
 		}
-		msgs, auth, err := decodeHTTPFrameAuth(body)
+		msgs, auth, _, err := decodeFrameAuthMode(body, t.keys.groupBound())
 		if err != nil {
 			http.Error(w, "bad frame", http.StatusBadRequest)
 			return
@@ -480,8 +633,17 @@ func (t *HTTPTransport) Handler() http.Handler {
 // Close implements Transport. | Close 实现 Transport。
 func (t *HTTPTransport) Close() error {
 	t.once.Do(func() {
+		// Set stopped under mu so a concurrent UpdatePeer cannot add a peer loop
+		// after Close has started waiting. | 在 mu 下设置 stopped，避免并发的
+		// UpdatePeer 在 Close 开始等待后仍启动对端协程。
+		t.mu.Lock()
 		t.stopped.Store(true)
 		close(t.stopCh)
+		t.cancel()
+		t.mu.Unlock()
+		// Cancel in-flight POSTs and wait for every peer loop to observe it. |
+		// 取消在途 POST，并等待所有对端协程退出。
+		t.wg.Wait()
 		if t.ownClient {
 			t.client.CloseIdleConnections()
 		}
@@ -501,21 +663,61 @@ func (t *HTTPTransport) Drops() uint64 { return t.drops.Load() }
 // | FrameLimit 返回该传输可接受的最大入站请求体。
 func (t *HTTPTransport) FrameLimit() int64 { return t.maxBody }
 
-// encodeHTTPFrame builds a checksummed, optionally authenticated frame. |
-// encodeHTTPFrame 构建带校验和、可选认证的帧。
+// encodeHTTPFrame builds a checksummed, optionally authenticated version 1
+// frame. | encodeHTTPFrame 构建带校验和、可选认证的版本 1 帧。
 func encodeHTTPFrame(msgs []Message) ([]byte, error) {
 	return encodeHTTPFrameInto(nil, msgs, nil)
 }
 
-// encodeHTTPFrameInto appends one frame to dst, avoiding an intermediate
-// payload copy on the large snapshot path. | encodeHTTPFrameInto 将一帧追加到 dst，
-// 避免大快照路径上的中间负载复制。
+// encodeHTTPFrameInto appends one version 1 frame to dst, avoiding an
+// intermediate payload copy on the large snapshot path. | encodeHTTPFrameInto
+// 将一帧版本 1 帧追加到 dst，避免大快照路径上的中间负载复制。
 func encodeHTTPFrameInto(dst []byte, msgs []Message, auth *frameAuth) ([]byte, error) {
+	return encodeFrameInto(dst, msgs, auth, nil)
+}
+
+// encodeHTTPFrameKeys appends one frame using the keyring's wire format. A
+// per-group keyring binds msgs[0].Group into a version 2 header and requires
+// every message in the frame to carry that group; the caller splits mixed
+// batches first. | encodeHTTPFrameKeys 按密钥环的线格式追加一个帧。按组密钥环把
+// msgs[0].Group 绑定到版本 2 帧头，并要求帧内每条消息都携带该组；调用方需先拆分
+// 混合批次。
+func encodeHTTPFrameKeys(dst []byte, msgs []Message, keys *frameKeyring, auth *frameAuth) ([]byte, error) {
+	var group *GroupID
+	if keys.groupBound() {
+		if !keys.secured() {
+			return nil, errs.Detail(ErrInvalidConfig, "per-group frame keys require a shared secret")
+		}
+		if len(msgs) == 0 {
+			return nil, errs.Detail(ErrInvalidConfig, "per-group frame requires at least one message")
+		}
+		g := msgs[0].Group
+		for i := 1; i < len(msgs); i++ {
+			if msgs[i].Group != g {
+				return nil, errs.Detail(ErrInvalidConfig,
+					"per-group frame mixes groups %d and %d", g, msgs[i].Group)
+			}
+		}
+		group = &g
+	}
+	return encodeFrameInto(dst, msgs, auth, group)
+}
+
+// encodeFrameInto appends one frame. A nil group writes the legacy version 1
+// layout with an unchanged byte format; a non-nil group writes a version 2
+// header whose group ID is covered by both the CRC and the transport HMAC. |
+// encodeFrameInto 追加一个帧。group 为 nil 时写出版本 1 旧布局，字节格式不变；
+// group 非空时写出版本 2 帧头，组 ID 由 CRC 与传输层 HMAC 双重覆盖。
+func encodeFrameInto(dst []byte, msgs []Message, auth *frameAuth, group *GroupID) ([]byte, error) {
 	if len(msgs) > maxFrameMessages {
 		return nil, errs.Detail(ErrTooLarge, "http frame messages %d", len(msgs))
 	}
 	start := len(dst)
-	dst = append(dst, make([]byte, 10)...)
+	headerLen := httpFrameHeaderLen
+	if group != nil {
+		headerLen = httpFrameGroupHeaderLen
+	}
+	dst = append(dst, make([]byte, headerLen)...)
 	payloadStart := len(dst)
 	flags := byte(0)
 	if auth != nil {
@@ -523,6 +725,10 @@ func encodeHTTPFrameInto(dst []byte, msgs []Message, auth *frameAuth) ([]byte, e
 		dst = binary.LittleEndian.AppendUint64(dst, uint64(auth.timestamp))
 		dst = binary.LittleEndian.AppendUint64(dst, auth.counter)
 		dst = binary.LittleEndian.AppendUint64(dst, auth.incarnation)
+	}
+	if group != nil {
+		flags |= httpFlagGroupKey
+		binary.LittleEndian.PutUint64(dst[start+6:start+14], uint64(*group))
 	}
 	dst = binary.AppendUvarint(dst, uint64(len(msgs)))
 	for i := range msgs {
@@ -533,12 +739,98 @@ func encodeHTTPFrameInto(dst []byte, msgs []Message, auth *frameAuth) ([]byte, e
 		dst = binary.AppendUvarint(dst, uint64(len(data)))
 		dst = append(dst, data...)
 	}
-	crc := crc32.Checksum(dst[payloadStart:], castagnoli)
 	copy(dst[start:start+4], httpFrameMagic)
-	dst[start+4] = httpFrameVersion
 	dst[start+5] = flags
-	binary.LittleEndian.PutUint32(dst[start+6:start+10], crc)
+	if group != nil {
+		checksum := crc32.New(castagnoli)
+		_, _ = checksum.Write(dst[start+6 : start+14])
+		_, _ = checksum.Write(dst[payloadStart:])
+		binary.LittleEndian.PutUint32(dst[start+14:start+18], checksum.Sum32())
+		dst[start+4] = httpFrameVersionGroupKey
+	} else {
+		crc := crc32.Checksum(dst[payloadStart:], castagnoli)
+		binary.LittleEndian.PutUint32(dst[start+6:start+10], crc)
+		dst[start+4] = httpFrameVersion
+	}
 	return dst, nil
+}
+
+// frameMeta is the validated common part of a frame header. | frameMeta 是帧头中
+// 已校验的公共部分。
+type frameMeta struct {
+	version   byte
+	flags     byte
+	group     GroupID
+	headerLen int
+}
+
+// parseFrameMeta validates the magic, version and flags and returns the header
+// fields. It deliberately does not check the CRC or the payload, so it can
+// select the MAC key for a frame whose integrity has not been verified yet. |
+// parseFrameMeta 校验 magic、版本与标志并返回帧头字段。它有意不校验 CRC 或负载，
+// 因此可以为尚未验证完整性的帧选择 MAC 密钥。
+func parseFrameMeta(frame []byte) (frameMeta, error) {
+	if len(frame) < 6 {
+		return frameMeta{}, errs.Detail(ErrCorrupt, "short http frame header")
+	}
+	if string(frame[:4]) != httpFrameMagic {
+		return frameMeta{}, errs.Detail(ErrCorrupt, "bad http frame magic")
+	}
+	version := frame[4]
+	flags := frame[5]
+	switch version {
+	case httpFrameVersion:
+		if flags&^(httpFlagHMAC|flagFrameAuth) != 0 {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "http frame flags %d", flags)
+		}
+		if len(frame) < httpFrameHeaderLen {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "short http frame header")
+		}
+		return frameMeta{version: version, flags: flags, headerLen: httpFrameHeaderLen}, nil
+	case httpFrameVersionGroupKey:
+		if flags&^(httpFlagHMAC|flagFrameAuth|httpFlagGroupKey) != 0 {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "http frame flags %d", flags)
+		}
+		if flags&httpFlagGroupKey == 0 {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "http frame missing group flag")
+		}
+		if len(frame) < httpFrameGroupHeaderLen {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "short http frame header")
+		}
+		return frameMeta{
+			version: version, flags: flags,
+			group:     GroupID(binary.LittleEndian.Uint64(frame[6:14])),
+			headerLen: httpFrameGroupHeaderLen,
+		}, nil
+	default:
+		return frameMeta{}, errs.Detail(ErrCorrupt, "http frame version %d", version)
+	}
+}
+
+// framePayload validates the checksum and returns the payload after the header.
+// The version 2 checksum covers the group ID and the payload so corruption of
+// the group label is detected before it reaches the message decoder. |
+// framePayload 校验校验和并返回帧头之后的负载。版本 2 的校验和覆盖组 ID 与负载，
+// 因此组标签损坏会在进入消息解码器前被发现。
+func framePayload(meta frameMeta, frame []byte) ([]byte, error) {
+	switch meta.version {
+	case httpFrameVersion:
+		want := binary.LittleEndian.Uint32(frame[6:10])
+		if crc32.Checksum(frame[meta.headerLen:], castagnoli) != want {
+			return nil, errs.Detail(ErrCorrupt, "http frame CRC mismatch")
+		}
+	case httpFrameVersionGroupKey:
+		want := binary.LittleEndian.Uint32(frame[14:18])
+		checksum := crc32.New(castagnoli)
+		_, _ = checksum.Write(frame[6:14])
+		_, _ = checksum.Write(frame[meta.headerLen:])
+		if checksum.Sum32() != want {
+			return nil, errs.Detail(ErrCorrupt, "http frame CRC mismatch")
+		}
+	default:
+		return nil, errs.Detail(ErrCorrupt, "http frame version %d", meta.version)
+	}
+	return frame[meta.headerLen:], nil
 }
 
 // decodeHTTPFrame validates framing, checksum and message payloads. | decodeHTTPFrame
@@ -548,32 +840,47 @@ func decodeHTTPFrame(frame []byte) ([]Message, error) {
 	return msgs, err
 }
 
-// decodeHTTPFrameAuth validates a frame and returns its optional freshness
-// metadata. | decodeHTTPFrameAuth 校验帧并返回可选的新鲜度元数据。
+// decodeHTTPFrameAuth validates a version 1 frame and returns its optional
+// freshness metadata. | decodeHTTPFrameAuth 校验版本 1 帧并返回可选的新鲜度元数据。
 func decodeHTTPFrameAuth(frame []byte) ([]Message, *frameAuth, error) {
-	if len(frame) < 4+1+1+4 {
-		return nil, nil, errs.Detail(ErrCorrupt, "short http frame")
+	msgs, auth, _, err := decodeFrameAuthMode(frame, false)
+	return msgs, auth, err
+}
+
+// decodeFrameAuthMode validates one frame and returns its optional freshness
+// metadata and authenticated group. requireGroup selects the accepted wire
+// version: true accepts only version 2 with a group binding, false only the
+// legacy version 1, so a mixed deployment fails explicitly instead of
+// reinterpreting frames. For a version 2 frame every decoded message must
+// carry the authenticated group; a frame cannot smuggle messages for another
+// group. | decodeFrameAuthMode 校验一个帧并返回可选新鲜度元数据与被认证的组。
+// requireGroup 选择接受的线格式版本：true 只接受带组绑定的版本 2，false 只接受旧
+// 版本 1，因此混合部署会显式失败而不会重新解释帧。版本 2 帧中每条解码消息都必须
+// 携带被认证的组；帧不能夹带其它组的消息。
+func decodeFrameAuthMode(frame []byte, requireGroup bool) ([]Message, *frameAuth, GroupID, error) {
+	meta, err := parseFrameMeta(frame)
+	if err != nil {
+		return nil, nil, 0, err
 	}
-	if string(frame[:4]) != httpFrameMagic {
-		return nil, nil, errs.Detail(ErrCorrupt, "bad http frame magic")
+	if requireGroup {
+		if meta.version != httpFrameVersionGroupKey {
+			return nil, nil, 0, errs.Detail(ErrCorrupt,
+				"per-group keys require frame version %d, got %d",
+				httpFrameVersionGroupKey, meta.version)
+		}
+	} else if meta.version != httpFrameVersion {
+		return nil, nil, 0, errs.Detail(ErrCorrupt,
+			"frame version %d requires DerivePerGroupKeys", meta.version)
 	}
-	if frame[4] != httpFrameVersion {
-		return nil, nil, errs.Detail(ErrCorrupt, "http frame version %d", frame[4])
-	}
-	flags := frame[5]
-	if flags&^(httpFlagHMAC|flagFrameAuth) != 0 {
-		return nil, nil, errs.Detail(ErrCorrupt, "http frame flags %d", flags)
-	}
-	wantCRC := binary.LittleEndian.Uint32(frame[6:10])
-	payload := frame[10:]
-	if crc32.Checksum(payload, castagnoli) != wantCRC {
-		return nil, nil, errs.Detail(ErrCorrupt, "http frame CRC mismatch")
+	payload, err := framePayload(meta, frame)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 	d := decoder{src: payload}
 	var auth *frameAuth
-	if flags&flagFrameAuth != 0 {
+	if meta.flags&flagFrameAuth != 0 {
 		if len(payload) < frameAuthLen {
-			return nil, nil, errs.Detail(ErrCorrupt, "short http frame auth")
+			return nil, nil, 0, errs.Detail(ErrCorrupt, "short http frame auth")
 		}
 		auth = &frameAuth{
 			timestamp:   int64(binary.LittleEndian.Uint64(payload[0:8])),
@@ -584,40 +891,48 @@ func decodeHTTPFrameAuth(frame []byte) ([]Message, *frameAuth, error) {
 	}
 	count := d.uvarint()
 	if d.err != nil {
-		return nil, nil, d.err
+		return nil, nil, 0, d.err
 	}
 	if count > maxFrameMessages {
-		return nil, nil, errs.Detail(ErrTooLarge, "http frame messages %d", count)
+		return nil, nil, 0, errs.Detail(ErrTooLarge, "http frame messages %d", count)
 	}
 	// Reject counts that cannot fit in the remaining payload before allocating
 	// the message slice. | 在分配消息切片前拒绝剩余载荷不可能容纳的数量。
 	if count > uint64(len(payload)-d.pos)/minMessageWireBytes {
-		return nil, nil, errs.Detail(ErrTooLarge, "http frame messages %d for %d bytes",
+		return nil, nil, 0, errs.Detail(ErrTooLarge, "http frame messages %d for %d bytes",
 			count, len(payload)-d.pos)
 	}
 	msgs := make([]Message, 0, count)
 	for i := uint64(0); i < count; i++ {
 		length := d.uvarint()
 		if d.err != nil {
-			return nil, nil, d.err
+			return nil, nil, 0, d.err
 		}
 		if length > maxMessageBytes {
-			return nil, nil, errs.Detail(ErrTooLarge, "http message %d bytes", length)
+			return nil, nil, 0, errs.Detail(ErrTooLarge, "http message %d bytes", length)
 		}
 		data := d.take(int(length))
 		if d.err != nil {
-			return nil, nil, d.err
+			return nil, nil, 0, d.err
 		}
 		m, err := UnmarshalMessage(data)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
 		msgs = append(msgs, m)
 	}
 	if d.pos != len(payload) {
-		return nil, nil, errs.Detail(ErrCorrupt, "http frame trailing bytes")
+		return nil, nil, 0, errs.Detail(ErrCorrupt, "http frame trailing bytes")
 	}
-	return msgs, auth, nil
+	if requireGroup {
+		for i := range msgs {
+			if msgs[i].Group != meta.group {
+				return nil, nil, 0, errs.Detail(ErrCorrupt,
+					"frame group %d carries message group %d", meta.group, msgs[i].Group)
+			}
+		}
+	}
+	return msgs, auth, meta.group, nil
 }
 
 // signFrame returns a hex HMAC-SHA256. | signFrame 返回十六进制 HMAC-SHA256。

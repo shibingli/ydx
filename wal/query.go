@@ -68,7 +68,7 @@ func (w *WAL) Read(lsn uint64) (Record, error) {
 // aliases buf/scratch and is valid until the next decode. | readRecordView
 // 解码一条记录但不克隆；返回的 Record 指向 buf/scratch，在下一次解码前有效。
 func (w *WAL) readRecordView(seg *segment, f *os.File, lsn uint64, buf, scratch []byte, header *[recordHeaderSizeEncrypted]byte) (Record, []byte, []byte, error) {
-	off := w.startOffset(seg, lsn)
+	off := w.startOffset(context.Background(), seg, lsn)
 	seg.metaMu.RLock()
 	end := seg.size
 	seg.metaMu.RUnlock()
@@ -395,23 +395,44 @@ func (w *WAL) queryKeyIndex(ctx context.Context, q Query, from, to uint64, fn fu
 			return count, true, err
 		}
 		seg.metaMu.RLock()
-		complete := seg.keyIndexComplete && !seg.keyIndexOverflow
-		loaded := seg.keyIndexLoaded
+		complete := seg.keyIndexLoaded && seg.keyIndexComplete && !seg.keyIndexOverflow && seg.keyIndex != nil
 		seg.metaMu.RUnlock()
 		release := func() {}
+		// resume is the first LSN not yet processed. An index eviction between
+		// bounded windows must resume here, never from from, or already-delivered
+		// hits would be handed to fn twice. | resume 是尚未处理的首个 LSN。窗口
+		// 之间索引被淘汰时必须从这里继续，而不是从 from 重新开始，否则已投递的
+		// 命中会再次交给 fn。
+		resume := from
 		if seg.currentState() == segmentSealed {
 			// Prefer a complete on-disk sidecar; only scan when it is missing,
 			// stale, or was written by an old format. | 优先加载完整侧车；只有
 			// 侧车缺失、陈旧或旧格式时才扫描。
-			if !loaded && !complete {
-				w.ensureSparse(seg)
+			if !complete {
+				w.ensureSparse(ctx, seg)
 				seg.metaMu.RLock()
-				complete = seg.keyIndexComplete && !seg.keyIndexOverflow
+				complete = seg.keyIndexLoaded && seg.keyIndexComplete && !seg.keyIndexOverflow && seg.keyIndex != nil
 				seg.metaMu.RUnlock()
+			}
+			if complete {
+				n, next, ok, err := w.readIndexedKey(ctx, seg, key, q.Key, resume, to, q.Limit-count, fn)
+				count += n
+				resume = next
+				if err != nil {
+					return count, true, err
+				}
+				if ok {
+					continue
+				}
+				// The bounded index cache evicted the index between windows; fall
+				// through to a rebuild or a direct scan instead of silently
+				// returning no rows or duplicating rows. | 有界索引缓存在窗口之间
+				// 淘汰了索引；改为重建或直接扫描，而不是静默返回空结果或重复行。
+				complete = false
 			}
 			if !complete {
 				var err error
-				complete, release, err = w.ensureKeyIndex(seg)
+				complete, release, err = w.ensureKeyIndex(ctx, seg)
 				if err != nil {
 					release()
 					// The segment may have been retired between retain and the
@@ -423,20 +444,22 @@ func (w *WAL) queryKeyIndex(ctx context.Context, q Query, from, to uint64, fn fu
 					}
 					return count, true, err
 				}
+				if complete {
+					n, next, ok, err := w.readIndexedKey(ctx, seg, key, q.Key, resume, to, q.Limit-count, fn)
+					count += n
+					resume = next
+					release()
+					if err != nil {
+						return count, true, err
+					}
+					if ok {
+						continue
+					}
+				}
 			}
-		}
-		if complete {
-			lsns := w.segmentKeyLSNs(seg, key, from, to)
-			n, err := w.readIndexedLSNs(ctx, seg, q.Key, lsns, q.Limit-count, fn)
-			count += n
-			release()
-			if err != nil {
-				return count, true, err
-			}
-			continue
 		}
 		release()
-		n, err := w.scanSegmentForKey(ctx, seg, q.Key, from, to, q.Limit-count, fn)
+		n, err := w.scanSegmentForKey(ctx, seg, q.Key, resume, to, q.Limit-count, fn)
 		count += n
 		if err != nil {
 			return count, true, err
@@ -445,19 +468,148 @@ func (w *WAL) queryKeyIndex(ctx context.Context, q Query, from, to uint64, fn fu
 	return count, true, nil
 }
 
-// segmentKeyLSNs copies one key's LSN list while holding the segment lock. |
-// segmentKeyLSNs 在持有分段锁时复制一个 Key 的 LSN 列表。
-func (w *WAL) segmentKeyLSNs(seg *segment, key string, from, to uint64) []uint64 {
+// keyHitWindow bounds one indexed-window copy. A query never copies an entire
+// Key LSN list at once. | keyHitWindow 限制单次索引窗口复制大小；查询永远不会
+// 一次性复制整个 Key LSN 列表。
+const keyHitWindow = 4096
+
+// keyHit is one indexed key occurrence and its exact record offset when the
+// dense offset table is available. | keyHit 是一次 Key 命中；稠密偏移表可用时
+// 同时携带精确记录偏移。
+type keyHit struct {
+	lsn    uint64
+	offset int64
+}
+
+// keyHitsWindow copies at most keyHitWindow hits at or after from. It returns
+// ok=false when the index is no longer complete and loaded. | keyHitsWindow 复制
+// from 起至多 keyHitWindow 个命中；索引不再完整加载时返回 ok=false。
+func (w *WAL) keyHitsWindow(seg *segment, key string, from, to uint64) ([]keyHit, bool) {
 	seg.metaMu.RLock()
+	defer seg.metaMu.RUnlock()
+	if !seg.keyIndexLoaded || !seg.keyIndexComplete || seg.keyIndexOverflow || seg.keyIndex == nil {
+		return nil, false
+	}
 	lsns := seg.keyIndex[key]
-	out := make([]uint64, 0, len(lsns))
-	for _, lsn := range lsns {
-		if lsn >= from && lsn <= to {
-			out = append(out, lsn)
+	lo := sort.Search(len(lsns), func(i int) bool { return lsns[i] >= from })
+	hi := sort.Search(len(lsns), func(i int) bool { return lsns[i] > to })
+	if lo >= hi {
+		return nil, true
+	}
+	end := lo + keyHitWindow
+	if end > hi {
+		end = hi
+	}
+	hits := make([]keyHit, end-lo)
+	base := seg.baseLSN
+	dense := seg.denseLoaded
+	for i, lsn := range lsns[lo:end] {
+		hits[i].lsn = lsn
+		hits[i].offset = -1
+		if dense {
+			if idx := lsn - base; idx < uint64(len(seg.offsets)) {
+				hits[i].offset = int64(seg.offsets[idx])
+			}
 		}
 	}
-	seg.metaMu.RUnlock()
-	return out
+	return hits, true
+}
+
+// readIndexedKey reads the indexed hits for one key using one fd/buffer setup.
+// Each hit uses its exact dense offset when available, turning the common case
+// into a single positional read; otherwise it falls back to the sparse seek. It
+// returns the first LSN not yet processed so a caller that must rebuild after an
+// index eviction can resume without re-delivering records. |
+// readIndexedKey 使用一次 fd/缓冲设置读取一个 Key 的索引命中。命中在稠密偏移可用
+// 时直接按精确偏移读取（通常只需一次位置读），否则回退到稀疏定位。它返回尚未处理
+// 的首个 LSN，使索引被淘汰后必须重建的调用方可以续读而不重复投递记录。
+func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, key []byte, from, to uint64, limit int, fn func(Record) error) (count int, resume uint64, ok bool, err error) {
+	if err := w.beginRead(); err != nil {
+		return 0, from, false, err
+	}
+	defer w.endRead()
+	fd, err := w.fdcache.acquire(seg.seq)
+	if err != nil {
+		return 0, from, false, err
+	}
+	defer fd.release()
+	if err := validateSegmentIdentity(seg, fd.f); err != nil {
+		return 0, from, false, err
+	}
+	buf := w.getReadBuf()
+	defer w.putReadBuf(buf)
+	scratch := w.getReadScratch()
+	defer w.putReadScratch(scratch)
+	header := w.getReadHeader()
+	defer w.putReadHeader(header)
+	count = 0
+	cursor := from
+	for {
+		if err := ctx.Err(); err != nil {
+			return count, cursor, true, err
+		}
+		hits, ok := w.keyHitsWindow(seg, keyStr, cursor, to)
+		if !ok {
+			return count, cursor, false, nil
+		}
+		if len(hits) == 0 {
+			return count, cursor, true, nil
+		}
+		for _, hit := range hits {
+			if err := ctx.Err(); err != nil {
+				return count, hit.lsn, true, err
+			}
+			rec, nbuf, nscratch, err := w.readKeyHit(seg, fd.f, hit, buf, scratch, header)
+			buf, scratch = nbuf, nscratch
+			if err != nil {
+				if errors.Is(err, ErrNotFound) {
+					// The index named an LSN the file does not hold at that offset.
+					// Fall back to the sparse seek once; if that also misses, the
+					// index and file disagree and the error is real. | 索引命中的
+					// 偏移处没有对应 LSN；回退一次稀疏定位；仍然缺失说明索引与
+					// 文件不一致，错误是真实的。
+					rec, nbuf, nscratch, err = w.readRecordView(seg, fd.f, hit.lsn, buf, scratch, header)
+					buf, scratch = nbuf, nscratch
+				}
+				if err != nil {
+					return count, hit.lsn, true, err
+				}
+			}
+			if !bytes.Equal(rec.Key, key) {
+				continue
+			}
+			count++
+			if fn != nil {
+				if err := fn(rec); err != nil {
+					return count, hit.lsn + 1, true, err
+				}
+			}
+			if limit > 0 && count >= limit {
+				return count, hit.lsn + 1, true, nil
+			}
+		}
+		cursor = hits[len(hits)-1].lsn + 1
+	}
+}
+
+// readKeyHit reads one indexed hit at its exact offset when known. | readKeyHit
+// 在已知精确偏移时读取一次索引命中。
+func (w *WAL) readKeyHit(seg *segment, f *os.File, hit keyHit, buf, scratch []byte, header *[recordHeaderSizeEncrypted]byte) (Record, []byte, []byte, error) {
+	if hit.offset < int64(segmentHeaderSize) {
+		return w.readRecordView(seg, f, hit.lsn, buf, scratch, header)
+	}
+	hdr, payload, nbuf, nscratch, err := w.decodeRecordWindow(seg, f, hit.offset, buf, scratch, header, 4096)
+	if err != nil {
+		return Record{}, nbuf, nscratch, err
+	}
+	if hdr.flags&recordFlagCommitMark != 0 || hdr.codec == codecTxnControl || hdr.lsn != hit.lsn {
+		return Record{}, nbuf, nscratch, ErrNotFound
+	}
+	rec, nscratch, err := w.resolveRecordView(seg, f, hit.offset+int64(hdr.size), hdr, payload, nscratch, header)
+	if err != nil {
+		return Record{}, nbuf, nscratch, err
+	}
+	return rec, nbuf, nscratch, nil
 }
 
 // newRangeReader opens a pinned Reader for a previously computed range. When a
@@ -488,69 +640,6 @@ func (w *WAL) segmentBelowFirstLSN(seg *segment) bool {
 	last := seg.lastLSN
 	seg.metaMu.RUnlock()
 	return last < w.FirstLSN()
-}
-
-// readIndexedLSNs reads a sorted LSN list with one fd/buffer setup and calls fn
-// with a reusable record view. | readIndexedLSNs 用一次 fd/缓冲设置读取有序
-// LSN 列表，并把复用记录视图传给 fn。
-func (w *WAL) readIndexedLSNs(ctx context.Context, seg *segment, key []byte, lsns []uint64, limit int, fn func(Record) error) (int, error) {
-	if len(lsns) == 0 {
-		return 0, nil
-	}
-	if err := w.beginRead(); err != nil {
-		return 0, err
-	}
-	defer w.endRead()
-	fd, err := w.fdcache.acquire(seg.seq)
-	if err != nil {
-		// A concurrent retirement deleted the segment; every indexed record in
-		// it is below FirstLSN now. | 并发退休已删除该分段；其索引记录现在都低于
-		// FirstLSN。
-		if w.segmentBelowFirstLSN(seg) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	defer fd.release()
-	if err := validateSegmentIdentity(seg, fd.f); err != nil {
-		return 0, err
-	}
-	buf := w.getReadBuf()
-	defer w.putReadBuf(buf)
-	scratch := w.getReadScratch()
-	defer w.putReadScratch(scratch)
-	header := w.getReadHeader()
-	defer w.putReadHeader(header)
-	count := 0
-	for _, lsn := range lsns {
-		if err := ctx.Err(); err != nil {
-			return count, err
-		}
-		if lsn < w.FirstLSN() {
-			continue
-		}
-		rec, nbuf, nscratch, err := w.readRecordView(seg, fd.f, lsn, buf, scratch, header)
-		buf, scratch = nbuf, nscratch
-		if err != nil {
-			if errors.Is(err, ErrNotFound) && lsn < w.FirstLSN() {
-				continue
-			}
-			return count, err
-		}
-		if !bytes.Equal(rec.Key, key) {
-			continue
-		}
-		count++
-		if fn != nil {
-			if err := fn(rec); err != nil {
-				return count, err
-			}
-		}
-		if limit > 0 && count >= limit {
-			break
-		}
-	}
-	return count, nil
 }
 
 // scanSegmentForKey scans one segment for an exact key. It is used for active
@@ -615,30 +704,53 @@ func (w *WAL) scanSegmentForKey(ctx context.Context, seg *segment, key []byte, f
 // caller finishes using the installed index. | ensureKeyIndex 在稀疏/Key 索引
 // 缺失或来自旧侧车格式时重建封段索引；同时升级磁盘侧车、把重建结果装入内存并
 // 登记到有界索引缓存，返回的租约须在调用方用完装入的索引后释放。
-func (w *WAL) ensureKeyIndex(seg *segment) (bool, func(), error) {
+func (w *WAL) ensureKeyIndex(ctx context.Context, seg *segment) (bool, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	seg.metaMu.RLock()
-	complete := seg.keyIndexComplete && !seg.keyIndexOverflow
+	complete := seg.keyIndexLoaded && seg.keyIndexComplete && !seg.keyIndexOverflow &&
+		(seg.keyIndex != nil || seg.recordCount == 0)
+	overflow := seg.keyIndexOverflow && seg.keyIndexLoaded
 	size := seg.size
 	seg.metaMu.RUnlock()
 	if complete {
 		return true, func() {}, nil
 	}
+	if overflow {
+		// A segment that overflowed its key budget is deterministic: rebuilding
+		// cannot produce a complete index. Treat overflow as terminal and let the
+		// caller scan this segment instead of rewriting the sidecar on each query. |
+		// 超出 Key 预算的分段是确定性的：重建不可能得到完整索引。把溢出视为终态，
+		// 让调用方扫描该分段，而不是每次查询都重写侧车。
+		return false, func() {}, nil
+	}
 	if size <= int64(segmentHeaderSize) {
 		seg.metaMu.Lock()
 		seg.sparse, seg.sparseLoaded, seg.sparseComplete = nil, true, true
 		seg.keyIndex, seg.keyIndexLoaded, seg.keyIndexComplete, seg.keyIndexOverflow = nil, true, true, false
+		seg.offsets, seg.denseLoaded = nil, true
+		seg.missSidecar = false
 		seg.indexGen++
 		seg.metaMu.Unlock()
 		return true, func() {}, nil
 	}
 	seg.indexMu.Lock()
 	defer seg.indexMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, func() {}, err
+	}
 	seg.metaMu.RLock()
-	complete = seg.keyIndexComplete && !seg.keyIndexOverflow
+	complete = seg.keyIndexLoaded && seg.keyIndexComplete && !seg.keyIndexOverflow &&
+		(seg.keyIndex != nil || seg.recordCount == 0)
+	overflow = seg.keyIndexOverflow && seg.keyIndexLoaded
 	size = seg.size
 	seg.metaMu.RUnlock()
 	if complete {
 		return true, func() {}, nil
+	}
+	if overflow {
+		return false, func() {}, nil
 	}
 	f, err := os.Open(seg.path)
 	if err != nil {
@@ -655,11 +767,12 @@ func (w *WAL) ensureKeyIndex(seg *segment) (bool, func(), error) {
 	if err != nil {
 		return false, func() {}, wrapStorage("stat segment for index rebuild", err)
 	}
-	if info.Size() != size {
+	if info.Size() < size || (!w.opts.readOnly && info.Size() != size) {
 		return false, func() {}, errs.Detail(ErrCorrupt, "segment %[1]d size %[2]d does not match summary %[3]d | 分段 %[1]d 大小 %[2]d 与摘要 %[3]d 不一致",
 			seg.seq, info.Size(), size)
 	}
-	out, err := w.scanSegment(seg, f, int64(segmentHeaderSize), size, scanBase{lastLSN: seg.baseLSN - 1, atHeader: true}, false)
+	out, err := w.scanSegment(ctx, seg, f, int64(segmentHeaderSize), size,
+		scanBase{lastLSN: seg.baseLSN - 1, atHeader: true, confirmedLast: segmentConfirmedLast(seg), confirmedEnd: size}, false)
 	if err != nil {
 		return false, func() {}, err
 	}
@@ -669,6 +782,8 @@ func (w *WAL) ensureKeyIndex(seg *segment) (bool, func(), error) {
 	if out.lastLSN != wantLast || out.recordCount != wantCount || out.size != wantSize {
 		return false, func() {}, errs.Detail(ErrCorrupt, "segment %[1]d index rebuild disagrees with its summary | 分段 %[1]d 索引重建结果与摘要不一致", seg.seq)
 	}
+	// The whole segment was acknowledged, so a valid marker inside it is
+	// confirmed evidence. | 整个分段均已确认，因此其中的有效标记属于已确认证据。
 	seg.metaMu.Lock()
 	seg.indexGen++
 	gen := seg.indexGen
@@ -679,6 +794,11 @@ func (w *WAL) ensureKeyIndex(seg *segment) (bool, func(), error) {
 	seg.keyIndexLoaded = true
 	seg.keyIndexComplete = out.keyIndexComplete
 	seg.keyIndexOverflow = out.keyIndexOverflow
+	if out.offsetsComplete && len(out.offsets) == int(out.recordCount) {
+		seg.offsets = out.offsets
+		seg.denseLoaded = true
+	}
+	seg.missSidecar = false
 	seg.metaMu.Unlock()
 	// Drop a stale LRU entry; the generation check prevents it from clearing
 	// the index installed above. | 丢弃陈旧 LRU 条目；代次校验会阻止它清除
@@ -688,12 +808,22 @@ func (w *WAL) ensureKeyIndex(seg *segment) (bool, func(), error) {
 	// eventually evict it; the lease keeps it valid until the caller is done. |
 	// 把重建索引登记进 LRU，使配置的字节预算最终可以淘汰它；租约保证调用方
 	// 用完前索引仍然有效。
+	var idxOffsets []uint64
+	if out.offsetsComplete && len(out.offsets) == int(out.recordCount) {
+		idxOffsets = out.offsets
+	}
 	release := w.idxcache.adopt(&indexEntry{
-		sparse: out.sparse, keyIndex: out.keyIndex,
+		sparse: out.sparse, keyIndex: out.keyIndex, offsets: idxOffsets,
 		hasKeyIndex: out.keyIndex != nil, keyIndexComplete: out.keyIndexComplete,
 	}, seg, gen)
 	w.counters.keyIndexRebuild.Add(1)
 	if !w.opts.readOnly {
+		// A canceled query must not start a sidecar fsync; the in-memory index is
+		// already installed and the next query can persist it. | 已取消的查询不得
+		// 启动侧车 fsync；内存索引已装好，下次查询可再持久化。
+		if err := ctx.Err(); err != nil {
+			return out.keyIndexComplete && !out.keyIndexOverflow, release, err
+		}
 		// Serialize with Close: after Close's barrier below, closedFlag is set
 		// and no sidecar write may race the next process that takes the
 		// directory lock. | 与 Close 串行：Close 经过屏障后 closedFlag 已置位，
@@ -704,12 +834,26 @@ func (w *WAL) ensureKeyIndex(seg *segment) (bool, func(), error) {
 			if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err == nil {
 				seg.metaMu.Lock()
 				seg.idxCRC = idxCRC
+				seg.missSidecar = false
 				seg.metaMu.Unlock()
 			}
 		}
 		w.idxWriteMu.Unlock()
 	}
 	return out.keyIndexComplete && !out.keyIndexOverflow, release, nil
+}
+
+// segmentConfirmedLast returns the exclusive durable high-water of a segment
+// that has already been acknowledged in full. | segmentConfirmedLast 返回已完整
+// 确认分段的排他持久高水位。
+func segmentConfirmedLast(seg *segment) uint64 {
+	seg.metaMu.RLock()
+	last := seg.lastLSN
+	seg.metaMu.RUnlock()
+	if last == ^uint64(0) {
+		return last
+	}
+	return last + 1
 }
 
 // Verify validates every record, commit marker, and transaction control record
@@ -775,7 +919,8 @@ func (w *WAL) Verify(ctx context.Context) error {
 			_ = f.Close()
 			return err
 		}
-		out, err := w.scanSegment(seg, f, int64(segmentHeaderSize), size, scanBase{lastLSN: base - 1, atHeader: true}, false)
+		out, err := w.scanSegment(ctx, seg, f, int64(segmentHeaderSize), size,
+			scanBase{lastLSN: base - 1, atHeader: true, confirmedLast: wantLast + 1, confirmedEnd: size}, false)
 		_ = f.Close()
 		if err != nil {
 			return err

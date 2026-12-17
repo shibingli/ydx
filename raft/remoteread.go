@@ -96,30 +96,38 @@ type remoteReadResponse struct {
 // heartbeat confirmation round. | handleReadIndexMessage 应答转发的 ReadIndex
 // 请求。持有有效租约的领导者立即应答；否则请求加入下一次心跳确认轮次。
 func (n *Node) handleReadIndexMessage(m *Message) {
+	// Forwarded contexts are exactly epoch+id. Reject other lengths and copy the
+	// bytes so a pending read never pins the whole decoded frame. | 转发上下文固定为
+	// epoch+id。拒绝其它长度并复制字节，避免挂起的读钉住整个解码帧。
+	if len(m.Context) != 16 {
+		return
+	}
+	readContext := append([]byte(nil), m.Context...)
 	if m.Term < n.term {
 		n.send(Message{Type: MsgReadIndexResp, To: m.From, Term: n.term, Reject: true,
-			Index: uint64(n.Leader()), Context: m.Context})
+			Index: uint64(n.Leader()), Context: readContext})
 		return
 	}
 	if n.state != StateLeader {
 		n.send(Message{Type: MsgReadIndexResp, To: m.From, Term: n.term, Reject: true,
-			Index: uint64(n.Leader()), Context: m.Context})
+			Index: uint64(n.Leader()), Context: readContext})
 		return
 	}
 	if !n.conf.isMember(m.From) {
 		return
 	}
+	n.metrics.readIndex.Add(1)
 	if !n.readReady() {
 		if len(n.pendingRemoteRead) >= n.pendingReadLimit {
 			n.send(Message{Type: MsgReadIndexResp, To: m.From, Term: n.term, Reject: true,
-				Index: uint64(n.leader), Context: m.Context})
+				Index: uint64(n.leader), Context: readContext})
 			return
 		}
 		n.pendingRemoteRead = append(n.pendingRemoteRead,
-			remoteReadResponse{from: m.From, context: m.Context})
+			remoteReadResponse{from: m.From, context: readContext})
 		return
 	}
-	n.answerForwardedRead(m.From, m.Context)
+	n.answerForwardedRead(m.From, readContext)
 }
 
 // answerForwardedRead serves a forwarded read after the leader has committed a
@@ -140,6 +148,16 @@ func (n *Node) answerForwardedRead(from NodeID, context []byte) {
 		// | 已同步完成（单投票成员）；立即应答转发的读请求。
 		n.send(Message{Type: MsgReadIndexResp, To: from, Term: n.term,
 			Index: n.committed, Context: context})
+		return
+	}
+	// A forwarded context attached to an active round is held until the round
+	// completes. Bound it by the same parked-read limit so one follower cannot
+	// park an unbounded number of 16-byte contexts between two heartbeats. |
+	// 附加到活动轮次的转发上下文会保留到轮次完成。用与暂存读相同的上限约束它，
+	// 避免单个跟随者在两次心跳之间挂起无界数量的 16 字节上下文。
+	if n.pendingReadLimit > 0 && len(n.readRound.remote) >= n.pendingReadLimit {
+		n.send(Message{Type: MsgReadIndexResp, To: from, Term: n.term, Reject: true,
+			Index: uint64(n.leader), Context: context})
 		return
 	}
 	n.readRound.remote = append(n.readRound.remote, remoteReadResponse{from: from, context: context})

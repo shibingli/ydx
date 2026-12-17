@@ -48,6 +48,7 @@
 ### 单节点
 
 ```go
+ctx := context.Background()
 store := raft.NewMemStorage()
 node, err := raft.New(raft.Config{
     ID:      1,
@@ -58,6 +59,12 @@ if err != nil {
     return err
 }
 defer node.Close()
+// New returns before the single voter's first election finishes; wait for a
+// leader before proposing. | New 返回时单投票成员的首次选举可能尚未完成；
+// 提案前先等待领导者。
+if err := node.WaitReady(ctx); err != nil {
+    return err
+}
 
 res, err := node.Propose(ctx, []byte("set key=value"))
 ```
@@ -156,12 +163,12 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
 
 ### 传输安全与帧上限（生产必读）
 
-- 传输层**默认不认证入站消息**。`NewTCPTransport` / `NewHTTPTransport` 在
-  `SharedSecret` 为空时直接返回 `ErrInvalidConfig`，除非显式设置
+- 传输层**默认不认证入站消息**。`NewTCPTransport` / `NewHTTPTransport` /
+  `NewRDMATransport` 在 `SharedSecret` 为空时直接返回 `ErrInvalidConfig`，除非显式设置
   `AllowInsecure: true`。多节点部署必须配置 `SharedSecret`（至少 16 字节，
   HMAC-SHA256）或 TLS；两者同时使用最稳妥：TLS 负责加密与服务器身份，HMAC 负责
   帧完整性。RDMA 没有内置加密，生产环境应配合 IPsec/MACsec 与 HMAC。`AllowInsecure`
-  只适用于可信网络或已由 TLS/mTLS 在传输之外完成双向认证的场景。
+  只适用于可信网络或已由 TLS/mTLS/IPsec 在传输之外完成双向认证的场景。
 - 同一集群的所有成员必须使用相同的 `SharedSecret`。密钥只从环境变量或密钥管理
   系统读取，不得写入源码、配置样例或日志。
 - `FrameMaxAge`（TCP/HTTP/RDMA，默认 0 关闭）启用 HMAC 覆盖的时间戳与发送方单调
@@ -195,6 +202,74 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
   限制整台主机并发安装数；临时文件在还原后删除，最终快照按正常格式持久化。
 - RDMA 的 `ReadTimeout`（默认 60 秒，负值关闭）关闭长时间收不到完整帧的连接，
   防止停滞对端永久占用注册缓冲区与读协程；正常心跳会让健康连接远低于该值。
+
+### 按组 HMAC 子密钥（DerivePerGroupKeys）
+
+`TCPTransportOptions`、`HTTPTransportOptions` 与 `RDMATransportOptions` 新增
+`DerivePerGroupKeys bool`，默认关闭，线格式与密钥保持版本 1 不变，可与旧版本互操作。
+启用后：
+
+- 每个 Raft 组的 HMAC 密钥为 `HKDF-SHA256(SharedSecret, info = "raft/group/<group>")`；
+- 帧头为版本 2，含 8 字节组 ID；组 ID 与负载由 CRC32C 覆盖，整个帧（magic、
+  版本、标志、组 ID、CRC 与负载）由 HMAC-SHA256 覆盖；
+- 接收方读取帧头声明的组、派生该组子密钥并校验 HMAC；校验通过后组标签才可信，
+  帧内每条消息的组必须等于被认证的组；
+- 必须同时提供 `SharedSecret`；版本 1/2 混用会以帧损坏错误显式拒绝，不会回退或
+  重新解释；
+- 这是线格式变更，要求同一集群（含 `NodeHost` 的全部组）一次升级；每帧多 8 字节，
+  请相应提高 `MaxFrameBytes`/`MaxBodyBytes`；
+- 所有成员共享主密钥，子密钥提供域分离并认证组标签，但不能隔离已掌握主密钥的成员；
+  需要强隔离时使用下面的 `GroupSecrets`。
+
+### 显式按组密钥（GroupSecrets）
+
+`TCPTransportOptions`、`HTTPTransportOptions` 与 `RDMATransportOptions` 新增
+`GroupSecrets map[GroupID][]byte`，用于真正的组间隔离：
+
+- 列出的组直接用自己的密钥签发并校验版本 2 帧，不再从 `SharedSecret` 派生；只持有
+  A 组密钥的成员无法签发或验证 B 组的帧；
+- `GroupSecrets` 隐含版本 2 组绑定线格式（即使 `DerivePerGroupKeys` 为 false），
+  组 ID 与负载由 CRC32C 覆盖，整个帧（magic、版本、标志、组 ID、CRC 与负载）由
+  HMAC 覆盖；
+- 可只配置 `GroupSecrets` 而不配置 `SharedSecret`；未列出的组在配置了
+  `SharedSecret` 时回退到 `HKDF-SHA256(SharedSecret, "raft/group/<group>")`，
+  否则发送与接收都以 `ErrKeyNotFound` 直接失败；
+- 每个组密钥必须非空且至少 16 字节；map 与密钥在构造时复制；
+- 所有服务同一组的对端必须配置相同的组密钥，并同时升级到版本 2 线格式；版本 1/2
+  混用会显式拒绝；
+- 与 `DerivePerGroupKeys` 同时使用时，显式组密钥优先，未列出的组仍使用
+  `HKDF(SharedSecret)`；
+- 未列出的组：发送侧返回 `ErrKeyNotFound`；接收侧在完整帧到达后只丢弃该帧并保留
+  连接，其它组不受影响。
+
+### HTTP 传输服务端要求
+
+`HTTPTransport.Handler()` 只处理请求体，不配置外层 `http.Server`。挂载时必须由
+调用方设置 `ReadHeaderTimeout`（建议 5s）、`ReadTimeout`（建议 60s，至少覆盖一个
+最大帧的传输时间）、`WriteTimeout`（建议 30s）、`IdleTimeout` 与 `MaxHeaderBytes`
+（建议 1 MiB）。传输层的认证前请求体名额（8 个）与 `MaxBodyBytes` 只在进入处理器
+后生效，不能替代服务器超时。
+
+- 发送方无法得知对端的 `MaxBodyBytes`；单个批次的帧超过接收方上限时仍会被投递并
+  以 413 拒绝，交由 Raft 重传；请让所有对端保持一致，或把
+  `MaxProposalBytes`/`SnapshotChunkBytes` 降到最小对端上限以下。
+
+### 流式传输认证前与连接身份约束
+
+- 入站帧先读取并校验 4 字节长度前缀；不超过 4 KiB 的控制帧不占用认证前字节预算；
+  大帧按 32 KiB 分块、随数据实际到达增量预留全局字节预算，HMAC 校验后或出错时
+  立即释放；只发送大帧帧头的连接最多占用一个分块预算；
+- `Close` 会关闭已跟踪连接并唤醒所有等待预算/帧体的协程；
+- RDMA 每帧使用绝对截止时间看门狗，到期直接关闭连接（即使 ydx/rdma 的逐次接收
+  超时被禁用）；`Close` 会停止看门狗并唤醒所有等待者；
+- 每条流式连接在首帧后绑定发送方 NodeID，后续帧切换发送方会被丢弃并关闭连接；
+- `FrameMaxAge` 重放状态按传输实例隔离并以发送方 ID 为键；不要让两个进程在同一
+  传输上以同一 NodeID 发送。不同传输实例各有独立的重放守卫与计数序列。
+
+### 日志项解码分配
+
+日志项计数仍受“剩余线字节 / 4”约束，并改为增量分配（预分配上限 1024）；声明大
+计数但帧体畸形/截断的已认证帧不会再迫使最大 `Entry` 切片分配。合法帧线格式不变。
 - 应用只在日志项**本地持久化后**执行，跟随者不会把尚未落盘的已提交项交给 FSM。
 
 
@@ -216,6 +291,19 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
 - 领导者按每个跟随者的 `match` 封顶心跳中的提交索引；跟随者不会因心跳提交自己
   尚未与领导者校验的冲突后缀。`InstallSnapshot` 与本地快照并发时，旧镜像不会
   回退内存快照基点或配置基点。
+- 心跳响应只是探测提示，**绝不降低 `match`**：跟随者报告比既有 `match` 更短的日志
+  时，领导者从报告位置以 `probe` 状态重新探测（`next = 报告索引 + 1`），探测期间的
+  `AppendEntries` 确认只推进 `next`，只有触及或超过 `match` 的确认才恢复正常复制并
+  重新建立 `match`。持久化 fail-stop 存储不会丢失已确认后缀，因此迟到或存储回滚的
+  心跳报告不得改写提交多数所依赖的复制账本；提交多数继续使用此前已确认的 `match`。
+  重新探测中的跟随者不会被立即选为领导权转移目标。
+- 该边界可观测：`Status().Peers[].ProbeBelowMatch`（JSON `probe_below_match`）为真
+  表示某个跟随者正在重新证明更短的日志，`Stats().ProbeBelowStarts` /
+  `Stats().ProbeBelowRecoveries`（JSON `probe_below_starts` /
+  `probe_below_recoveries`）分别统计进入与恢复次数。**只有 start 没有对应 recovery
+  时应告警**：这表示跟随者尚未重新证明此前确认的前缀，通常意味着它重启后丢失了已确认
+  数据。若存储违反 fail-stop（已确认数据消失），探测能发现分叉，但任何 Raft 实现都
+  无法在事后维持安全性；必须按存储故障处理并人工核验，而不是依赖自动回退。
 - 默认关闭“任意本地读”；`ReadIndex`/`Barrier` 是唯一的线性一致读入口。
 - 一次 `ReadIndex`/`Barrier`/`BatchReadIndex` 返回的索引可用于读取任意多个 key；
   并发读请求会在领导者当前心跳轮次内合并，调用方应把一批读合并到同一个索引，而不是
@@ -313,10 +401,17 @@ node.TransferLeader(ctx, 2)
 
 `SnapshotDir` 非空时，快照文件写入该目录，WAL 仍在 `<dir>/wal`。
 
+- **所有权**：`Node.New` 仅在成功返回节点时接管调用方提供的 `Storage` 与
+  `Transport`；返回错误时调用方保留所有权并必须自行 `Close`（`Load`/引导可能已
+  修改存储）。`NodeHost` 是工厂创建的 `Storage` 与每个 `GroupTransport` 的唯一
+  关闭者，在 `StartGroup` 的每条失败路径、`StopGroup` 与 `Close` 中精确关闭一次；
+  共享基础传输由 `NodeHost` 持有并关闭。
+
 > **格式变更**：WAL 目录自本次重构起由 `ydx/wal` 管理，与此前的 `YDRWAL01`
 > 分段不兼容。升级前必须备份目录；旧 `wal/*.wal` 不会被新版本读取，回退旧版本
-> 也无法读取新格式。快照文件与 `HARDSTATE` 的默认格式未变；启用加密后分别使用
-> 快照版本 3 与硬状态版本 2，未启用加密的旧版本无法读取这些文件。
+> 也无法读取新格式。当前明文快照使用版本 4，加密快照使用版本 5，加密 `HARDSTATE`
+> 使用版本 3；恢复仍兼容旧版本 1/2/3 与硬状态版本 1/2，但升级前的二进制无法读取
+> 新版本文件。回退旧版本前必须保留目录备份并由维护者评估。
 
 - `HARDSTATE` 独立保存 term/vote/commit，恢复时与 WAL 硬状态合并取最高任期与
   对应选票。它使跟随者在安装大型快照镜像期间仍能持久化并应答选票，避免旧 leader
@@ -330,9 +425,10 @@ node.TransferLeader(ctx, 2)
   原子记录，`Append` 在记录与其提交标记同步完成后才返回；分段轮转、稀疏索引、
   META/MANIFEST/RECOVERY 与尾部撕裂截断均由该模块维护。恢复按 LSN 重放记录，
   大日志项使用其平台向量写路径。raft 仍自行维护快照文件与 `HARDSTATE`。
-- 快照文件包含索引、任期、配置、数据长度、CRC32C；默认还包含 SHA-256。仅 CRC
-  模式使用版本 2 头部（带校验标志），恢复同时支持版本 1、2，以及配置了密钥时的
-  版本 3。启用快照加密时使用版本 3 与逐块 AEAD；数据块的附加认证数据绑定头部摘要
+- 快照文件包含索引、任期、配置、数据长度、CRC32C；默认还包含 SHA-256。新的明文
+  版本 4 头部增加校验标志、SHA-256 字段与覆盖索引/任期/配置/标志/校验和的头部摘要；
+  恢复同时支持旧版本 1、2、3。启用快照加密时使用版本 5：在版本 3 布局上增加 KCV
+  与头部摘要，数据块的附加认证数据绑定头部摘要
   （索引、任期、密钥 ID、套件、标志、salt、分块大小与配置）、块序号、长度与结束
   标记，结束标记还绑定明文总长度，防止截断或调换。
 - 快照先落盘，再写 WAL 标记；恢复只信任带标记的快照，避免“快照已写但未提交”
@@ -521,7 +617,8 @@ GOWORK=off CGO_ENABLED=1 CC=clang go test ./... -race
 
 测试覆盖：选举/预投票（含隔离节点不提升任期）、分区与 Check-Quorum、日志冲突
 回退、心跳提交索引按跟随者 match 封顶、分叉后缀不被心跳误提交、重启后较短日志
-重新探测、批量/流水线并发提案、64 分片提案入口与对象复用、快照创建/安装/压缩/
+重新探测（心跳不改写 match，只启动探测，AppendEntries 确认才重新建立）、配置边界
+与重复对端地址校验、批量/流水线并发提案、64 分片提案入口与对象复用、快照创建/安装/压缩/
 高负载快照传输、快照失败不阻塞后续请求、带快照与 FileStorage 重启、WAL 撕裂写/
 损坏恢复/重复追加重试恢复/多分段轮转与标记分段回收、持久化组提交窗口、持久化后
 才 apply、联合共识增删/提升/移除、领导者转移、领导者与跟随者 ReadIndex、单投票
@@ -595,10 +692,19 @@ res, err := host.Propose(ctx, 10, []byte("set key=value"))
 - 帧级 HMAC 认证完整性。`FrameMaxAge > 0` 时帧携带时间戳与发送方单调计数器，
   接收方拒绝过期/未来/重放帧；该模式要求 `SharedSecret` 且所有对端已升级，默认
   关闭。不可信网络仍应优先使用 TLS/mTLS；RDMA 无内置加密，需要 IPsec/MACsec。
+- `SharedSecret` 是主机级共享密钥：同一 `NodeHost` 的所有组共用它，持有密钥的成员
+  可以在帧中声明其它组的 `Group`/`From`。请只让可信成员持有该密钥，成员被移除后
+  轮换密钥；需要组级隔离时应为不同组使用独立的传输实例与密钥。
 - TCP/HTTP/RDMA 的控制/数据双通道允许控制消息越过大数据批次；同一通道内保序。
   依赖传输层全局严格有序的自定义逻辑需要显式处理这种跨通道重排。
 - 多组之间没有全局快照或跨组事务：跨组读可能看到不同日志索引，跨组原子写需要
   应用层 2PC 或把相关 key 放在同一组。
+- `Config` 对时钟与队列参数做上界校验，避免派生时长溢出与无界分配：
+  `TickInterval ≤ 1h`、`ElectionTicks ≤ 65536`、`HeartbeatTicks ≤ 32768`、
+  `ElectionStagger ≤ 1h` 且 `2*ElectionTicks*TickInterval + ElectionStagger` 必须
+  能放入 `time.Duration`；`MaxPendingReads`、`ProposalQueue`、`MessageQueue`、
+  `OutboundQueue`、`MaxInflightMsgs` 上限 1,048,576，`MaxInflightBytes` 上限 1 GiB。
+  每个成员的传输地址必须唯一；重复地址与列表顺序无关地被拒绝，本地 ID 也不例外。
 
 ## 依赖与鸣谢
 

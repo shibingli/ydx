@@ -348,7 +348,7 @@ func TestFileStorageSingleScanRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.Snapshot == nil || rec.Snapshot.Index != 15 || string(rec.Snapshot.Data) != "fifteen" {
+	if rec.Snapshot == nil || rec.Snapshot.Index != 15 || string(snapshotPayloadBytes(t, rec.Snapshot)) != "fifteen" {
 		t.Fatalf("snapshot = %+v", rec.Snapshot)
 	}
 	if len(rec.Entries) != 15 || rec.Entries[0].Index != 16 || rec.Entries[14].Index != 30 {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
@@ -34,20 +35,21 @@ func RDMAAvailable() bool { return ydxrdma.Supported() }
 // Linux/amd64 或 Linux/arm64 与 -tags rdma；ydx/rdma 为纯 Go，不需要 cgo。每个
 // 对端都必须在其 ListenAddr 上服务。
 func NewRDMATransport(opts RDMATransportOptions) (*RDMATransport, error) {
-	if opts.ListenAddr == "" {
-		return nil, errs.Detail(ErrInvalidConfig, "RDMA ListenAddr is required")
+	// Validate options before probing the device so an empty or short secret
+	// fails closed on every platform, matching TCP and HTTP. | 在探测设备前校验选项，
+	// 使空密钥或过短密钥在所有平台都与 TCP/HTTP 一样直接拒绝。
+	if err := validateRDMAOptions(opts); err != nil {
+		return nil, err
 	}
 	if !RDMAAvailable() {
 		return nil, errs.Detail(ErrUnsupported, "libibverbs is not available | libibverbs 不可用")
 	}
-	if opts.FrameMaxAge < 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge must not be negative")
-	}
-	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret")
-	}
 	backend := &rdmaBackend{opts: opts}
-	st, err := newStreamTransport(backend, opts.ListenAddr, opts.SharedSecret, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, opts.FrameMaxAge)
+	keys, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets)
+	if err != nil {
+		return nil, err
+	}
+	st, err := newStreamTransport(backend, opts.ListenAddr, keys, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, opts.FrameMaxAge)
 	if err != nil {
 		return nil, err
 	}
@@ -178,12 +180,19 @@ func (b *rdmaBackend) dial(ctx context.Context, addr string) (io.ReadWriteCloser
 // rdmaFrameConn exchanges one complete stream frame as a sequence of RDMA
 // messages. Outbound connections are used only by the peer's writer goroutine
 // and inbound connections only by its reader goroutine, which matches
-// ydx/rdma's single-goroutine Conn model. | rdmaFrameConn 将完整流帧作为一串
-// RDMA 消息交换。出站连接只由对端写协程使用，入站连接只由读协程使用，符合
-// ydx/rdma 的单协程 Conn 模型。
+// ydx/rdma's single-goroutine Conn model. SetReadDeadline installs an absolute
+// per-frame watchdog that closes the connection on expiry, so a stalled peer
+// cannot pin a reader even when ydx/rdma's per-receive timeout is disabled. |
+// rdmaFrameConn 将完整流帧作为一串 RDMA 消息交换。出站连接只由对端写协程使用，
+// 入站连接只由读协程使用，符合 ydx/rdma 的单协程 Conn 模型。SetReadDeadline 安装
+// 绝对逐帧看门狗，到期即关闭连接，因此即使 ydx/rdma 的逐次接收超时被禁用，停滞对端
+// 也无法占住读取者。
 type rdmaFrameConn struct {
 	c     *ydxrdma.Conn
 	chunk int
+
+	deadlineMu    sync.Mutex
+	deadlineTimer *time.Timer
 }
 
 // Read implements io.Reader. RDMA uses message mode. | Read 实现 io.Reader。RDMA
@@ -198,8 +207,44 @@ func (c *rdmaFrameConn) Write([]byte) (int, error) {
 	return 0, errs.Detail(ErrUnsupported, "RDMA transport uses message frames | RDMA 传输使用消息帧")
 }
 
+// SetReadDeadline implements the deadline interface used by the stream reader.
+// A non-zero deadline arms a watchdog that closes the connection when the whole
+// frame has not completed; a zero deadline disarms it. | SetReadDeadline 实现流
+// 读取使用的截止时间接口。非零截止时间启用看门狗，在整帧未完成时关闭连接；零值撤销。
+func (c *rdmaFrameConn) SetReadDeadline(deadline time.Time) error {
+	c.deadlineMu.Lock()
+	if c.deadlineTimer != nil {
+		c.deadlineTimer.Stop()
+		c.deadlineTimer = nil
+	}
+	if !deadline.IsZero() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			c.deadlineMu.Unlock()
+			_ = c.c.Close()
+			return nil
+		}
+		c.deadlineTimer = time.AfterFunc(remaining, func() {
+			// The frame did not complete within its absolute deadline. Closing the
+			// connection interrupts a blocked receive and makes the reader exit. |
+			// 帧未在绝对截止时间内完成。关闭连接会打断阻塞的接收并让读取者退出。
+			_ = c.c.Close()
+		})
+	}
+	c.deadlineMu.Unlock()
+	return nil
+}
+
 // Close implements io.Closer. | Close 实现 io.Closer。
-func (c *rdmaFrameConn) Close() error { return c.c.Close() }
+func (c *rdmaFrameConn) Close() error {
+	c.deadlineMu.Lock()
+	if c.deadlineTimer != nil {
+		c.deadlineTimer.Stop()
+		c.deadlineTimer = nil
+	}
+	c.deadlineMu.Unlock()
+	return c.c.Close()
+}
 
 // sendFrame sends one frame as consecutive chunk messages. It batches chunks to
 // amortize doorbells while keeping each message within one registered slot.
@@ -257,11 +302,24 @@ func (c *rdmaFrameConn) sendFrame(frame []byte) error {
 	return flush()
 }
 
-// recvFrame reassembles one frame from consecutive chunk messages. | recvFrame
-// 从连续分块消息重组一个帧。
-func (c *rdmaFrameConn) recvFrame(max int) ([]byte, error) {
+// rdmaFrameInitialCap bounds the buffer allocated from the first chunk header.
+// The reassembly buffer grows with chunks actually received, so a peer that
+// sends one header claiming a maximum-size frame cannot pin that much memory.
+// | rdmaFrameInitialCap 限制首个分块头触发的缓冲区分配。重组缓冲区按实际收到的
+// 分块增长，因此只发送一个声明最大帧的头部的对端无法占用那么多内存。
+const rdmaFrameInitialCap = 64 << 10
+
+// recvFrame reassembles one frame from consecutive chunk messages. chunk is
+// called before each payload is appended with the frame total and payload size;
+// returning false aborts reassembly and releases the registered buffer, which
+// bounds memory when the transport's pre-authentication budget is exhausted or
+// the frame deadline has passed. | recvFrame 从连续分块消息重组一个帧。追加每个
+// 负载前调用 chunk，传入帧总大小与负载大小；返回 false 会中止重组并释放注册缓冲区，
+// 在传输的认证前预算耗尽或帧截止时间已过时限制内存。
+func (c *rdmaFrameConn) recvFrame(max int, chunk func(total, payload int) bool) ([]byte, error) {
 	var frame []byte
-	var total, expected uint32
+	var total uint32
+	started := false
 	for {
 		b, n, err := c.c.RecvBuffer()
 		if err != nil {
@@ -276,26 +334,34 @@ func (c *rdmaFrameConn) recvFrame(max int) ([]byte, error) {
 			_ = c.c.Release(b)
 			return nil, err
 		}
-		if total == 0 {
+		if !started {
+			started = true
 			total = chunkTotal
-			frame = make([]byte, total)
+			capacity := int(total)
+			if capacity > rdmaFrameInitialCap {
+				capacity = rdmaFrameInitialCap
+			}
+			frame = make([]byte, 0, capacity)
 		}
-		if chunkTotal != total || offset != expected {
+		if chunkTotal != total || offset != uint32(len(frame)) {
 			_ = c.c.Release(b)
 			return nil, errs.Detail(ErrCorrupt, "RDMA chunk total=%d offset=%d want %d/%d",
-				chunkTotal, offset, total, expected)
+				chunkTotal, offset, total, len(frame))
 		}
 		payload := n - rdmaChunkHeaderLen
 		if payload <= 0 || uint64(offset)+uint64(payload) > uint64(total) {
 			_ = c.c.Release(b)
 			return nil, errs.Detail(ErrCorrupt, "RDMA chunk payload %d", payload)
 		}
-		copy(frame[offset:offset+uint32(payload)], b.Bytes()[rdmaChunkHeaderLen:n])
+		if chunk != nil && !chunk(int(total), payload) {
+			_ = c.c.Release(b)
+			return nil, errPreAuthBudget
+		}
+		frame = append(frame, b.Bytes()[rdmaChunkHeaderLen:n]...)
 		if rerr := c.c.Release(b); rerr != nil {
 			return nil, mapRDMAError(rerr)
 		}
-		expected += uint32(payload)
-		if expected == total {
+		if uint32(len(frame)) == total {
 			return frame, nil
 		}
 	}

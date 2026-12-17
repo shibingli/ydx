@@ -8,6 +8,7 @@ import (
 // indexEntry is one cached sparse/Key index. | indexEntry 是一个缓存的稀疏/Key 索引。
 type indexEntry struct {
 	keyIndex map[string][]uint64
+	offsets  []uint64
 	elem     *list.Element
 	cache    *indexCache
 	// seg/gen identify the segment fields installed from this entry so an
@@ -207,6 +208,8 @@ func (c *indexCache) removeLocked(e *indexEntry) {
 			s.keyIndex = nil
 			s.keyIndexLoaded = false
 			s.keyIndexComplete = false
+			s.offsets = nil
+			s.denseLoaded = false
 		}
 		s.metaMu.Unlock()
 	}
@@ -247,6 +250,7 @@ func (c *indexCache) stats() (int64, int64) {
 // estimateSize approximates the retained memory. | estimateSize 估算保留内存。
 func (e *indexEntry) estimateSize() int64 {
 	n := int64(len(e.sparse)) * 24
+	n += int64(len(e.offsets)) * 8
 	for k, lsns := range e.keyIndex {
 		n += int64(len(k)) + int64(len(lsns))*8
 	}

@@ -308,6 +308,13 @@ type txnControl struct {
 // encodeTxnControlPayload encodes a transaction control payload. | encodeTxnControlPayload 编码事务控制负载。
 func encodeTxnControlPayload(tc txnControl) []byte {
 	buf := make([]byte, txnControlBaseSize+len(tc.writeKeys)*txnKeyDigestSize)
+	return encodeTxnControlPayloadInto(buf, tc)
+}
+
+// encodeTxnControlPayloadInto encodes into a caller buffer of the exact size. |
+// encodeTxnControlPayloadInto 编码到大小精确的调用方缓冲。
+func encodeTxnControlPayloadInto(buf []byte, tc txnControl) []byte {
+	buf = buf[:txnControlBaseSize+len(tc.writeKeys)*txnKeyDigestSize]
 	buf[txnOffKind] = tc.kind
 	buf[txnOffHashAlg] = tc.hashAlg
 	binary.LittleEndian.PutUint64(buf[txnOffCommitSeq:], tc.commitSeq)
@@ -328,10 +335,14 @@ func parseTxnControlPayload(p []byte) (txnControl, error) {
 	if len(p) < txnControlBaseSize || (len(p)-txnControlBaseSize)%txnKeyDigestSize != 0 {
 		return txnControl{}, errs.Detail(ErrCorrupt, "bad transaction control payload length %[1]d | 事务控制负载长度 %[1]d 非法", len(p))
 	}
-	n := int(binary.LittleEndian.Uint32(p[txnOffWriteKeyNum:]))
-	if n < 0 || txnControlBaseSize+n*txnKeyDigestSize != len(p) {
-		return txnControl{}, errs.Detail(ErrCorrupt, "transaction write-key count %[1]d does not match payload | 事务写键数量 %[1]d 与负载不匹配", n)
+	n64 := uint64(binary.LittleEndian.Uint32(p[txnOffWriteKeyNum:]))
+	if uint64(txnControlBaseSize)+n64*uint64(txnKeyDigestSize) != uint64(len(p)) {
+		return txnControl{}, errs.Detail(ErrCorrupt, "transaction write-key count %[1]d does not match payload | 事务写键数量 %[1]d 与负载不匹配", n64)
 	}
+	// The equality above proves n64 fits in len(p), so the conversion is safe on
+	// 32-bit platforms as well. | 上式相等证明 n64 不超过 len(p)，因此在 32 位平台
+	// 上转换为 int 也安全。
+	n := int(n64)
 	tc := txnControl{
 		kind:        p[txnOffKind],
 		hashAlg:     p[txnOffHashAlg],

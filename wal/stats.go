@@ -35,6 +35,7 @@ type counters struct {
 	cleanupErrors     atomic.Uint64
 	recTruncated      atomic.Int64
 	recMissingLSNs    atomic.Uint64
+	missingSegments   atomic.Uint64
 }
 
 // snapshot reads every counter. | snapshot 读取全部计数器。
@@ -70,5 +71,6 @@ func (c *counters) snapshot() (s Stats) {
 	s.CleanupErrors = c.cleanupErrors.Load()
 	s.RecoveryTruncatedBytes = c.recTruncated.Load()
 	s.RecoveryMissingLSNs = c.recMissingLSNs.Load()
+	s.RecoveryMissingSegments = c.missingSegments.Load()
 	return s
 }

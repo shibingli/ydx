@@ -18,7 +18,7 @@ const (
 	walDirName          = "wal"
 	snapshotDirName     = "snapshots"
 	hardStateFileName   = "HARDSTATE"
-	hardStateTempSuffix = ".tmp"
+	hardStateTempPrefix = "HARDSTATE-"
 	lockFileName        = "LOCK"
 	groupDirPrefix      = "group-"
 	snapshotFileSuffix  = ".snap"
@@ -31,15 +31,23 @@ const (
 	walSegmentSuffix = ".wal"
 	walLockFileName  = "wal.lock"
 
-	snapshotMagic   = "YDRSNP01"
-	snapshotVersion = byte(1)
-	// snapshotVersionCRCOnly adds a checksum-flags byte and omits the SHA-256
-	// comparison. The 32-byte hash field remains reserved for a fixed layout. |
-	// snapshotVersionCRCOnly 增加校验和标志字节并省略 SHA-256 比较；32 字节哈希
-	// 字段仍保留以维持固定布局。
-	snapshotVersionCRCOnly = byte(2)
-	snapshotFlagSHA256     = byte(1 << 0)
-	maxConfBytes           = 4 << 20
+	snapshotMagic = "YDRSNP01"
+	// snapshotVersionLegacySHA is the original plaintext layout with an
+	// unconditional SHA-256 trailer and no header digest. | snapshotVersionLegacySHA
+	// 是原始明文布局：无条件携带 SHA-256 尾部且没有头部摘要。
+	snapshotVersionLegacySHA = byte(1)
+	// snapshotVersionLegacyCRC adds a checksum-flags byte and may omit the SHA-256
+	// comparison while keeping the 32-byte field reserved. It remains readable. |
+	// snapshotVersionLegacyCRC 增加校验和标志字节，可省略 SHA-256 比较并保留 32 字节
+	// 字段；该格式仍可读取。
+	snapshotVersionLegacyCRC = byte(2)
+	// snapshotVersion is the new plaintext layout: flags, the payload SHA-256
+	// field and a header digest covering index, term, configuration, flags and
+	// checksums. | snapshotVersion 是新明文布局：标志、负载 SHA-256 字段，以及覆盖
+	// 索引、任期、配置、标志与校验和的头部摘要。
+	snapshotVersion    = byte(4)
+	snapshotFlagSHA256 = byte(1 << 0)
+	maxConfBytes       = 4 << 20
 )
 
 // SnapshotChecksum selects the integrity check written for new snapshot images.
@@ -97,12 +105,12 @@ type FileStorageOptions struct {
 	// 不测试崩溃持久性的临时基准与测试。
 	NoSync bool
 	// SnapshotChecksum selects the integrity check for new snapshot images.
-	// Existing v1 and v2 files remain readable while snapshot encryption is
-	// disabled or during the AllowPlaintextFiles migration; encrypted v3 files
-	// remain readable with the key ring. Default CRC32C + SHA-256. |
-	// SnapshotChecksum 选择新快照镜像的完整性校验。快照加密未启用或处于
-	// AllowPlaintextFiles 迁移期时，已有 v1/v2 文件仍可读取；加密 v3 文件在有密钥环
-	// 时仍可读取。默认 CRC32C + SHA-256。
+	// Existing v1/v2 plaintext and v3 encrypted files remain readable; new
+	// plaintext files use v4 with a header digest, and encrypted files use v5 with
+	// a key check value and header digest. Default CRC32C + SHA-256. |
+	// SnapshotChecksum 选择新快照镜像的完整性校验。已有 v1/v2 明文与 v3 加密文件仍可
+	// 读取；新明文文件使用带头部摘要的 v4，加密文件使用带密钥校验值与头部摘要的 v5。
+	// 默认 CRC32C + SHA-256。
 	SnapshotChecksum SnapshotChecksum
 }
 
@@ -112,6 +120,7 @@ type FileStorage struct {
 	wlog             *walStore
 	cipher           *dataCipher
 	snapshot         *Snapshot
+	stagedImages     map[string]struct{}
 	lockFile         *os.File
 	dir              string
 	walDir           string
@@ -168,20 +177,25 @@ func NewFileStorage(opts FileStorageOptions) (*FileStorage, error) {
 		snapshotKeep:     opts.SnapshotKeep,
 		snapshotChecksum: opts.SnapshotChecksum,
 		cipher:           cipher,
+		stagedImages:     make(map[string]struct{}),
 	}
 	if err := os.MkdirAll(s.walDir, 0o700); err != nil {
+		cipher.wipe()
 		return nil, errs.Wrap(err, ErrStorage)
 	}
 	if err := os.MkdirAll(s.snapDir, 0o700); err != nil {
+		cipher.wipe()
 		return nil, errs.Wrap(err, ErrStorage)
 	}
 	lockPath := filepath.Join(opts.Dir, lockFileName)
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		cipher.wipe()
 		return nil, errs.Wrap(err, ErrStorage)
 	}
 	if err := lockDirectory(lockFile); err != nil {
 		_ = lockFile.Close()
+		cipher.wipe()
 		return nil, errs.WrapDetail(err, ErrStorageLocked, "%s", lockPath)
 	}
 	s.lockFile = lockFile
@@ -189,7 +203,11 @@ func NewFileStorage(opts FileStorageOptions) (*FileStorage, error) {
 	// by a process that crashed mid-write. | 目录锁使清理崩溃进程遗留的临时快照
 	// 文件变得安全。
 	cleanupSnapshotTemps(s.snapDir)
-	_ = os.Remove(s.hsPath + hardStateTempSuffix)
+	if temps, err := filepath.Glob(filepath.Join(s.dir, hardStateTempPrefix+"*.tmp")); err == nil {
+		for _, temp := range temps {
+			_ = os.Remove(temp)
+		}
+	}
 	return s, nil
 }
 
@@ -209,6 +227,57 @@ func (s *FileStorage) StageSnapshot(uint64, uint64) (SnapshotStage, error) {
 		return nil, errs.Wrap(err, ErrStorage)
 	}
 	return f, nil
+}
+
+// registerStagedImage records an image written by StageSnapshotImage. The next
+// Persist carrying that file writes only its marker instead of rewriting the
+// image. | registerStagedImage 登记 StageSnapshotImage 写好的镜像。随后携带该文件的
+// Persist 只写标记，不再重写镜像。
+func (s *FileStorage) registerStagedImage(path string) {
+	if path == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	s.mu.Lock()
+	if s.closed {
+		// A stage that commits after Close can never receive a marker; remove the
+		// finalized image instead of registering an unreachable file. | 关闭后完成
+		// 的暂存永远等不到标记；删除已定稿镜像，而不是登记一个不可达文件。
+		s.mu.Unlock()
+		_ = os.Remove(clean)
+		return
+	}
+	if s.stagedImages == nil {
+		s.stagedImages = make(map[string]struct{})
+	}
+	s.stagedImages[clean] = struct{}{}
+	s.mu.Unlock()
+}
+
+// unregisterStagedImage drops a registration for an image that was never
+// referenced by a marker. | unregisterStagedImage 注销一个从未被标记引用的镜像登记。
+func (s *FileStorage) unregisterStagedImage(path string) {
+	if path == "" {
+		return
+	}
+	clean := filepath.Clean(path)
+	s.mu.Lock()
+	delete(s.stagedImages, clean)
+	s.mu.Unlock()
+}
+
+// takeStagedImage consumes a registered image path. The caller must hold s.mu. |
+// takeStagedImage 消费一个已登记镜像路径；调用方必须持有 s.mu。
+func (s *FileStorage) takeStagedImage(path string) bool {
+	if path == "" || len(s.stagedImages) == 0 {
+		return false
+	}
+	clean := filepath.Clean(path)
+	if _, ok := s.stagedImages[clean]; !ok {
+		return false
+	}
+	delete(s.stagedImages, clean)
+	return true
 }
 
 // cleanupSnapshotTemps removes partial snapshot files from a prior crash. | cleanupSnapshotTemps
@@ -251,7 +320,13 @@ func (s *FileStorage) loadLocked() (Recovery, error) {
 	}
 	var snap *Snapshot
 	if marker.found {
-		snap, err = readSnapshotFileWith(s.snapshotPath(marker.index, marker.term), s.cipher)
+		// Recovery keeps the image file-backed: the apply worker streams it to a
+		// StreamingRestoreFSM or reads a bounded fallback, never retaining a whole
+		// local image on the heap. The metadata read still verifies the header
+		// digest, payload CRC/SHA and every encrypted chunk. | 恢复保持镜像由文件支持：
+		// apply 协程流式交给 StreamingRestoreFSM，或有界回退读取，绝不在堆中保留整份
+		// 本地镜像。元数据读取仍校验头部摘要、负载 CRC/SHA 与每个加密分块。
+		snap, err = readSnapshotMetadataWith(s.snapshotPath(marker.index, marker.term), s.cipher)
 		if err != nil {
 			_ = w.close()
 			if errors.Is(err, ErrInvalidConfig) || errors.Is(err, ErrInvalidKey) ||
@@ -265,6 +340,10 @@ func (s *FileStorage) loadLocked() (Recovery, error) {
 			return Recovery{}, errs.Detail(ErrCorrupt,
 				"snapshot file %d/%d does not match marker %d/%d",
 				snap.Index, snap.Term, marker.index, marker.term)
+		}
+		if err := validateConfState(snap.ConfState); err != nil {
+			_ = w.close()
+			return Recovery{}, errs.Wrap(err, ErrCorrupt)
 		}
 	}
 	if err := s.mergeHardStateFile(&rec.hs); err != nil {
@@ -299,17 +378,36 @@ func (s *FileStorage) Persist(batch PersistBatch) error {
 	// 递增。此处忽略旧镜像，避免较晚完成的本地快照在更新的 InstallSnapshot 之后
 	// 回退 WAL 标记与内存基点；其硬状态仍会持久化。
 	if s.snapshot != nil && batch.Snapshot.Index <= s.snapshot.Index {
-		if batch.HardState != nil {
-			return s.wlog.append(PersistBatch{HardState: batch.HardState})
+		// An image staged for this stale snapshot is unreferenced: a newer base
+		// already won. Remove it and consume the registration so it cannot be
+		// mistaken for a future final image. | 为该陈旧快照暂存的镜像已无引用：
+		// 更新的基点已胜出。删除并消费登记，避免被误认为未来的最终镜像。
+		if s.takeStagedImage(batch.Snapshot.file) {
+			_ = os.Remove(batch.Snapshot.file)
+		}
+		// Do not silently discard log mutations that accompany a stale snapshot;
+		// PersistBatch is atomic and callers are entitled to have them applied. |
+		// 不得静默丢弃随陈旧快照一起提交的日志变更；PersistBatch 是原子的，调用方有权
+		// 要求这些变更生效。
+		if batch.HardState != nil || batch.Truncate != 0 || len(batch.Entries) > 0 {
+			return s.wlog.append(PersistBatch{
+				HardState: batch.HardState, Truncate: batch.Truncate, Entries: batch.Entries,
+			})
 		}
 		return nil
 	}
 	// Ordering: the snapshot file is written first, then the WAL marker is made
 	// durable. Recovery only trusts snapshots named by a marker, so a crash
-	// before the marker leaves the previous log intact. | 顺序：先写快照文件，再持久化
-	// WAL 标记。恢复只信任带标记的快照，因此标记前的崩溃会保留旧日志。
-	if err := s.writeSnapshotFile(batch.Snapshot, s.noSync); err != nil {
-		return err
+	// before the marker leaves the previous log intact. An encrypted chunked
+	// install already wrote and fsynced its final image through the AEAD stage;
+	// only the marker remains. | 顺序：先写快照文件，再持久化 WAL 标记。恢复只信任带
+	// 标记的快照，因此标记前的崩溃会保留旧日志。加密分块安装已通过 AEAD 暂存写入并
+	// fsync 最终镜像，此时只差标记。
+	stagedImage := s.takeStagedImage(batch.Snapshot.file)
+	if !stagedImage {
+		if err := s.writeSnapshotFile(batch.Snapshot, s.noSync); err != nil {
+			return err
+		}
 	}
 	// A local compaction snapshot can share the active segment: entries after
 	// the snapshot base are still valid and recovery skips older ones. An
@@ -325,6 +423,11 @@ func (s *FileStorage) Persist(batch PersistBatch) error {
 		SnapshotReplacesLog: batch.SnapshotReplacesLog,
 	}
 	if err := s.wlog.append(marker); err != nil {
+		if stagedImage && batch.Snapshot.file != "" {
+			// No marker references this image, so it is unreferenced garbage. |
+			// 没有标记引用该镜像，它属于无引用的垃圾文件。
+			_ = os.Remove(batch.Snapshot.file)
+		}
 		return err
 	}
 	// Only the index and term of the newest snapshot are needed for staleness
@@ -386,5 +489,16 @@ func (s *FileStorage) Close() error {
 		}
 		s.lockFile = nil
 	}
+	// Best-effort zeroization: drop the raft-side master keys and derived AEAD
+	// cache after the WAL and lock are closed. Registered staged images have no
+	// durable marker (a sticky persist failure or a crash-before-marker leaves
+	// them registered), so remove them before releasing the directory lock. |
+	// 尽力清零：关闭 WAL 与锁之后丢弃 raft 侧主密钥与派生 AEAD 缓存。已登记的暂存
+	// 镜像没有持久标记（粘性持久化失败或标记前崩溃会留下登记），因此在释放目录锁前删除。
+	for path := range s.stagedImages {
+		_ = os.Remove(path)
+	}
+	s.cipher.wipe()
+	s.stagedImages = nil
 	return err
 }

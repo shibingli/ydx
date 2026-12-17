@@ -21,6 +21,11 @@ func RestoreDir(ctx context.Context, backupDir, walDir string) error {
 	if backupDir == "" || walDir == "" {
 		return errs.Detail(ErrInvalidOptions, "backup and WAL directories must not be empty | 备份目录与 WAL 目录不得为空")
 	}
+	// A trailing separator makes filepath.Dir return the destination itself and
+	// would place the restore temp directory inside it. | 尾部分隔符会让
+	// filepath.Dir 返回目标目录自身，并把恢复临时目录建在其中。
+	backupDir = filepath.Clean(backupDir)
+	walDir = filepath.Clean(walDir)
 	if ctx == nil {
 		ctx = context.Background()
 	}

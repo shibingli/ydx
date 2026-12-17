@@ -44,6 +44,7 @@ func newDataCipher(opts EncryptionOptions) (*dataCipher, error) {
 	}
 	chunkSize, err := encryptionChunkSize(opts.ChunkSize)
 	if err != nil {
+		ring.wipe()
 		return nil, err
 	}
 	cipher := &dataCipher{
@@ -60,6 +61,7 @@ func newDataCipher(opts EncryptionOptions) (*dataCipher, error) {
 			key := ring.keys[id]
 			suite, ok := key.suite.walSuite()
 			if !ok {
+				ring.wipe()
 				return nil, errs.Detail(ErrInvalidKey,
 					"WAL encryption supports only AES-256-GCM and SM4-GCM, key %d uses %s | WAL 加密仅支持 AES-256-GCM 与 SM4-GCM，密钥 %d 使用 %s",
 					key.id, key.suite, key.id, key.suite)
@@ -68,6 +70,7 @@ func newDataCipher(opts EncryptionOptions) (*dataCipher, error) {
 		}
 		walRing, err := wal.NewKeyRing(active.id, walKeys...)
 		if err != nil {
+			ring.wipe()
 			return nil, errs.Wrap(err, ErrInvalidKey)
 		}
 		cipher.walRing = walRing
@@ -78,6 +81,18 @@ func newDataCipher(opts EncryptionOptions) (*dataCipher, error) {
 // encrypts reports whether a target is enabled. | encrypts 报告某个目标是否启用。
 func (c *dataCipher) encrypts(target EncryptionTargets) bool {
 	return c != nil && c.targets&target != 0
+}
+
+// wipe clears the key ring copied into this storage. The ydx/wal key ring keeps
+// its own copies and has no wipe API, so this is best-effort for the raft-side
+// material. | wipe 清零本存储持有的密钥环副本。ydx/wal 密钥环保留自己的副本且
+// 没有清零接口，因此这里只能尽力清零 raft 侧材料。
+func (c *dataCipher) wipe() {
+	if c == nil {
+		return
+	}
+	c.active.Store(nil)
+	c.ring.wipe()
 }
 
 // activeKey returns the current write key. | activeKey 返回当前写密钥。

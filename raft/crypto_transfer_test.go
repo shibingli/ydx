@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -95,6 +97,31 @@ func TestEncryptedChunkedSnapshotTransfer(t *testing.T) {
 	}
 	if learnerRaw[8] != snapshotVersionEncrypted {
 		t.Fatalf("learner snapshot version = %d, want %d", learnerRaw[8], snapshotVersionEncrypted)
+	}
+	if bytes.Contains(learnerRaw, payload[:32]) {
+		t.Fatal("learner final snapshot contains plaintext payload")
+	}
+	// The encrypted install stages the final image chunk by chunk; no temporary
+	// stage may retain plaintext, and none may survive the install. |
+	// 加密安装逐块暂存最终镜像；任何临时暂存都不得保留明文，也不得在安装后残留。
+	entries, err := os.ReadDir(filepath.Join(learnerStore.dir, snapshotDirName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), snapshotTempPrefix) {
+			t.Fatalf("staged temp survived encrypted install: %s", entry.Name())
+		}
+		if entry.IsDir() {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(learnerStore.dir, snapshotDirName, entry.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, payload[:32]) {
+			t.Fatalf("snapshot file %s contains plaintext payload", entry.Name())
+		}
 	}
 	snap := leader.latestSnapshot
 	if snap == nil || snap.crypto == nil || snap.file == "" {

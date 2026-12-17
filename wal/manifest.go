@@ -2,6 +2,7 @@ package wal
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,6 +25,13 @@ const (
 	manifestKindCheckpoint = byte(3)
 	manifestKindTruncate   = byte(4)
 	manifestKindCreated    = byte(5)
+
+	// manifestFlagDataSynced marks a sealed segment whose bytes were synced
+	// before this record was written. Old readers ignore the unused flag byte;
+	// NoSync recovery requires it before trusting a sealed summary. |
+	// manifestFlagDataSynced 标记封段字节在写入本记录前已同步。旧读取方会忽略
+	// 该未使用标志字节；NoSync 恢复只信任带此标志的封段摘要。
+	manifestFlagDataSynced = byte(1 << 0)
 )
 
 // Manifest record offsets. | MANIFEST 记录字段偏移。
@@ -52,6 +60,7 @@ const (
 // manifestRecord is one 120-byte manifest entry. | manifestRecord 是一条 120 字节 MANIFEST 记录。
 type manifestRecord struct {
 	kind         byte
+	flags        byte
 	seq          uint64
 	baseLSN      uint64
 	lastLSN      uint64
@@ -74,6 +83,7 @@ func encodeManifestRecord(dst []byte, r manifestRecord) {
 	copy(dst[mfOffMagic:], manifestMagic)
 	binary.LittleEndian.PutUint16(dst[mfOffVersion:], manifestVersion)
 	dst[mfOffKind] = r.kind
+	dst[mfOffFlags] = r.flags
 	binary.LittleEndian.PutUint32(dst[mfOffHeaderSize:], manifestHeaderSize)
 	binary.LittleEndian.PutUint64(dst[mfOffSeq:], r.seq)
 	binary.LittleEndian.PutUint64(dst[mfOffBaseLSN:], r.baseLSN)
@@ -107,6 +117,7 @@ func decodeManifestRecord(p []byte) (manifestRecord, error) {
 	}
 	r := manifestRecord{
 		kind:         p[mfOffKind],
+		flags:        p[mfOffFlags],
 		seq:          binary.LittleEndian.Uint64(p[mfOffSeq:]),
 		baseLSN:      binary.LittleEndian.Uint64(p[mfOffBaseLSN:]),
 		lastLSN:      binary.LittleEndian.Uint64(p[mfOffLastLSN:]),
@@ -133,6 +144,12 @@ func decodeManifestRecord(p []byte) (manifestRecord, error) {
 	}
 	if r.kind == manifestKindTruncate && r.baseLSN == 0 {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "manifest truncate watermark has baseLSN 0 | MANIFEST 截断水位 baseLSN 为 0")
+	}
+	if r.kind != manifestKindTruncate && r.kind != manifestKindRetire &&
+		(r.baseLSN == 0 || r.lastLSN < r.baseLSN-1) {
+		return manifestRecord{}, errs.Detail(ErrCorrupt,
+			"manifest record seq %d has invalid LSN range %d..%d | MANIFEST 记录 seq %d 的 LSN 区间 %d..%d 非法",
+			r.seq, r.baseLSN, r.lastLSN, r.seq, r.baseLSN, r.lastLSN)
 	}
 	return r, nil
 }
@@ -297,6 +314,7 @@ func (d *manifestData) apply(r manifestRecord, dir string) error {
 		s.idxCRC = r.idxCRC
 		s.commitSeq = r.commitSeq
 		s.createdNano = r.createdNano
+		s.syncedSeal = r.kind == manifestKindCheckpoint || r.flags&manifestFlagDataSynced != 0
 		s.metaMu.Unlock()
 		if r.kind == manifestKindSegment {
 			s.setState(segmentSealed)
@@ -435,6 +453,12 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 		for ; off+int(manifestHeaderSize) <= len(data); off += int(manifestHeaderSize) {
 			r, err := decodeManifestRecord(data[off : off+int(manifestHeaderSize)])
 			if err != nil {
+				if errors.Is(err, ErrUnsupported) {
+					// Never truncate records written by a newer binary: that would
+					// destroy forward-compatible evidence. | 绝不截断更新版本写入的
+					// 记录：那会破坏向前兼容的证据。
+					return nil, false, false, err
+				}
 				// A valid record after the invalid one means middle corruption; a
 				// pure tail is an append that was never confirmed. | 无效记录之后仍有
 				// 有效记录说明中间损坏；单纯的尾部是未确认的追加。
@@ -856,7 +880,7 @@ func (m *manifest) rewrite(data manifestData) error {
 		created := s.createdNano
 		if s.currentState() == segmentSealed || s.recordCount > 0 || s.size > int64(segmentHeaderSize) {
 			records = append(records, manifestRecord{
-				kind: manifestKindSegment, seq: seq, baseLSN: baseLSN, lastLSN: s.lastLSN,
+				kind: manifestKindSegment, flags: sealedFlags(s), seq: seq, baseLSN: baseLSN, lastLSN: s.lastLSN,
 				segmentBytes: uint64(s.size), recordCount: s.recordCount, minTime: s.minTime,
 				maxTime: s.maxTime, segmentCRC: s.crc, idxCRC: s.idxCRC, walID: walID,
 				createdNano: created, commitSeq: s.commitSeq,
@@ -945,6 +969,18 @@ func (m *manifest) rewrite(data manifestData) error {
 	m.data = data
 	m.summaryMu.Unlock()
 	return nil
+}
+
+// sealedFlags encodes durable seal evidence for a kind=1 record. | sealedFlags
+// 编码 kind=1 记录的封段持久性证据。
+func sealedFlags(s *segment) byte {
+	s.metaMu.RLock()
+	synced := s.syncedSeal
+	s.metaMu.RUnlock()
+	if synced {
+		return manifestFlagDataSynced
+	}
+	return 0
 }
 
 // segmentCount returns the number of known segment summaries. | segmentCount

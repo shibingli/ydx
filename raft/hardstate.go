@@ -69,11 +69,14 @@ func (s *FileStorage) PersistHardState(hs *HardState) error {
 	if err != nil {
 		return err
 	}
-	tmp := s.hsPath + hardStateTempSuffix
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	// A unique temp file avoids following a pre-planted HARDSTATE.tmp symlink and
+	// makes each write independent of stale crash leftovers. | 唯一临时文件避免跟随
+	// 预置的 HARDSTATE.tmp 符号链接，并使每次写入不受崩溃残留影响。
+	f, err := os.CreateTemp(s.dir, hardStateTempPrefix+"*.tmp")
 	if err != nil {
 		return errs.Wrap(err, ErrStorage)
 	}
+	tmp := f.Name()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmp)

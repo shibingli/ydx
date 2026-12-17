@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 )
@@ -108,13 +111,146 @@ func TestHTTPTransportDelivery(t *testing.T) {
 	}
 }
 
+// captureRoundTripper records outbound HTTP body sizes. | captureRoundTripper
+// 记录出站 HTTP 请求体大小。
+type captureRoundTripper struct {
+	mu    sync.Mutex
+	sizes []int
+}
+
+// RoundTrip implements http.RoundTripper. | RoundTrip 实现 http.RoundTripper。
+func (c *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.sizes = append(c.sizes, len(body))
+	c.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusNoContent,
+		Body:       io.NopCloser(bytes.NewReader(nil)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+// TestHTTPMergedFrameSplitsAtBodyLimit verifies coalescing never posts a frame
+// larger than the receiver's body cap. | TestHTTPMergedFrameSplitsAtBodyLimit
+// 验证合并不会投递超过接收方请求体上限的帧。
+func TestHTTPMergedFrameSplitsAtBodyLimit(t *testing.T) {
+	capture := &captureRoundTripper{}
+	tr, err := NewHTTPTransport(HTTPTransportOptions{
+		ID: 1, AllowInsecure: true, MaxBodyBytes: 600,
+		Client: &http.Client{Transport: capture},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &httpPeer{
+		ctrl: make(chan []Message, 16), data: make(chan []Message, 16),
+		stop: make(chan struct{}), addr: "http://example.invalid",
+	}
+	for i := 0; i < 8; i++ {
+		p.ctrl <- []Message{{Type: MsgHeartbeat, From: 1, To: 2, Term: 1,
+			Context: bytes.Repeat([]byte("c"), 100)}}
+	}
+	done := make(chan struct{})
+	tr.wg.Add(1)
+	go func() {
+		tr.peerLoop(p)
+		close(done)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		capture.mu.Lock()
+		n := len(capture.sizes)
+		capture.mu.Unlock()
+		if n >= 8 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("posted %d frames, want 8 split batches", n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(p.stop)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("peer loop did not stop")
+	}
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	for i, size := range capture.sizes {
+		if size > 600 {
+			t.Fatalf("frame %d posted %d bytes, body limit 600", i, size)
+		}
+	}
+	if len(capture.sizes) != 8 {
+		t.Fatalf("posted %d frames, want 8", len(capture.sizes))
+	}
+}
+
+// blockedRoundTripper blocks until the request context is cancelled. |
+// blockedRoundTripper 阻塞到请求上下文被取消。
+type blockedRoundTripper struct {
+	entered chan struct{}
+	done    chan struct{}
+	once    sync.Once
+}
+
+// RoundTrip implements http.RoundTripper. | RoundTrip 实现 http.RoundTripper。
+func (b *blockedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	b.once.Do(func() { close(b.entered) })
+	<-req.Context().Done()
+	close(b.done)
+	return nil, req.Context().Err()
+}
+
+// TestHTTPTransportCloseCancelsPosts verifies Close cancels an in-flight POST
+// and waits for its peer loop. | TestHTTPTransportCloseCancelsPosts 验证 Close
+// 取消在途 POST 并等待对端协程退出。
+func TestHTTPTransportCloseCancelsPosts(t *testing.T) {
+	block := &blockedRoundTripper{entered: make(chan struct{}), done: make(chan struct{})}
+	tr, err := NewHTTPTransport(HTTPTransportOptions{
+		ID: 1, AllowInsecure: true, Client: &http.Client{Transport: block},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.UpdatePeer(2, "http://example.invalid")
+	if err := tr.Send(context.Background(), []Message{{Type: MsgHeartbeat, From: 1, To: 2, Term: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-block.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("POST did not start")
+	}
+	closed := make(chan struct{})
+	go func() {
+		_ = tr.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not wait for the in-flight POST")
+	}
+	select {
+	case <-block.done:
+	default:
+		t.Fatal("POST context was not cancelled")
+	}
+}
+
 // TestRDMATransportUnsupported checks the default build's explicit failure.
 // | TestRDMATransportUnsupported 检查默认构建的显式失败。
 func TestRDMATransportUnsupported(t *testing.T) {
 	if RDMAAvailable() {
 		t.Skip("RDMA is available in this build")
 	}
-	_, err := NewRDMATransport(RDMATransportOptions{ListenAddr: "127.0.0.1:1"})
+	_, err := NewRDMATransport(RDMATransportOptions{ListenAddr: "127.0.0.1:1", AllowInsecure: true})
 	if !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("error = %v, want ErrUnsupported", err)
 	}
@@ -195,5 +331,56 @@ func TestStreamFrameLengthCap(t *testing.T) {
 	binary.BigEndian.PutUint32(header[:], ^uint32(0))
 	if _, _, err := readStreamFrame(bytes.NewReader(header[:]), nil, 0); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("huge frame error = %v, want ErrTooLarge", err)
+	}
+}
+
+// deadlineConn records write deadlines and buffers writes. | deadlineConn 记录写
+// 截止时间并缓冲写入。
+type deadlineConn struct {
+	buf      bytes.Buffer
+	deadline time.Time
+	sets     int
+}
+
+// Read implements io.Reader. | Read 实现 io.Reader。
+func (c *deadlineConn) Read([]byte) (int, error) { return 0, io.EOF }
+
+// Write implements io.Writer. | Write 实现 io.Writer。
+func (c *deadlineConn) Write(p []byte) (int, error) { return c.buf.Write(p) }
+
+// Close implements io.Closer. | Close 实现 io.Closer。
+func (c *deadlineConn) Close() error { return nil }
+
+// SetWriteDeadline records the deadline. | SetWriteDeadline 记录截止时间。
+func (c *deadlineConn) SetWriteDeadline(t time.Time) error {
+	c.deadline = t
+	c.sets++
+	return nil
+}
+
+// TestWriteFrameSetsDeadline verifies a stalled peer cannot pin the writer
+// goroutine without a deadline. | TestWriteFrameSetsDeadline 验证停滞对端无法在
+// 没有截止时间的情况下占住写协程。
+func TestWriteFrameSetsDeadline(t *testing.T) {
+	c := &deadlineConn{}
+	before := time.Now()
+	if err := writeFrame(c, []byte("frame"), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if c.sets != 1 {
+		t.Fatalf("deadline set %d times, want 1", c.sets)
+	}
+	if c.deadline.Before(before.Add(900 * time.Millisecond)) {
+		t.Fatalf("deadline %v is too early", c.deadline)
+	}
+	if c.buf.String() != "frame" {
+		t.Fatalf("written %q", c.buf.String())
+	}
+	noDeadline := &deadlineConn{}
+	if err := writeFrame(noDeadline, []byte("x"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if noDeadline.sets != 0 {
+		t.Fatalf("zero timeout set %d deadlines", noDeadline.sets)
 	}
 }
