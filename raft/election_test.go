@@ -126,7 +126,13 @@ func TestLargeClusterPreVoteSubsetElectsLeader(t *testing.T) {
 		cfg.PreVoteSubsetThreshold = 8
 		cfg.PreVoteSubsetExtra = 2
 		cfg.ElectionStagger = time.Millisecond
-		cfg.TickInterval = time.Millisecond
+		// 17 nodes under CI/race scheduling need a realistic check-quorum
+		// interval; a 1ms tick makes a healthy leader step down while heartbeats
+		// are merely delayed. This test targets bounded pre-vote, not minimum
+		// timing. | 17 节点在 CI/race 调度下需要现实的法定人数检查间隔；1ms tick
+		// 会让健康领导者仅因心跳延迟而降级。本测试针对有界 pre-vote，而非极限时序。
+		cfg.TickInterval = 5 * time.Millisecond
+		cfg.ElectionTicks = 10
 	})
 	leader := c.waitLeader(5 * time.Second)
 	if leader == nil {
