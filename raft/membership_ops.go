@@ -99,6 +99,26 @@ func (n *Node) appendNormalBatch(batch []*proposal) {
 	}
 }
 
+// applyLeaderPersist advances the local durable prefix only when the batch was
+// enqueued by the current leader term and log generation. A callback from a
+// previous term can complete after a step-down, log truncation and re-election;
+// counting it would advance self.match over entries this node never durably
+// stored, and a later commit could then be lost after a crash. | 仅当批次由当前
+// 领导者任期与日志代次入队时，applyLeaderPersist 才推进本地持久前缀。旧任期回调
+// 可能在降级、日志截断并重新当选后完成；计入它会让 self.match 越过本节点从未持久化
+// 的日志项，之后的提交可能在崩溃后丢失。
+func (n *Node) applyLeaderPersist(term, epoch, index uint64) {
+	if n.state != StateLeader || n.term != term || n.logEpoch != epoch {
+		return
+	}
+	n.persistedIndex = max64(n.persistedIndex, index)
+	n.advanceApply()
+	if self := n.progress[n.id]; self != nil {
+		self.match = max64(self.match, index)
+		self.next = self.match + 1
+	}
+}
+
 // appendNormalChunk appends one already byte-bounded chunk and persists it as
 // one batch. | appendNormalChunk 追加一个已按字节限定的分块并作为一批持久化。
 func (n *Node) appendNormalChunk(batch []*proposal) {
@@ -140,17 +160,17 @@ func (n *Node) appendNormalChunk(batch []*proposal) {
 	// 复制。跟随者可在领导者仍写入时持久化并确认；领导者在 persistedIndex 推进前
 	// 不会计入自己的副本，因此不会提前提交。顺序写延迟因此少一次 fsync。
 	n.broadcastAppend()
+	term, epoch := n.term, n.logEpoch
 	seq := n.persistEntries(entries, 0)
 	n.deferAction(seq, func(err error) {
-		if err != nil || n.state != StateLeader {
+		if err != nil {
 			return
 		}
-		n.persistedIndex = max64(n.persistedIndex, lastNew)
-		n.advanceApply()
-		if self := n.progress[n.id]; self != nil {
-			self.match = max64(self.match, lastNew)
-			self.next = self.match + 1
-			self.state = replicate
+		n.applyLeaderPersist(term, epoch, lastNew)
+		if n.state == StateLeader && n.term == term && n.logEpoch == epoch {
+			if self := n.progress[n.id]; self != nil {
+				self.state = replicate
+			}
 		}
 	})
 }
@@ -236,17 +256,13 @@ func (n *Node) handleConfProposal(p *proposal) {
 	// can be replicated before the leader's local fsync completes. | 配置在日志项
 	// 进入日志时立即生效，因此可以在领导者本地 fsync 完成前复制。
 	n.broadcastAppend()
+	term, epoch := n.term, n.logEpoch
 	seq := n.persistEntries([]Entry{entry}, 0)
 	n.deferAction(seq, func(err error) {
-		if err != nil || n.state != StateLeader {
+		if err != nil {
 			return
 		}
-		n.persistedIndex = max64(n.persistedIndex, entry.Index)
-		n.advanceApply()
-		if self := n.progress[n.id]; self != nil {
-			self.match = max64(self.match, entry.Index)
-			self.next = self.match + 1
-		}
+		n.applyLeaderPersist(term, epoch, entry.Index)
 	})
 }
 
@@ -303,17 +319,13 @@ func (n *Node) maybeAutoLeave() {
 		n.cfg.OnConfChange(next.confState())
 	}
 	n.broadcastAppend()
+	term, epoch := n.term, n.logEpoch
 	seq := n.persistEntries([]Entry{entry}, 0)
 	n.deferAction(seq, func(err error) {
-		if err != nil || n.state != StateLeader {
+		if err != nil {
 			return
 		}
-		n.persistedIndex = max64(n.persistedIndex, entry.Index)
-		n.advanceApply()
-		if self := n.progress[n.id]; self != nil {
-			self.match = max64(self.match, entry.Index)
-			self.next = self.match + 1
-		}
+		n.applyLeaderPersist(term, epoch, entry.Index)
 	})
 }
 

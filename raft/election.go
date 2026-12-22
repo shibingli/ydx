@@ -632,6 +632,16 @@ func (n *Node) stopElectionTimer() {
 	}
 }
 
+// maxControlWaiters bounds queued Campaign and Snapshot callers. A campaign
+// resolves on the next election timeout and a snapshot on the next capture, so
+// a caller that keeps retrying without a deadline must not grow either slice
+// without bound. The queue is only a convenience for concurrent callers; the
+// work itself is one election or one snapshot at a time. | maxControlWaiters
+// 限制排队的 Campaign 与 Snapshot 调用者。竞选在下一次选举超时解决，快照在下一次
+// 捕获解决，因此无期限重试的调用者不得让任一队列无界增长。队列只是并发调用者的
+// 便利，实际工作始终是一次选举或一张快照。
+const maxControlWaiters = 64
+
 // handleCampaignRequest responds to a forced Campaign call. | handleCampaignRequest
 // 响应强制 Campaign 调用。
 func (n *Node) handleCampaignRequest(req *campaignRequest) {
@@ -641,6 +651,10 @@ func (n *Node) handleCampaignRequest(req *campaignRequest) {
 	}
 	if !n.conf.isVoter(n.id) {
 		sendErr(req.done, ErrNotLeader)
+		return
+	}
+	if len(n.campaignWaiters) >= maxControlWaiters {
+		sendErr(req.done, ErrTooManyWaiters)
 		return
 	}
 	n.campaignWaiters = append(n.campaignWaiters, req.done)

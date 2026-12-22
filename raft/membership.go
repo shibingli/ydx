@@ -305,6 +305,31 @@ func setQuorumIndex(set map[NodeID]struct{}, progress map[NodeID]*progress, self
 	return idx[len(idx)-(len(set)/2+1)]
 }
 
+// checkAddressUnique rejects an address already assigned to another member.
+// Duplicate addresses are not a quorum change but they make the transport
+// directory ambiguous: two IDs would dial the same endpoint, and a stale entry
+// could route messages to the wrong voter. Empty addresses are allowed because
+// some transports resolve peers by ID. | checkAddressUnique 拒绝已分配给其它成员的
+// 地址。重复地址不改变法定人数，但会让传输层地址目录产生歧义：两个 ID 拨号同一端点，
+// 陈旧条目可能把消息路由到错误的投票成员。空地址允许，因为部分传输按 ID 解析对端。
+func (m *membership) checkAddressUnique(id NodeID, addr string) error {
+	key := canonicalPeerAddr(addr)
+	if key == "" {
+		return nil
+	}
+	for other, existing := range m.addrs {
+		if other == id {
+			continue
+		}
+		if canonicalPeerAddr(existing) == key {
+			return errs.Detail(ErrInvalidConfig,
+				"node %d address %q is already used by node %d | 节点 %d 的地址 %q 已被节点 %d 使用",
+				id, addr, other, id, addr, other)
+		}
+	}
+	return nil
+}
+
 // apply returns the configuration produced by cc. It never mutates the receiver.
 // | apply 返回 cc 产生的配置，不会修改接收者。
 func (m *membership) apply(cc ConfChange) (*membership, error) {
@@ -316,6 +341,9 @@ func (m *membership) apply(cc ConfChange) (*membership, error) {
 		}
 		if next.joint() {
 			return nil, errs.Detail(ErrConfChangeInProgress, "joint configuration")
+		}
+		if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
+			return nil, err
 		}
 		next.votersOut = cloneSet(next.voters)
 		next.learnersOut = cloneSet(next.learners)
@@ -366,6 +394,9 @@ func (m *membership) apply(cc ConfChange) (*membership, error) {
 		if next.joint() {
 			return nil, errs.Detail(ErrConfChangeInProgress, "joint configuration")
 		}
+		if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
+			return nil, err
+		}
 		next.learners[cc.NodeID] = struct{}{}
 		if cc.Addr != "" {
 			next.addrs[cc.NodeID] = cc.Addr
@@ -396,6 +427,9 @@ func (m *membership) apply(cc ConfChange) (*membership, error) {
 		}
 		if cc.Addr == "" {
 			return nil, errs.Detail(ErrInvalidConfig, "node %d address is empty", cc.NodeID)
+		}
+		if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
+			return nil, err
 		}
 		next.addrs[cc.NodeID] = cc.Addr
 	default:

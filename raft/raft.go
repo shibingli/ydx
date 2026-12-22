@@ -1093,11 +1093,16 @@ func (n *Node) stepPtr(m *Message) {
 		return
 	}
 	// A member that holds the shared secret must not be able to retain an
-	// unbounded backlog by sending data faster than the disk persists it. The
-	// check is advisory (the persist queue may overshoot by one message), but it
-	// stops proportional growth from repeated appends or snapshots. |
-	// 持有共享密钥的成员不得通过以高于磁盘持久化的速率发送数据来保留无界积压。该检查
-	// 是近似的（持久队列可能超出一条消息），但能阻止重复追加或快照带来的按比例增长。
+	// unbounded persist backlog by sending data faster than the disk persists
+	// it. This budget covers bytes already queued for durability; decoded
+	// messages still waiting in the bounded receive lanes are bounded separately
+	// by MessageQueue/OutboundQueue and by the transport's pre-authentication
+	// byte budget. The check is intentionally advisory: one message may overshoot
+	// while it is being admitted, but repeated appends cannot grow the queue
+	// proportionally without bound. | 持有共享密钥的成员不得以高于磁盘持久化的速率
+	// 发送数据来保留无界持久化积压。该预算覆盖已排入持久化的字节；仍等待在有界接收
+	// 通道中的已解码消息由 MessageQueue/OutboundQueue 与传输层认证前字节预算单独约束。
+	// 该检查有意保持近似：单条消息在准入时可能越界，但重复追加不会让队列按比例无界增长。
 	if isDataMessage(m.Type) && n.cfg.MaxInboundBytes > 0 {
 		if n.inboundBytes.Load() >= n.cfg.MaxInboundBytes {
 			n.metrics.messagesDropped.Add(1)

@@ -133,9 +133,11 @@
 // Config.MaxSnapshotReceiveBytes caps the accepted image,
 // NodeHostConfig.MaxSnapshotInstalls (default 2) bounds concurrent chunked
 // installs on one host, and a busy slot makes the leader retry later. Chunk
-// messages are an opt-in extension and require every peer to support them.
-// Without chunking, a leader logs an explicit error when a snapshot cannot fit
-// instead of retrying silently. |
+// messages are enabled by default for images above 4 MiB (or the transport
+// frame limit when smaller) and require every peer to understand MsgSnapChunk;
+// set DisableSnapshotAutoChunk before a mixed-version rolling upgrade, or
+// SnapshotChunkBytes for explicit control. Without chunking, a leader logs an
+// explicit error when a snapshot cannot fit instead of retrying silently. |
 // 入站消息默认不认证。因此 NewTCPTransport、NewHTTPTransport 与 NewRDMATransport 在
 // SharedSecret 为空时拒绝创建，除非显式设置 AllowInsecure；所有多节点部署必须配置 TLS 和/或至少
 // 16 字节的 SharedSecret，并建议同时使用以获得加密与帧完整性。FrameMaxAge 增加
@@ -144,8 +146,10 @@
 // 保密。TCP MaxFrameBytes 与 HTTP MaxBodyBytes 必须大于最大快照
 // 的编码大小，除非启用分块。Config.SnapshotChunkBytes 通过逐块确认的
 // MsgSnapChunk 传输大镜像，解除传输帧上限；接收端仍会重组完整镜像，因此协议上限
-// 256 MiB 仍然有效。分块消息是显式扩展，要求所有对端支持。未启用分块时，快照无法
-// 放下会让领导者记录明确错误，而不是静默重试。
+// 256 MiB 仍然有效。大于 4 MiB（或更小的传输帧上限）的镜像默认自动分块，要求所有
+// 对端理解 MsgSnapChunk；混合版本滚动升级前应设置 DisableSnapshotAutoChunk，或用
+// SnapshotChunkBytes 显式控制。未启用分块时，快照无法放下会让领导者记录明确错误，
+// 而不是静默重试。
 //
 // Committed entries are applied only after the local WAL persist completes, so a
 // crash cannot expose effects of an entry that was never durable locally. WAL

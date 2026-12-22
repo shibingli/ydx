@@ -21,12 +21,13 @@ import (
 )
 
 const (
-	// httpBodySlots bounds concurrent inbound bodies buffered before HMAC
-	// verification, so an unauthenticated client cannot make the server hold an
-	// unbounded number of MaxBodyBytes buffers. | httpBodySlots 限制 HMAC 校验前
-	// 并发缓冲的入站请求体数量，避免未认证客户端让服务端持有无界的 MaxBodyBytes
-	// 缓冲区。
-	httpBodySlots = 8
+	// preAuthBodyTimeout bounds how long an unauthenticated HTTP handler may
+	// spend reading one request body. The byte budget bounds retained memory;
+	// this deadline bounds the time a slow-body client can hold a handler
+	// goroutine and its connection. | preAuthBodyTimeout 限制未认证 HTTP 处理器
+	// 读取一个请求体的最长时间。字节预算约束保留内存；该截止时间约束慢速 body
+	// 客户端占用处理器协程与连接的时间。
+	preAuthBodyTimeout = 60 * time.Second
 	// defaultHTTPPath is the endpoint used when HTTPTransportOptions.Path is
 	// empty; scheme prefixes are recognized in peer addresses. | defaultHTTPPath
 	// 是 HTTPTransportOptions.Path 为空时的端点；scheme 前缀用于识别对端地址。
@@ -106,6 +107,29 @@ type HTTPTransportOptions struct {
 	// Raft 重传；因此请在对端之间保持一致，或把 MaxProposalBytes/SnapshotChunkBytes
 	// 降到最小对端上限以下。
 	MaxBodyBytes int64
+	// MaxPreAuthBytes bounds the total declared size of request bodies buffered
+	// before HMAC verification. Zero derives max(2*MaxBodyBytes, 16 MiB), so the
+	// default 64 MiB frame limit permits two maximum-sized frames concurrently.
+	// The value is raised to MaxBodyBytes when smaller, otherwise one legitimate
+	// maximum frame could never be admitted. The body-slot count still applies
+	// independently, so many small frames remain concurrent. |
+	// MaxPreAuthBytes 限制 HMAC 校验前缓冲的请求体声明总大小。零值推导为
+	// max(2*MaxBodyBytes, 16 MiB)，因此默认 64 MiB 帧上限允许两张最大帧并发。小于
+	// MaxBodyBytes 时会被抬高到 MaxBodyBytes，否则一张合法的最大帧永远无法进入。
+	// 预算按实际到达字节增量记账，不信任 Content-Length。 |
+	// MaxPreAuthBytes bounds the total body bytes buffered before HMAC
+	// verification. Zero derives max(2*MaxBodyBytes, 16 MiB), so the default
+	// 64 MiB frame limit permits two maximum-sized frames. Values below
+	// MaxBodyBytes are raised to it. The budget is charged incrementally from
+	// bytes actually read, never from Content-Length.
+	MaxPreAuthBytes int64
+	// BodyReadTimeout bounds one inbound body read. Zero uses 60s. It is a
+	// defense-in-depth deadline on top of the server's ReadTimeout: a client
+	// that declares a large body and then sends nothing is disconnected instead
+	// of holding a handler forever. | BodyReadTimeout 限制单次入站请求体读取。
+	// 零值使用 60 秒。它是在服务端 ReadTimeout 之上的纵深防御截止时间：声明大 body
+	// 却不发送数据的客户端会被断开，而不是永久占住处理器。
+	BodyReadTimeout time.Duration
 	// Queue is the per-peer outbound queue length. Default 64. | Queue 是每对端
 	// 出站队列长度，默认 64。
 	Queue int
@@ -142,24 +166,25 @@ type HTTPTransportOptions struct {
 // middleware. | HTTPTransport 以带认证的二进制 POST 体传递 Raft 消息，易挂载到现有
 // HTTP 服务器、TLS 终结器与认证中间件之后。
 type HTTPTransport struct {
-	client      *http.Client
-	peers       map[NodeID]*httpPeer
-	handler     atomic.Pointer[func(Message)]
-	stopCh      chan struct{}
-	path        string
-	keys        *frameKeyring
-	id          NodeID
-	maxBody     int64
-	queue       int
-	frameMaxAge time.Duration
-	authSeq     atomic.Uint64
-	authTS      atomic.Int64
-	incarnation uint64
-	replay      *replayGuard
+	client          *http.Client
+	peers           map[NodeID]*httpPeer
+	handler         atomic.Pointer[func(Message)]
+	stopCh          chan struct{}
+	path            string
+	keys            *frameKeyring
+	id              NodeID
+	maxBody         int64
+	queue           int
+	frameMaxAge     time.Duration
+	bodyReadTimeout time.Duration
+	authSeq         atomic.Uint64
+	authTS          atomic.Int64
+	incarnation     uint64
+	replay          *replayGuard
 
 	drops atomic.Uint64
 
-	bodySlots chan struct{}
+	preAuth *preAuthGate
 	// keysMu serializes keyring use against Close's wipe. Send, post and the
 	// inbound Handler take the read lock around every key selection or MAC; Close
 	// takes the write lock after its peer loops have stopped before zeroing the
@@ -199,6 +224,25 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 	if opts.MaxBodyBytes <= 0 {
 		opts.MaxBodyBytes = 64 << 20
 	}
+	preAuthBytes := opts.MaxPreAuthBytes
+	if preAuthBytes <= 0 {
+		preAuthBytes = opts.MaxBodyBytes
+		if preAuthBytes <= 1<<62 {
+			preAuthBytes *= 2
+		}
+		if preAuthBytes < 16<<20 {
+			preAuthBytes = 16 << 20
+		}
+	}
+	if preAuthBytes < opts.MaxBodyBytes {
+		preAuthBytes = opts.MaxBodyBytes
+	}
+	if opts.BodyReadTimeout == 0 {
+		opts.BodyReadTimeout = preAuthBodyTimeout
+	}
+	if opts.BodyReadTimeout < 0 {
+		return nil, errs.Detail(ErrInvalidConfig, "BodyReadTimeout must not be negative")
+	}
 	if opts.Queue <= 0 {
 		opts.Queue = 64
 	}
@@ -223,20 +267,21 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &HTTPTransport{
-		id:          opts.ID,
-		path:        opts.Path,
-		client:      opts.Client,
-		keys:        keys,
-		maxBody:     opts.MaxBodyBytes,
-		queue:       opts.Queue,
-		frameMaxAge: opts.FrameMaxAge,
-		incarnation: newIncarnation(),
-		replay:      newReplayGuard(opts.FrameMaxAge),
-		peers:       make(map[NodeID]*httpPeer),
-		stopCh:      make(chan struct{}),
-		bodySlots:   make(chan struct{}, httpBodySlots),
-		ctx:         ctx,
-		cancel:      cancel,
+		id:              opts.ID,
+		path:            opts.Path,
+		client:          opts.Client,
+		keys:            keys,
+		maxBody:         opts.MaxBodyBytes,
+		queue:           opts.Queue,
+		frameMaxAge:     opts.FrameMaxAge,
+		bodyReadTimeout: opts.BodyReadTimeout,
+		incarnation:     newIncarnation(),
+		replay:          newReplayGuard(opts.FrameMaxAge),
+		peers:           make(map[NodeID]*httpPeer),
+		stopCh:          make(chan struct{}),
+		preAuth:         newPreAuthGate(preAuthBytes),
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 	if t.client == nil {
 		t.client = &http.Client{Timeout: 30 * time.Second}
@@ -579,15 +624,18 @@ func (t *HTTPTransport) peerURL(addr string) string {
 // slow-header client cannot pin a goroutine before this handler runs, and it
 // SHOULD set ReadTimeout large enough to receive one maximum-sized frame (for
 // example 60s), WriteTimeout (for example 30s), IdleTimeout, and a
-// MaxHeaderBytes bound. The transport's own pre-authentication body slots and
-// MaxBodyBytes limit apply only after the handler is entered. | Handler 返回入站
-// HTTP 处理器，可用 net/http 或 router.HandleRaw 挂载。
+// MaxHeaderBytes bound. The transport additionally bounds actual pre-auth body
+// bytes with MaxPreAuthBytes and applies BodyReadTimeout to each body read, so
+// a client that declares a large body and sends nothing is disconnected even
+// when the surrounding server has no ReadTimeout. | Handler 返回入站 HTTP
+// 处理器，可用 net/http 或 router.HandleRaw 挂载。
 //
 // Handler 只管理请求体，不配置外层 http.Server。服务端必须设置
 // ReadHeaderTimeout（例如 5 秒），避免慢速帧头客户端在进入本处理器前占住协程；还应
 // 设置足以接收一个最大帧的 ReadTimeout（例如 60 秒）、WriteTimeout（例如 30 秒）、
-// IdleTimeout 与 MaxHeaderBytes 上限。传输自身的认证前请求体名额与 MaxBodyBytes
-// 限制只在进入处理器后生效。
+// IdleTimeout 与 MaxHeaderBytes 上限。传输层还会用 MaxPreAuthBytes 约束实际到达的
+// 认证前请求体字节，并对每次读取应用 BodyReadTimeout，因此即使外层服务端未设置
+// ReadTimeout，声明大 body 却发送空数据的客户端也会被断开。
 func (t *HTTPTransport) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -603,30 +651,44 @@ func (t *HTTPTransport) Handler() http.Handler {
 			http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		// Bound concurrent pre-authentication bodies; a full budget makes the
-		// caller retry later instead of allocating another MaxBodyBytes buffer. A
-		// request cancellation also releases the wait immediately, so a client
-		// that disconnects while the budget is full cannot park the handler. |
-		// 限制认证前的并发请求体；名额耗尽时让调用方稍后重试，而不是再分配一个
-		// MaxBodyBytes 缓冲区。请求取消也会立即结束等待，因此预算耗尽时断开的客户端
-		// 无法滞留处理器。
-		select {
-		case t.bodySlots <- struct{}{}:
-			defer func() { <-t.bodySlots }()
-		case <-r.Context().Done():
-			return
-		case <-t.stopCh:
-			http.Error(w, "transport stopped", http.StatusServiceUnavailable)
-			return
+		// Charge bytes as they actually arrive. The declared Content-Length is
+		// deliberately ignored: trusting it lets a client reserve the entire
+		// pre-auth budget by declaring a large body and then sending nothing. |
+		// 按实际到达的字节记账。刻意忽略声明的 Content-Length：信任它会让客户端通过
+		// 声明大 body 却不发送数据来占满整个认证前预算。
+		readCtx := r.Context()
+		if t.bodyReadTimeout > 0 {
+			// The budget wait is not covered by the socket read deadline, so the
+			// same deadline must also cancel a handler blocked waiting for budget. |
+			// 套接字读截止时间不覆盖预算等待，因此同一截止时间也必须取消正在等待预算
+			// 的处理器。
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(readCtx, t.bodyReadTimeout)
+			defer cancel()
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, t.maxBody))
+		reader := &chargedReader{
+			r: http.MaxBytesReader(w, r.Body, t.maxBody), gate: t.preAuth, ctx: readCtx,
+		}
+		defer func() { t.preAuth.release(reader.charged) }()
+		if t.bodyReadTimeout > 0 {
+			rc := http.NewResponseController(w)
+			if err := rc.SetReadDeadline(time.Now().Add(t.bodyReadTimeout)); err == nil {
+				defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+			}
+		}
+		body, err := io.ReadAll(reader)
 		if err != nil {
 			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
+			switch {
+			case errors.As(err, &maxErr):
 				http.Error(w, "payload too large", http.StatusRequestEntityTooLarge)
+			case errors.Is(err, ErrStopped):
+				http.Error(w, "transport stopped", http.StatusServiceUnavailable)
+			case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 				return
+			default:
+				http.Error(w, "cannot read body", http.StatusBadRequest)
 			}
-			http.Error(w, "cannot read body", http.StatusBadRequest)
 			return
 		}
 		// Select the signature key from the frame's (not yet authenticated)
@@ -700,6 +762,9 @@ func (t *HTTPTransport) Close() error {
 		close(t.stopCh)
 		t.cancel()
 		t.mu.Unlock()
+		// Wake handlers waiting on the pre-authentication byte budget. |
+		// 唤醒等待认证前字节预算的处理器。
+		t.preAuth.close()
 		// Cancel in-flight POSTs and wait for every peer loop to observe it. |
 		// 取消在途 POST，并等待所有对端协程退出。
 		t.wg.Wait()

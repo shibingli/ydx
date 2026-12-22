@@ -60,14 +60,27 @@ func (n *Node) maybeSendAppend(to NodeID) {
 		n.sendSnapshot(to)
 		return
 	}
-	// Respect the per-follower pipeline window. The first entry is always
-	// admitted so a large command cannot stall replication forever. | 遵守每跟随者
-	// 流水线窗口。第一条日志项总是放行，避免超大命令永久阻塞复制。
-	availMsgs := n.maxInflightMsgs - pr.inflights.count
+	// Respect the per-follower pipeline window. MaxInflightMsgs counts
+	// AppendEntries messages, not entries: one message may carry up to
+	// MaxBatchEntries entries. Counting entries here made the documented
+	// message window a 128x smaller entry window, which capped cross-host
+	// pipelining at 512 entries per RTT. The byte budget still bounds memory.
+	// The first entry is always admitted so a large command cannot stall
+	// replication forever; once some bytes are already in flight, a follower
+	// that has reached the byte cap applies backpressure instead of accepting
+	// another unbounded entry. | 遵守每跟随者流水线窗口。MaxInflightMsgs 统计
+	// AppendEntries 消息而非日志项：一条消息最多携带 MaxBatchEntries 条。按日志项
+	// 计数会把文档中的消息窗口缩小 128 倍，使跨主机流水线每 RTT 只能推进 512 条。
+	// 字节预算仍约束内存。第一条始终放行，避免超大命令永久阻塞复制；一旦已有字节
+	// 在途，达到字节上限的跟随者施加背压，而不是继续接收无界日志项。
+	if pr.inflights.count >= n.maxInflightMsgs ||
+		(pr.inflights.count > 0 && pr.inflights.bytes >= n.maxInflightBytes) {
+		return
+	}
 	availBytes := n.maxInflightBytes - pr.inflights.bytes
 	count := 0
 	bytes := 0
-	for count < len(entries) && count < availMsgs {
+	for count < len(entries) {
 		sz := entries[count].size()
 		if count > 0 && bytes+sz > availBytes {
 			break
@@ -79,10 +92,16 @@ func (n *Node) maybeSendAppend(to NodeID) {
 		return
 	}
 	entries = entries[:count]
-	for i := range entries {
-		pr.inflights.add(entries[i].Index, entries[i].size())
-	}
-	if last := entries[len(entries)-1].Index; last > pr.sentHigh {
+	// One AppendEntries is one in-flight range; freeTo releases it when the
+	// follower acknowledges its last index. Advance the send cursor so the next
+	// call pipelines a new range instead of retransmitting this one. Match still
+	// advances only on acknowledgement. | 一条 AppendEntries 是一个在途区间；
+	// 跟随者确认其最后索引时由 freeTo 释放。推进发送游标，使下一次调用流水线发送
+	// 新区间而不是重传本区间。match 仍只在确认时推进。
+	last := entries[len(entries)-1].Index
+	pr.inflights.add(last, bytes)
+	pr.next = last + 1
+	if last > pr.sentHigh {
 		pr.sentHigh = last
 	}
 	prev := next - 1
@@ -310,7 +329,17 @@ func (n *Node) handleAppendResp(m *Message) {
 	if limit < pr.match {
 		limit = pr.match
 	}
-	if m.Index < pr.next || m.Index > limit {
+	// Accept every acknowledgement from the last matched index through the
+	// highest range ever sent. Next is a send cursor that can already point past
+	// this acknowledgement, so it is not a lower bound; during a below-match
+	// re-probe next may legitimately sit below match. | 接受从最后 match 到已发送
+	// 最高区间的全部确认。next 是发送游标，可能已越过本次确认，因此不能作为下界；
+	// match 之下的重新探测期间 next 也可能合法地低于 match。
+	lower := pr.match
+	if pr.next < lower {
+		lower = pr.next
+	}
+	if m.Index < lower || m.Index > limit {
 		return
 	}
 	if m.Index > n.log.lastIndex {

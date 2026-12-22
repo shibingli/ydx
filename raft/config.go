@@ -201,10 +201,13 @@ type Config struct {
 	// (AppendEntries entries and snapshot images) before they are persisted.
 	// Default 256 MiB; values above 8 GiB are rejected. When the budget is
 	// exhausted, new data messages are dropped and the leader retries, instead
-	// of letting one authenticated member grow memory with its input rate. |
+	// of letting one authenticated member grow the persist backlog without
+	// bound. Decoded messages waiting in the receive lanes are separately
+	// bounded by MessageQueue/OutboundQueue and the transport pre-auth budget. |
 	// MaxInboundBytes 限制排队等待持久化的字节（AppendEntries 日志项与快照镜像）。
 	// 默认 256 MiB；超过 8 GiB 被拒绝。预算耗尽时丢弃新的数据消息并由领导者重试，
-	// 而不是让单个已认证成员按输入速率增长内存。
+	// 而不是让单个已认证成员无界增长持久化积压。仍在接收通道中等待的已解码消息由
+	// MessageQueue/OutboundQueue 与传输层认证前预算单独约束。
 	MaxInboundBytes int64
 	// SnapshotEntries triggers an automatic snapshot after this many applied
 	// entries since the last snapshot. Default 10000. | SnapshotEntries 表示距上次
@@ -591,13 +594,17 @@ func (c *Config) validate() error {
 		if p.Addr != "" {
 			// Every member needs a distinct address. The check must not exempt the
 			// local ID: whether the local entry or the other peer is listed first
-			// would otherwise decide whether the duplicate is rejected. | 每个成员
+			// would otherwise decide whether the duplicate is rejected. Compare
+			// canonical addresses so "Host:9000", "host:9000/" and
+			// "http://host:9000" cannot name the same endpoint twice. | 每个成员
 			// 都需要独立地址。该检查不得豁免本地 ID，否则本地条目与另一对端谁先出现
-			// 会决定重复地址是否被拒绝。
-			if _, ok := seenAddr[p.Addr]; ok {
+			// 会决定重复地址是否被拒绝。比较规范化地址，使 "Host:9000"、
+			// "host:9000/" 与 "http://host:9000" 不能重复指向同一端点。
+			key := canonicalPeerAddr(p.Addr)
+			if _, ok := seenAddr[key]; ok {
 				return errs.Detail(ErrInvalidConfig, "duplicate peer address %q", p.Addr)
 			}
-			seenAddr[p.Addr] = struct{}{}
+			seenAddr[key] = struct{}{}
 		}
 	}
 	return nil

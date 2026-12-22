@@ -21,7 +21,7 @@ func isDataMessage(t MessageType) bool {
 // this type. | isLeaderRequest 报告该类型是否只允许该任期的领导者发送。
 func isLeaderRequest(t MessageType) bool {
 	switch t {
-	case MsgApp, MsgHeartbeat, MsgSnap, MsgSnapChunk:
+	case MsgApp, MsgHeartbeat, MsgSnap, MsgSnapChunk, MsgTimeoutNow:
 		return true
 	default:
 		return false
@@ -48,6 +48,13 @@ func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnaps
 	if m.Term > maxCounter || m.Index > maxCounter || m.LogIndex > maxCounter ||
 		m.LogTerm > maxCounter || m.Commit > maxCounter ||
 		m.RejectHint > maxCounter || m.RejectTerm > maxCounter {
+		return false
+	}
+	// A vote request's log term can never exceed the sender's term. Accepting
+	// such a request would let a faulty member claim a future log and win an
+	// election it could not have won with a valid log. | 投票请求的日志任期绝不能
+	// 超过发送方任期。接受它会允许故障成员声明未来日志并赢得其合法日志无法赢得的选举。
+	if (m.Type == MsgVote || m.Type == MsgPreVote) && m.LogTerm > m.Term {
 		return false
 	}
 	if m.Type == MsgApp {
@@ -110,6 +117,14 @@ func (n *Node) acceptSender(m *Message) bool {
 		// A node never sends to itself; a self-addressed frame is spoofing. |
 		// 节点从不向自身发送消息；发往自身的帧属于伪造。
 		return false
+	}
+	// TimeoutNow is a leader's instruction to start an immediate election in the
+	// leader's own term. A higher-term claim must not be able to install a
+	// sender as leader and depose a healthy one; drop it before term handling. |
+	// TimeoutNow 是领导者要求在其自身任期内立即竞选的指令。更高任期的声明不得把
+	// 发送者安装为领导者并罢免健康领导者；在任期处理前丢弃。
+	if m.Type == MsgTimeoutNow {
+		return m.Term == n.term && n.state != StateLeader && n.leader == m.From
 	}
 	if !n.senderAllowed(m.From) {
 		if n.conf == nil || !n.conf.empty() || !isLeaderRequest(m.Type) {

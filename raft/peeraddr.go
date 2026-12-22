@@ -1,8 +1,33 @@
 package raft
 
+import "strings"
+
 // This file owns the transport address directory: startup seeds, membership
 // updates, and reclamation of removed members. | 本文件负责传输层地址目录：启动
 // 种子、成员地址更新与已移除成员的回收。
+
+// canonicalPeerAddr normalizes an address for uniqueness comparison. Hostnames
+// are case-insensitive, the HTTP transport prefixes a missing "http://" itself,
+// and a trailing slash does not identify a different endpoint. The canonical
+// form is deliberately conservative: it never merges distinct schemes other
+// than the implicit HTTP prefix. | canonicalPeerAddr 规范化地址以进行唯一性比较。
+// 主机名大小写不敏感，HTTP 传输会自行补上缺失的 "http://"，末尾斜杠不代表不同
+// 端点。规范化刻意保守：除隐式 HTTP 前缀外，不会合并不同的 scheme。
+func canonicalPeerAddr(addr string) string {
+	s := strings.TrimSpace(addr)
+	if s == "" {
+		return ""
+	}
+	for len(s) > 1 && strings.HasSuffix(s, "/") {
+		s = strings.TrimSuffix(s, "/")
+	}
+	s = strings.ToLower(s)
+	// httpPeer.peerURL prepends "http://" when no scheme is present, so both
+	// spellings address the same endpoint. HTTPS stays distinct. | httpPeer.peerURL
+	// 在缺少 scheme 时会补上 "http://"，因此两种写法指向同一端点；HTTPS 保持区分。
+	s = strings.TrimPrefix(s, "http://")
+	return s
+}
 
 // seedPeerAddresses installs the configured peer list into the transport before
 // any membership address. A Join node has an empty configuration, so without

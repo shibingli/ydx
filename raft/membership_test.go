@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 )
@@ -65,6 +66,34 @@ func TestMembershipRemove(t *testing.T) {
 	single := newMembership([]NodeID{1}, nil, nil)
 	if _, err := single.apply(ConfChange{Type: ConfChangeRemoveNode, NodeID: 1}); err == nil {
 		t.Fatal("removed the last voter")
+	}
+}
+
+// TestMembershipRejectsDuplicateAddress verifies that runtime membership
+// changes cannot assign one transport endpoint to two node IDs. |
+// TestMembershipRejectsDuplicateAddress 验证运行期成员变更不能把同一传输端点分配给
+// 两个节点 ID。
+func TestMembershipRejectsDuplicateAddress(t *testing.T) {
+	m := newMembership([]NodeID{1, 2}, nil, map[NodeID]string{1: "Host:9000", 2: "192.168.8.3:9000"})
+	for _, addr := range []string{"host:9000", "HTTP://HOST:9000/", " host:9000 "} {
+		if _, err := m.apply(ConfChange{Type: ConfChangeAddNode, NodeID: 3, Addr: addr}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("AddNode with duplicate address %q err = %v, want ErrInvalidConfig", addr, err)
+		}
+	}
+	if _, err := m.apply(ConfChange{Type: ConfChangeUpdateNode, NodeID: 2, Addr: "http://host:9000"}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("UpdateNode to duplicate address err = %v, want ErrInvalidConfig", err)
+	}
+	// Re-assigning the same member's own address under another spelling is valid.
+	next, err := m.apply(ConfChange{Type: ConfChangeUpdateNode, NodeID: 1, Addr: "http://HOST:9000/"})
+	if err != nil {
+		t.Fatalf("UpdateNode same address: %v", err)
+	}
+	if next.addrs[1] != "http://HOST:9000/" {
+		t.Fatalf("address = %q, want updated spelling", next.addrs[1])
+	}
+	// An empty address remains valid for transports that resolve peers by ID.
+	if _, err := m.apply(ConfChange{Type: ConfChangeAddNode, NodeID: 4}); err != nil {
+		t.Fatalf("AddNode with empty address: %v", err)
 	}
 }
 

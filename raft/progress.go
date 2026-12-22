@@ -198,7 +198,15 @@ func (p *progress) update(match uint64) {
 	if match > p.match {
 		p.match = match
 	}
-	p.next = p.match + 1
+	// Next is the send cursor, advanced when a batch is sent. An acknowledgement
+	// must not rewind it to match+1: later batches may already be in flight, and
+	// rewinding would retransmit them. Rejections and snapshot installation move
+	// Next backwards explicitly. | next 是发送游标，发送批次时推进。确认不得把它
+	// 回退到 match+1：后续批次可能已在途，回退会重传它们。只有拒绝与快照安装会显式
+	// 向后移动 next。
+	if p.next <= p.match {
+		p.next = p.match + 1
+	}
 	if p.sentHigh < p.match {
 		p.sentHigh = p.match
 	}
@@ -322,6 +330,12 @@ func (p *progress) snapshotDone(index uint64) {
 		return
 	}
 	p.update(index)
+	// The installed image covers exactly [1, index]. The send cursor must resume
+	// at index+1 even if it was already ahead: entries between index+1 and the
+	// old cursor were never sent to this follower. | 安装的镜像恰好覆盖 [1,index]。
+	// 发送游标必须从 index+1 继续，即使它此前已更靠前：index+1 到旧游标之间的日志项
+	// 从未发送给该跟随者。
+	p.next = index + 1
 	p.pendingSnapshot = 0
 	p.state = probe
 	p.resetSnapshotChunks()

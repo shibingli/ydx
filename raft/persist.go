@@ -483,7 +483,12 @@ func (n *Node) handleSnapshotFileResult(result snapshotFileResult) {
 	if result.fn != nil {
 		n.pending = append(n.pending, deferredAction{seq: seq, fn: result.fn})
 	}
-	hs := n.hardState()
+	// The snapshot marker covers [1, result.snap.Index], so the commit it
+	// records must not exceed the durable prefix plus that image. Using the raw
+	// hard state could persist a commit beyond the WAL prefix this marker proves. |
+	// 快照标记覆盖 [1, result.snap.Index]，因此其记录的 commit 不得超过持久前缀加该
+	// 镜像。使用原始硬状态可能持久化超出本标记所证明 WAL 前缀的 commit。
+	hs := n.hardStateDurable(result.snap.Index)
 	req := &persistRequest{
 		seq:        seq,
 		compact:    result.snap.Index,

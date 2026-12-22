@@ -552,11 +552,6 @@ func (n *Node) step(m *Message) {
 		case MsgApp, MsgHeartbeat, MsgSnap:
 			// The handler advances the term and persists it together with its
 			// response barrier. | 处理器会推进任期，并与响应屏障一起持久化。
-		case MsgTimeoutNow:
-			// The sender is the new leader; install it so the handler's leader
-			// check succeeds after the term is durable. | 发送者是新领导者；先安装
-			// 它，使处理器在任期持久化后通过领导者校验。
-			n.becomeFollower(m.Term, m.From, true)
 		default:
 			n.becomeFollower(m.Term, 0, true)
 		}

@@ -254,8 +254,10 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
 `HTTPTransport.Handler()` 只处理请求体，不配置外层 `http.Server`。挂载时必须由
 调用方设置 `ReadHeaderTimeout`（建议 5s）、`ReadTimeout`（建议 60s，至少覆盖一个
 最大帧的传输时间）、`WriteTimeout`（建议 30s）、`IdleTimeout` 与 `MaxHeaderBytes`
-（建议 1 MiB）。传输层的认证前请求体名额（8 个）与 `MaxBodyBytes` 只在进入处理器
-后生效，不能替代服务器超时。
+（建议 1 MiB）。传输层按**实际到达字节**增量计入 `MaxPreAuthBytes`（默认
+`max(2*MaxBodyBytes, 16 MiB)`），不信任声明的 `Content-Length`；每个请求体读取还受
+`BodyReadTimeout`（默认 60s）约束。声明大 body 却不发送数据的慢客户端既不能预留
+最大帧，也不能永久占住处理器。这些限制不能替代服务器超时。
 
 - 发送方无法得知对端的 `MaxBodyBytes`；单个批次的帧超过接收方上限时仍会被投递并
   以 413 拒绝，交由 Raft 重传；请让所有对端保持一致，或把
@@ -285,6 +287,9 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
 - `Propose` 成功返回时，日志项已被多数派提交并在本地状态机应用。
 - `Propose` 在领导权变化后可能返回 `ErrLeadershipLost`：命令可能已提交，也可能
   没有；幂等命令可安全重试。提案入口满时返回 `ErrBusy`，调用方应施加背压后重试。
+- 并发 `Campaign`/`Snapshot` 调用最多排队 64 个；超出返回 `ErrTooManyWaiters`，
+  调用方应等待在途调用结束而不是立即重试。已超时的调用其通道会保留到下一次竞选
+  或快照解决，因此上限同时约束了这段滞留窗口。
 - 错误分类：没有已知领导者时返回 `ErrNoLeader`，领导者已知但不是本节点时返回
   `ErrNotLeader`；HARDSTATE、快照、线格式中的更高/未知版本返回 `ErrUnsupported`，
   只有结构确实非法时才返回 `ErrCorrupt`，便于降级与混部场景做版本判定。
@@ -382,6 +387,10 @@ node.TransferLeader(ctx, 2)
   发起竞选。只有确认其它成员已永久消失或将被清空时才能使用，否则它们可能持有本节点
   没有的已提交日志项。
 - 同一时间只允许一个成员变更；变更过程中新变更返回 `ErrConfChangeInProgress`。
+  运行期新增/更新成员时地址必须唯一：比较前会去掉末尾 `/`、小写化主机名并忽略隐式
+  `http://` 前缀（`https://` 仍区分）。重复地址返回 `ErrInvalidConfig`，避免两个
+  NodeID 拨号同一端点或陈旧地址把消息路由到错误成员。`Config.Peers` 启动校验使用
+  同一规则；快照安装的 `ConfState` 仍需由发送方的成员变更路径保证唯一。
 - `UpdateNodeAddress` 只修改传输地址，不改变成员集合或法定人数；地址随配置日志项
   复制到所有副本，传输层在下一次发送时重连（不再等待旧连接失败）。该日志项类型
   要求所有副本都已升级，请先完成混合版本集群升级再调用。

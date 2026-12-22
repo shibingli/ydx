@@ -211,6 +211,16 @@ func decodeWALBatch(data []byte) (walBatch, error) {
 	if d.err != nil {
 		return walBatch{}, d.err
 	}
+	// Bound recovered counters before the node adopts them. A CRC-valid but
+	// crafted file must not pin the node at MaxUint64 term or commit. |
+	// 在节点采用恢复计数前约束它们。CRC 有效但构造的文件不得把节点固定在
+	// MaxUint64 任期或提交索引。
+	if out.hs != nil && (out.hs.Term > maxCounter || uint64(out.hs.Vote) > maxCounter || out.hs.Commit > maxCounter) {
+		return walBatch{}, errs.Detail(ErrCorrupt, "WAL hard state exceeds counter limit | WAL 硬状态超过计数上限")
+	}
+	if out.truncate > maxCounter || out.snapIndex > maxCounter || out.snapTerm > maxCounter {
+		return walBatch{}, errs.Detail(ErrCorrupt, "WAL snapshot/truncate index exceeds counter limit | WAL 快照/截断索引超过计数上限")
+	}
 	if d.pos != len(data) {
 		return walBatch{}, errs.Detail(ErrCorrupt, "trailing WAL bytes %d", len(data)-d.pos)
 	}

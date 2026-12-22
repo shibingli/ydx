@@ -41,6 +41,21 @@ func TestConfigRejectsNegativeOptionalLimits(t *testing.T) {
 	}
 }
 
+// TestConfigRejectsCanonicalDuplicateAddress verifies that peer addresses which
+// differ only by case, implicit HTTP scheme or a trailing slash are rejected.
+// | TestConfigRejectsCanonicalDuplicateAddress 验证仅大小写、隐式 HTTP scheme 或
+// 末尾斜杠不同的对端地址会被拒绝。
+func TestConfigRejectsCanonicalDuplicateAddress(t *testing.T) {
+	cfg := Config{
+		ID: 1, Storage: NewMemStorage(), FSM: newKVFSM(),
+		Peers: []Peer{{ID: 1, Addr: "Host:9000"}, {ID: 2, Addr: "http://host:9000/"}},
+	}
+	cfg.defaults()
+	if err := cfg.validate(); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validate err = %v, want ErrInvalidConfig", err)
+	}
+}
+
 // TestConfigRejectsJoinWithForceNewCluster verifies the two startup modes cannot
 // be combined. | TestConfigRejectsJoinWithForceNewCluster 验证两种启动模式不能
 // 组合使用。

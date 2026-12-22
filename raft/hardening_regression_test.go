@@ -6,6 +6,62 @@ import (
 	"testing"
 )
 
+// TestStaleLeaderPersistCannotAdvance verifies that a persistence callback
+// from an older term or log generation cannot advance the current leader's
+// durable prefix or its self match. | TestStaleLeaderPersistCannotAdvance 验证
+// 旧任期或旧日志代次的持久化回调不能推进当前领导者的持久前缀或自身 match。
+func TestStaleLeaderPersistCannotAdvance(t *testing.T) {
+	n := &Node{
+		id: 1, state: StateLeader, term: 7, logEpoch: 2, persistedIndex: 10,
+		progress: map[NodeID]*progress{1: newProgress(1, 8, 1<<20)},
+	}
+	n.progress[1].match = 5
+	n.applyLeaderPersist(5, 2, 200) // stale term | 旧任期
+	if n.persistedIndex != 10 || n.progress[1].match != 5 {
+		t.Fatalf("stale term advanced persisted=%d match=%d", n.persistedIndex, n.progress[1].match)
+	}
+	n.applyLeaderPersist(7, 1, 200) // stale log generation | 旧日志代次
+	if n.persistedIndex != 10 || n.progress[1].match != 5 {
+		t.Fatalf("stale epoch advanced persisted=%d match=%d", n.persistedIndex, n.progress[1].match)
+	}
+	n.applyLeaderPersist(7, 2, 150)
+	if n.persistedIndex != 150 || n.progress[1].match != 150 {
+		t.Fatalf("current term did not advance persisted=%d match=%d", n.persistedIndex, n.progress[1].match)
+	}
+}
+
+// TestControlWaitersBounded verifies that concurrent Campaign and Snapshot
+// callers cannot grow the event-loop waiter slices without bound. |
+// TestControlWaitersBounded 验证并发的 Campaign 与 Snapshot 调用者不能无界增长
+// 事件循环的等待者切片。
+func TestControlWaitersBounded(t *testing.T) {
+	n := &Node{id: 1, conf: newMembership([]NodeID{1}, nil, nil)}
+	n.campaignWaiters = make([]chan error, maxControlWaiters)
+	campaign := &campaignRequest{done: make(chan error, 1)}
+	n.handleCampaignRequest(campaign)
+	select {
+	case err := <-campaign.done:
+		if !errors.Is(err, ErrTooManyWaiters) {
+			t.Fatalf("campaign err = %v, want ErrTooManyWaiters", err)
+		}
+	default:
+		t.Fatal("campaign waiter was queued beyond the bound")
+	}
+
+	snapNode := &Node{id: 1, snapshotting: true, stopCh: make(chan struct{})}
+	snapNode.snapshotWaiters = make([]chan error, maxControlWaiters)
+	snapshot := &snapshotRequest{done: make(chan error, 1)}
+	snapNode.handleSnapshotRequest(snapshot)
+	select {
+	case err := <-snapshot.done:
+		if !errors.Is(err, ErrTooManyWaiters) {
+			t.Fatalf("snapshot err = %v, want ErrTooManyWaiters", err)
+		}
+	default:
+		t.Fatal("snapshot waiter was queued beyond the bound")
+	}
+}
+
 // TestHardStateDurableCapsCommit verifies that independent HARDSTATE and WAL
 // batches never persist a commit beyond the durable log prefix they cover. |
 // TestHardStateDurableCapsCommit 验证独立 HARDSTATE 与 WAL 批次绝不持久化超出其

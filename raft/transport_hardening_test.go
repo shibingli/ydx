@@ -718,11 +718,11 @@ func TestStreamUnknownGroupDropsFrameOnly(t *testing.T) {
 	}
 }
 
-// TestHTTPBodySlotWaitCancellation verifies a canceled request waiting for a
-// full body-slot budget returns instead of parking the handler. |
-// TestHTTPBodySlotWaitCancellation 验证等待已满请求体名额预算的已取消请求会返回，
+// TestHTTPPreAuthWaitCancellation verifies a canceled request waiting for a
+// full pre-authentication byte budget returns instead of parking the handler.
+// | TestHTTPPreAuthWaitCancellation 验证等待已满认证前字节预算的已取消请求会返回，
 // 而不是滞留处理器。
-func TestHTTPBodySlotWaitCancellation(t *testing.T) {
+func TestHTTPPreAuthWaitCancellation(t *testing.T) {
 	tr, err := NewHTTPTransport(HTTPTransportOptions{ID: 1, AllowInsecure: true})
 	if err != nil {
 		t.Fatal(err)
@@ -731,14 +731,11 @@ func TestHTTPBodySlotWaitCancellation(t *testing.T) {
 	if err := tr.Start(func(Message) {}); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < httpBodySlots; i++ {
-		tr.bodySlots <- struct{}{}
+	held := context.Background()
+	if err := tr.preAuth.acquire(held, tr.preAuth.limit); err != nil {
+		t.Fatal(err)
 	}
-	defer func() {
-		for i := 0; i < httpBodySlots; i++ {
-			<-tr.bodySlots
-		}
-	}()
+	defer tr.preAuth.release(tr.preAuth.limit)
 	frame, err := encodeHTTPFrame([]Message{{Type: MsgHeartbeat, From: 1, To: 1, Term: 1}})
 	if err != nil {
 		t.Fatal(err)
@@ -754,7 +751,7 @@ func TestHTTPBodySlotWaitCancellation(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		t.Fatal("handler ignored request cancellation while waiting for a body slot")
+		t.Fatal("handler ignored request cancellation while waiting for the pre-auth budget")
 	}
 }
 

@@ -224,6 +224,10 @@ func (n *Node) snapshotFailure(req *snapshotRequest, err error) {
 // flight. | handleSnapshotRequest 启动手动快照，或将其排在进行中快照之后。
 func (n *Node) handleSnapshotRequest(req *snapshotRequest) {
 	if n.snapshotting {
+		if len(n.snapshotWaiters) >= maxControlWaiters {
+			sendErr(req.done, ErrTooManyWaiters)
+			return
+		}
 		n.snapshotWaiters = append(n.snapshotWaiters, req.done)
 		return
 	}

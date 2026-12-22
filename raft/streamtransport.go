@@ -33,6 +33,14 @@ const defaultMaxConns = 256
 // 关闭长时间收不到完整帧的连接，避免停滞对端长期占用大读取缓冲区。
 const defaultReadTimeout = 60 * time.Second
 
+// firstFrameTimeout bounds an unauthenticated inbound connection before its
+// first complete frame. Without a shorter first-frame window, an attacker can
+// occupy every inbound slot with silent connections for the full read timeout
+// and deny replication to legitimate peers. | firstFrameTimeout 限制未认证入站
+// 连接在首张完整帧之前的存活时间。没有更短的首帧窗口，攻击者可用静默连接占满全部
+// 入站名额并持续整个读超时，从而拒绝合法对端的复制。
+const firstFrameTimeout = 5 * time.Second
+
 // streamListener is a listener abstraction shared by TCP and RDMA. | streamListener
 // 是 TCP 与 RDMA 共用的监听抽象。
 type streamListener interface {
@@ -670,7 +678,14 @@ func (t *streamTransport) readLoop(conn io.ReadWriteCloser) {
 		// connection if the frame never completes. | 为整个帧设置绝对截止时间。静默
 		// 对端在只读长度前缀时不占认证前预算，大帧体随分块到达增量预留，因此只发帧头的
 		// 连接无法饿死控制帧；帧始终无法完成时截止时间仍会关闭连接。
-		deadline := time.Now().Add(t.readTTL)
+		ttl := t.readTTL
+		if !haveFrom && firstFrameTimeout < ttl {
+			// An unauthenticated connection must prove itself quickly; otherwise
+			// silent sockets occupy the bounded inbound slots. | 未认证连接必须
+			// 快速自证，否则静默套接字会长期占用有界入站名额。
+			ttl = firstFrameTimeout
+		}
+		deadline := time.Now().Add(ttl)
 		if dc, ok := conn.(interface{ SetReadDeadline(time.Time) error }); ok {
 			_ = dc.SetReadDeadline(deadline)
 		}

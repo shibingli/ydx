@@ -242,12 +242,14 @@ func (n *Node) bufferIncomingChunk(inc *incomingSnapshot, offset uint64, data []
 		return true
 	}
 	if inc.pendingBytes+len(data) > snapshotChunkPendingBytes {
-		// The bound is strict even for the first buffered chunk: a leader that
-		// sends a chunk larger than the window budget out of order is asked to
-		// retry contiguously instead of growing receiver memory. | 该上限对首个
-		// 缓存分块同样严格：乱序发送超出窗口预算分块的领导者会被要求按连续偏移重试，
-		// 而不是让接收方增长内存。
-		return false
+		// A contiguous first chunk is always admitted: it is the next staged
+		// write, and SnapshotChunkBytes may legitimately exceed the out-of-order
+		// window (up to 256 MiB). Only buffering ahead of a gap is bounded. |
+		// 连续的首块始终放行：它就是下一次暂存写入，SnapshotChunkBytes 合法值可超过
+		// 乱序窗口（最高 256 MiB）。只有跨越缺口的预缓存受窗口约束。
+		if offset != inc.received || len(inc.pending) != 0 {
+			return false
+		}
 	}
 	copied := append([]byte(nil), data...)
 	inc.pending[offset] = pendingSnapshotChunk{data: copied, size: len(copied)}

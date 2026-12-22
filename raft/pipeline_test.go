@@ -88,6 +88,132 @@ func TestPipelinedProposalsWithSnapshots(t *testing.T) {
 	}
 }
 
+// TestSnapshotDoneRewindsSendCursor verifies that after installing a snapshot
+// at index the leader resumes sending at index+1 instead of skipping entries
+// between the image and a cursor that had already advanced. |
+// TestSnapshotDoneRewindsSendCursor 验证在 index 安装快照后，领导者从 index+1
+// 继续发送，而不是跳过镜像与已推进游标之间的日志项。
+func TestSnapshotDoneRewindsSendCursor(t *testing.T) {
+	p := newProgress(1, 8, 1<<20)
+	p.match = 50
+	p.next = 100
+	p.state = snapshot
+	p.snapshotDone(60)
+	if p.match != 60 || p.next != 61 {
+		t.Fatalf("snapshotDone match=%d next=%d, want 60/61", p.match, p.next)
+	}
+}
+
+// TestInflightWindowCountsMessages verifies that MaxInflightMsgs bounds
+// AppendEntries messages, not individual entries, and that one range releases
+// only when its last index is acknowledged. | TestInflightWindowCountsMessages
+// 验证 MaxInflightMsgs 限制 AppendEntries 消息而非单条日志项，且区间只在其最后
+// 索引被确认时释放。
+func TestInflightWindowCountsMessages(t *testing.T) {
+	in := newInflights(2, 1<<20)
+	in.add(128, 1024)
+	in.add(256, 1024)
+	if in.count != 2 {
+		t.Fatalf("count = %d, want 2 messages", in.count)
+	}
+	if in.canAdd(1) {
+		t.Fatal("window admitted a third message beyond MaxInflightMsgs")
+	}
+	in.freeTo(64)
+	if in.count != 2 {
+		t.Fatalf("partial acknowledgement released a range: count=%d", in.count)
+	}
+	in.freeTo(128)
+	if in.count != 1 || in.end() != 256 {
+		t.Fatalf("after full range ack count=%d end=%d, want 1/256", in.count, in.end())
+	}
+}
+
+// TestAppendAddsOneInflightRange verifies the leader records one in-flight
+// range per AppendEntries while still packing many entries into that message.
+// | TestAppendAddsOneInflightRange 验证领导者按每条 AppendEntries 记录一个在途
+// 区间，同时仍在一条消息中打包多条日志项。
+func TestAppendAddsOneInflightRange(t *testing.T) {
+	l, err := newLog(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]Entry, 16)
+	for i := range entries {
+		entries[i] = Entry{Index: uint64(i + 1), Term: 1, Data: []byte{byte(i)}}
+	}
+	if err := l.append(entries); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		id: 1, state: StateLeader, term: 1, log: l, metrics: newMetrics(),
+		maxBatchEntries: 128, maxInflightMsgs: 512, maxInflightBytes: 16 << 20,
+		progress: map[NodeID]*progress{2: newProgress(1, 512, 16<<20)},
+	}
+	n.maybeSendAppend(2)
+	pr := n.progress[2]
+	if pr.inflights.count != 1 {
+		t.Fatalf("inflight count = %d, want one message", pr.inflights.count)
+	}
+	if pr.inflights.end() != 16 {
+		t.Fatalf("inflight end = %d, want 16", pr.inflights.end())
+	}
+	if pr.next != 17 {
+		t.Fatalf("send cursor = %d, want 17", pr.next)
+	}
+	if len(n.outBuf) != 1 || len(n.outBuf[0].Entries) != 16 {
+		t.Fatalf("sent %d messages with %d entries, want 1/16", len(n.outBuf), len(n.outBuf[0].Entries))
+	}
+}
+
+// TestAppendPipelinesDistinctRanges verifies that consecutive sends without an
+// acknowledgement advance the send cursor and enqueue distinct ranges instead
+// of retransmitting the first batch. | TestAppendPipelinesDistinctRanges 验证无确认
+// 的连续发送会推进发送游标并排队不同区间，而不是重传首批。
+func TestAppendPipelinesDistinctRanges(t *testing.T) {
+	l, err := newLog(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]Entry, 300)
+	for i := range entries {
+		entries[i] = Entry{Index: uint64(i + 1), Term: 1, Data: []byte{byte(i)}}
+	}
+	if err := l.append(entries); err != nil {
+		t.Fatal(err)
+	}
+	n := &Node{
+		id: 1, state: StateLeader, term: 1, log: l, metrics: newMetrics(),
+		maxBatchEntries: 128, maxInflightMsgs: 8, maxInflightBytes: 16 << 20,
+		progress: map[NodeID]*progress{2: newProgress(1, 8, 16<<20)},
+	}
+	for i := 0; i < 3; i++ {
+		n.maybeSendAppend(2)
+	}
+	pr := n.progress[2]
+	if pr.inflights.count != 3 {
+		t.Fatalf("inflight count = %d, want 3 distinct messages", pr.inflights.count)
+	}
+	if pr.next != 301 {
+		t.Fatalf("send cursor = %d, want 301", pr.next)
+	}
+	if len(n.outBuf) != 3 {
+		t.Fatalf("sent %d messages, want 3", len(n.outBuf))
+	}
+	first := n.outBuf[0].Entries
+	second := n.outBuf[1].Entries
+	third := n.outBuf[2].Entries
+	if len(first) != 128 || first[0].Index != 1 || first[127].Index != 128 {
+		t.Fatalf("first range = %d..%d, want 1..128", first[0].Index, first[len(first)-1].Index)
+	}
+	if len(second) != 128 || second[0].Index != 129 || second[127].Index != 256 {
+		t.Fatalf("second range = %d..%d, want 129..256", second[0].Index, second[len(second)-1].Index)
+	}
+	if len(third) != 44 || third[0].Index != 257 || third[43].Index != 300 {
+		t.Fatalf("third range = %d..%d, want 257..300", third[0].Index, third[len(third)-1].Index)
+	}
+}
+
 // TestFutureStoreReplacement checks that reusing an index fails the superseded
 // waiter instead of orphaning it. | TestFutureStoreReplacement 检查复用索引时让
 // 被取代的等待者失败，而不是将其遗弃。

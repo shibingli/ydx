@@ -321,6 +321,10 @@ func TestMaxUint64MessagesRejected(t *testing.T) {
 	poisoned := []Message{
 		{Type: MsgApp, From: 2, To: 1, Term: math.MaxUint64},
 		{Type: MsgVote, From: 3, To: 1, Term: math.MaxUint64, LogIndex: 1, LogTerm: 5},
+		// A vote log term ahead of its term is structurally invalid. |
+		// 投票日志任期高于其任期属于结构非法。
+		{Type: MsgVote, From: 3, To: 1, Term: 5, LogIndex: 1, LogTerm: 6},
+		{Type: MsgPreVote, From: 3, To: 1, Term: 5, LogIndex: 1, LogTerm: 6},
 		{Type: MsgHeartbeat, From: 2, To: 1, Term: math.MaxUint64},
 		{Type: MsgApp, From: 2, To: 1, Term: 5, LogIndex: math.MaxUint64},
 		{Type: MsgApp, From: 2, To: 1, Term: 5, LogIndex: 0, LogTerm: 0,

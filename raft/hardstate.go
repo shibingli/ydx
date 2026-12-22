@@ -45,11 +45,16 @@ func decodeHardStateFile(data []byte) (HardState, error) {
 	if crc32.Checksum(data[:33], castagnoli) != binary.LittleEndian.Uint32(data[33:37]) {
 		return HardState{}, errs.Detail(ErrCorrupt, "hard state CRC mismatch | 硬状态 CRC 不匹配")
 	}
-	return HardState{
+	hs := HardState{
 		Term:   binary.LittleEndian.Uint64(data[9:17]),
 		Vote:   NodeID(binary.LittleEndian.Uint64(data[17:25])),
 		Commit: binary.LittleEndian.Uint64(data[25:33]),
-	}, nil
+	}
+	if hs.Term > maxCounter || uint64(hs.Vote) > maxCounter || hs.Commit > maxCounter {
+		return HardState{}, errs.Detail(ErrCorrupt,
+			"hard state exceeds counter limit | 硬状态超过计数上限")
+	}
+	return hs, nil
 }
 
 // PersistHardState implements HardStateStorage. It writes a small dedicated file

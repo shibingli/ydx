@@ -68,6 +68,43 @@ type Stats struct {
 	StorageCompacts uint64
 }
 
+// metricShards spreads hot read counters across cache lines. A lease read
+// previously incremented two counters on the same cache line, so every core
+// invalidated it on every read and aggregate throughput flattened at roughly
+// 30M reads/s. | metricShards 把热读计数分散到多条缓存行。此前每次租约读都会
+// 对同一缓存行上的两个计数器做 RMW，每个核的读都会使其失效，聚合吞吐在约
+// 3000 万次/秒处变平。
+const metricShards = 64
+
+// metricShard is one padded counter slot: 8 bytes of counter plus 56 bytes of
+// padding to occupy a full cache line. | metricShard 是一个带填充的计数槽：8 字节
+// 计数器加 56 字节填充，占满一条缓存行。
+type metricShard struct {
+	value atomic.Uint64
+	_     [56]byte
+}
+
+// shardedCounter is a low-contention counter for per-request events. Load sums
+// every shard, so Stats stays exact. | shardedCounter 是用于逐请求事件的低争用
+// 计数器。Load 汇总全部槽位，因此 Stats 仍是精确值。
+type shardedCounter struct {
+	shards [metricShards]metricShard
+}
+
+// Add increments one randomly selected shard. | Add 递增一个随机选择的槽位。
+func (c *shardedCounter) Add(delta uint64) {
+	c.shards[fastrand()&(metricShards-1)].value.Add(delta)
+}
+
+// Load returns the exact total across all shards. | Load 返回全部槽位的精确总和。
+func (c *shardedCounter) Load() uint64 {
+	var total uint64
+	for i := range c.shards {
+		total += c.shards[i].value.Load()
+	}
+	return total
+}
+
 // metrics owns atomic counters. | metrics 持有原子计数器。
 type metrics struct {
 	proposals            atomic.Uint64
@@ -92,8 +129,8 @@ type metrics struct {
 	snapshotsApplied     atomic.Uint64
 	snapshotChunksOut    atomic.Uint64
 	snapshotChunksIn     atomic.Uint64
-	readIndex            atomic.Uint64
-	leaseReads           atomic.Uint64
+	readIndex            shardedCounter
+	leaseReads           shardedCounter
 	probeBelowStarts     atomic.Uint64
 	probeBelowRecoveries atomic.Uint64
 	persistBatches       atomic.Uint64

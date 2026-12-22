@@ -25,6 +25,12 @@ var (
 	// 应施加背压后重试。
 	ErrBusy = errs.New("raft: proposal intake busy | raft：提案入口繁忙")
 
+	// ErrTooManyWaiters reports that the bounded queue of concurrent Campaign or
+	// Snapshot callers is full. The caller should wait for an outstanding call
+	// to finish instead of retrying immediately. | ErrTooManyWaiters 表示并发的
+	// Campaign 或 Snapshot 调用者队列已满。调用方应等待在途调用结束，而不是立即重试。
+	ErrTooManyWaiters = errs.New("raft: too many waiting control calls | raft：等待中的控制调用过多")
+
 	// ErrLeadershipLost reports that leadership changed after a proposal entered
 	// the log but before the outcome was known. The command may or may not have
 	// committed. | ErrLeadershipLost 表示提案进入日志后、结果未知前领导权发生变化；
