@@ -237,6 +237,14 @@ type Config struct {
 	// 镜像会以逐块确认方式投递，而不是无法放入单帧。启用要求所有对端理解
 	// MsgSnapChunk；需要显式控制时优先使用 SnapshotChunkBytes。
 	SnapshotAutoChunkBytes int
+	// DisableSnapshotAutoChunk turns off the automatic chunk path. Use it only
+	// while a cluster still contains peers that predate MsgSnapChunk: an image
+	// larger than the transport frame limit then fails to send instead of being
+	// split. Explicit SnapshotChunkBytes still enables chunking. |
+	// DisableSnapshotAutoChunk 关闭自动分块路径。仅在集群仍含不支持 MsgSnapChunk
+	// 的旧对端时使用：此时大于传输帧上限的镜像会发送失败而不是被拆分。显式
+	// SnapshotChunkBytes 仍可启用分块。
+	DisableSnapshotAutoChunk bool
 	// MaxSnapshotReceiveBytes caps one inbound snapshot image reassembled from
 	// chunks or delivered whole. Zero uses the protocol maximum (256 MiB). A
 	// FileStorage-backed node stages chunked images on disk, so this bounds the
@@ -404,7 +412,7 @@ func (c *Config) defaults() {
 	if c.SnapshotCatchUpEntries == 0 {
 		c.SnapshotCatchUpEntries = 256
 	}
-	if c.SnapshotAutoChunkBytes == 0 && c.SnapshotChunkBytes == 0 {
+	if !c.DisableSnapshotAutoChunk && c.SnapshotAutoChunkBytes == 0 && c.SnapshotChunkBytes == 0 {
 		// Auto chunking is the safe default: without it a snapshot larger than
 		// the transport frame limit can never be delivered, and the leader would
 		// retry the same unencodable image forever. An explicit SnapshotChunkBytes
@@ -537,6 +545,10 @@ func (c *Config) validate() error {
 	}
 	if c.SnapshotAutoChunkBytes < 0 {
 		return errs.Detail(ErrInvalidConfig, "SnapshotAutoChunkBytes must not be negative")
+	}
+	if c.DisableSnapshotAutoChunk && c.SnapshotAutoChunkBytes > 0 {
+		return errs.Detail(ErrInvalidConfig,
+			"DisableSnapshotAutoChunk conflicts with SnapshotAutoChunkBytes")
 	}
 	if c.SnapshotJitter < 0 || c.SnapshotJitter > 50 {
 		return errs.Detail(ErrInvalidConfig, "SnapshotJitter %d outside [0, 50]", c.SnapshotJitter)

@@ -24,6 +24,10 @@ func TestConfigRejectsNegativeOptionalLimits(t *testing.T) {
 		{"ProposalBatchDelay", func(c *Config) { c.ProposalBatchDelay = -1 }},
 		{"ProposalBatchDelayTooLong", func(c *Config) { c.ProposalBatchDelay = 10 * time.Millisecond }},
 		{"PersistBatchDelay", func(c *Config) { c.PersistBatchDelay = -1 }},
+		{"DisableSnapshotAutoChunkConflict", func(c *Config) {
+			c.DisableSnapshotAutoChunk = true
+			c.SnapshotAutoChunkBytes = 1 << 20
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,6 +62,24 @@ func (*limitTransport) Send(context.Context, []Message) error { return nil }
 func (*limitTransport) UpdatePeer(NodeID, string)             {}
 func (*limitTransport) Close() error                          { return nil }
 func (t *limitTransport) FrameLimit() int64                   { return t.limit }
+
+// TestSnapshotAutoChunkDefault verifies the safe default and the mixed-version
+// opt-out. | TestSnapshotAutoChunkDefault 验证安全默认值与混合版本退出开关。
+func TestSnapshotAutoChunkDefault(t *testing.T) {
+	cfg := Config{ID: 1, Storage: NewMemStorage(), FSM: newKVFSM()}
+	cfg.defaults()
+	if cfg.SnapshotAutoChunkBytes != defaultSnapshotAutoChunkBytes {
+		t.Fatalf("auto chunk = %d, want %d", cfg.SnapshotAutoChunkBytes, defaultSnapshotAutoChunkBytes)
+	}
+	disabled := Config{ID: 1, Storage: NewMemStorage(), FSM: newKVFSM(), DisableSnapshotAutoChunk: true}
+	disabled.defaults()
+	if disabled.SnapshotAutoChunkBytes != 0 {
+		t.Fatalf("disabled auto chunk = %d, want 0", disabled.SnapshotAutoChunkBytes)
+	}
+	if err := disabled.validate(); err != nil {
+		t.Fatalf("disabled config rejected: %v", err)
+	}
+}
 
 // TestNewRejectsProposalLargerThanFrame verifies a single accepted proposal can
 // always be encoded into one transport frame. | TestNewRejectsProposalLargerThanFrame

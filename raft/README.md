@@ -187,7 +187,8 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
   `256 MiB` 约束。接收端按存储实现选择路径：`FileStorage` 把原始负载暂存到磁盘并
   交给 `StreamingRestoreFSM`，加密安装直接写成最终镜像；内存存储才整体重组。分块
   要求所有对端都已升级到支持该消息的版本；升级前请确认混合版本集群不会收到大于
-  4 MiB 的镜像，或显式设置 `SnapshotChunkBytes`/`SnapshotAutoChunkBytes`。
+  4 MiB 的镜像，或设置 `Config.DisableSnapshotAutoChunk` 并显式配置
+  `SnapshotChunkBytes`/`SnapshotAutoChunkBytes`。
 - 流式传输限制并发连接数（默认 256，`MaxConns` 可调，负值表示不限制）并对空闲/
   停滞读设置 60 秒截止时间；这避免半开连接按声明长度长期占用大缓冲区。每个对端
   通常占用一进一出两条连接，默认上限约容纳 128 个对端，更大集群应提高 `MaxConns`。
@@ -469,8 +470,9 @@ node.TransferLeader(ctx, 2)
   Solaris 使用 `fcntl` 写锁）；崩溃遗留的临时快照文件
   会在下次打开时清理。
 - 快照超过传输帧上限时默认会自动分块（`SnapshotAutoChunkBytes` 默认 4 MiB）；
-  只有在显式关闭自动分块后才会出现 `Status.Peers[].SnapshotError` 的 `ErrTooLarge`。
-  仍无法发送时应提高 `MaxBodyBytes`/`MaxFrameBytes` 或减小快照。
+  设置 `Config.DisableSnapshotAutoChunk` 关闭该默认路径后，才会出现
+  `Status.Peers[].SnapshotError` 的 `ErrTooLarge`。仍无法发送时应提高
+  `MaxBodyBytes`/`MaxFrameBytes` 或减小快照。
 - `FileStorageOptions.NoSync` 只用于临时测试/基准；生产必须保持 fsync。
 
 ## 数据加密
