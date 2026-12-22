@@ -2,6 +2,7 @@ package raft
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,6 +165,51 @@ func BenchmarkYdxThreeNodeParallel(b *testing.B) {
 	st := leader.Stats()
 	b.Logf("proposals=%d proposal_batches=%d applies=%d apply_batches=%d persist_batches=%d msgs_in=%d msgs_out=%d",
 		st.Proposals, st.ProposalBatches, st.Applies, st.ApplyBatches, st.PersistBatches, st.MessagesIn, st.MessagesOut)
+}
+
+// BenchmarkYdxThreeNodeMixed measures concurrent leader reads and writes at a
+// fixed read percentage on one three-node group. It is the mixed-workload gate
+// for changes to replication, apply batching and the future store. |
+// BenchmarkYdxThreeNodeMixed 在单个三节点组上按固定读比例测量领导者并发读写，
+// 作为复制、apply 合批与 future 存储改动的混合负载门禁。
+func BenchmarkYdxThreeNodeMixed(b *testing.B) {
+	for _, readPct := range []int{0, 50, 90, 100} {
+		b.Run(fmt.Sprintf("r%d", readPct), func(b *testing.B) {
+			b.StopTimer()
+			c, leader := newYdxCluster(b, 3)
+			defer c.close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			var seq atomic.Uint64
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for i := 0; pb.Next(); i++ {
+					if i%100 < readPct {
+						idx, err := leader.ReadIndex(ctx)
+						if err != nil {
+							b.Errorf("read: %v", err)
+							return
+						}
+						if err := leader.WaitApplied(ctx, idx); err != nil {
+							b.Errorf("wait applied: %v", err)
+							return
+						}
+						continue
+					}
+					if _, err := leader.Propose(ctx, payload(seq.Add(1), benchmarkSize)); err != nil {
+						b.Errorf("propose: %v", err)
+						return
+					}
+				}
+			})
+			b.StopTimer()
+			st := leader.Stats()
+			b.Logf("proposals=%d batches=%d applies=%d apply_batches=%d reads=%d lease=%d",
+				st.Proposals, st.ProposalBatches, st.Applies, st.ApplyBatches,
+				st.ReadIndex, st.LeaseReads)
+		})
+	}
 }
 
 // runYdxRead measures linearizable reads (ReadIndex plus WaitApplied) on the
