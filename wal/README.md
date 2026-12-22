@@ -54,6 +54,8 @@ func main() {
 | 低 RTO | MANIFEST 分片 + 段摘要 + 检查点侧车，启动不扫描全部历史；恢复与索引重建使用 256 KiB 缓冲顺序扫描，而非每条记录两次位置读 |
 | 事务 | 日志级 ACID；快照隔离；声明键的 Serializable OCC |
 | 加密 | AES-256-GCM / SM4-GCM；HKDF 派生；KCV 检测同 ID 换钥 |
+| 元数据认证 | 可选显式密钥或加密密钥环派生；META/锚点/TAIL/`BACKUP.snap` 的截断 HMAC-SHA256 |
+| 持久高水位 | 可选独立双槽 `TAIL`；外部截断或旧副本回滚返回 `ErrLSNRollback`，默认关闭 |
 | 压缩 | 内置记录级 flate；可通过 `Codec` 接口注册 zstd 等其他算法 |
 | 去重 | 段内内容去重 + `AppendOnce` 幂等 LRU |
 | 流式 | `AppendStream` / `StreamReader`，恒定内存 |
