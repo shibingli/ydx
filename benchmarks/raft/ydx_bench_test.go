@@ -282,6 +282,16 @@ func BenchmarkYdxThreeNodeFollowerRead(b *testing.B) {
 	runYdxRead(b, 3, true)
 }
 
+// BenchmarkYdxThreeNodeFollowerReadUnbatched measures the legacy one-request
+// per read forwarding path for comparison with the default batch lane. |
+// BenchmarkYdxThreeNodeFollowerReadUnbatched 测量旧版每次读一条请求的转发路径，
+// 用于与默认合批通道对比。
+func BenchmarkYdxThreeNodeFollowerReadUnbatched(b *testing.B) {
+	runYdxReadConfig(b, 3, true, func(cfg *ydx.Config) {
+		cfg.DisableReadBatch = true
+	})
+}
+
 // BenchmarkYdxFiveNodeParallel measures proposal throughput on a five-node
 // group. | BenchmarkYdxFiveNodeParallel 测量五节点组的提案吞吐。
 func BenchmarkYdxFiveNodeParallel(b *testing.B) {
