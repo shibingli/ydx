@@ -70,6 +70,7 @@ type options struct {
 	dedup                  DedupOptions
 	idempotency            IdempotencyOptions
 	retention              Retention
+	metadataKey            []byte
 	segmentMaxBytes        int64
 	segmentMaxAge          time.Duration
 	segmentMaxRecords      uint64
@@ -125,6 +126,8 @@ type options struct {
 	noLock                 bool
 	allowLSNGaps           bool
 	autoRepair             bool
+	metadataMAC            bool
+	durableHighWater       bool
 }
 
 // Option customizes Open. | Option 定制 Open 行为。
@@ -460,6 +463,50 @@ func WithMacOSFullFsync(enabled bool) Option { return func(o *options) { o.macFu
 // 除设置 WithNoLock 外，缺失的锁文件会作为读写双方的汇合点被创建；WAL 数据文件绝不写入。
 func WithReadOnly(enabled bool) Option { return func(o *options) { o.readOnly = enabled } }
 
+// WithMetadataKey installs an explicit metadata authentication key of at least
+// 16 bytes. The key is expanded with HKDF-SHA256 (info "ydx/wal/metadata") and
+// enables HMAC-SHA256 authentication of META slots, the recovery anchor, the
+// durable high-water file, and BACKUP.snap on its own; WithMetadataMAC(false)
+// cannot turn it off. The key is never persisted. | WithMetadataKey 安装至少
+// 16 字节的显式元数据认证密钥。密钥经 HKDF-SHA256（info "ydx/wal/metadata"）
+// 扩展，并自行启用 META 槽、恢复锚点、持久高水位文件与 BACKUP.snap 的
+// HMAC-SHA256 认证，WithMetadataMAC(false) 无法关闭；密钥本身绝不持久化。
+func WithMetadataKey(key []byte) Option {
+	return func(o *options) { o.metadataKey = append([]byte(nil), key...) }
+}
+
+// WithMetadataMAC enables metadata authentication for an encrypted WAL by
+// deriving a metadata key from every master key with HKDF-SHA256. It requires
+// WithEncryption unless WithMetadataKey supplies an explicit key, and it is off
+// by default so v0.3.13 readers and directories keep working unchanged. Once a
+// WAL has been written with MACs, opening it without a usable key fails closed. |
+// WithMetadataMAC 通过 HKDF-SHA256 从每个主密钥派生元数据密钥，为加密 WAL 启用
+// 元数据认证。除 WithMetadataKey 提供显式密钥外，它需要 WithEncryption；默认关闭，
+// 使 v0.3.13 读者与目录保持原样可用。WAL 一旦带 MAC 写入，缺少可用密钥的打开会
+// 失败关闭。
+func WithMetadataMAC(enabled bool) Option { return func(o *options) { o.metadataMAC = enabled } }
+
+// WithDurableHighWater maintains a small two-slot TAIL file that records the
+// durable generation, WAL ID, firstLSN, nextLSN, and commitSeq. When enabled,
+// every SyncAlways group commit performs one extra small fsync after its data
+// fsync; explicit Sync, rotation, truncation, and Close also update it, while
+// NoSync and SyncInterval never add per-batch I/O. Open refuses with
+// ErrLSNRollback when recovered state is below the recorded high water, which
+// defeats external truncation to a commit-marker boundary and old-copy
+// rollbacks that would otherwise reuse LSNs. The flag is sticky: a WAL whose
+// META records the feature keeps enforcing it even if a later Open omits this
+// option. Default false preserves the v0.3.13 format and write path. |
+// WithDurableHighWater 维护一个小型双槽 TAIL 文件，记录持久 generation、WAL ID、
+// firstLSN、nextLSN 与 commitSeq。启用后，每个 SyncAlways 组提交在数据 fsync 之后
+// 额外执行一次小型 fsync；显式 Sync、轮转、截断与 Close 同样更新，NoSync 与
+// SyncInterval 绝不增加逐批 I/O。恢复状态低于记录高水位时 Open 返回
+// ErrLSNRollback，抵御把目录外部截断到提交标记边界或用旧副本回滚后复用 LSN。
+// 该标志具有粘性：META 记录已启用的 WAL 即使之后的 Open 省略本选项仍继续强制。
+// 默认 false，保持 v0.3.13 的格式与写路径。
+func WithDurableHighWater(enabled bool) Option {
+	return func(o *options) { o.durableHighWater = enabled }
+}
+
 // WithNoLock skips the directory lock; the caller must guarantee a single
 // writer. | WithNoLock 跳过目录锁；调用方必须自行保证单写者。
 func WithNoLock(enabled bool) Option { return func(o *options) { o.noLock = enabled } }
@@ -597,6 +644,13 @@ func (o *options) normalize() error {
 	}
 	if o.hashAlgorithm > HashSM3 {
 		return errs.Detail(ErrInvalidOptions, "unknown hash algorithm %[1]d | 未知哈希算法 %[1]d", o.hashAlgorithm)
+	}
+	if len(o.metadataKey) > 0 && len(o.metadataKey) < metadataMACMinKeyBytes {
+		return errs.Detail(ErrInvalidOptions, "metadata key has %[1]d bytes, minimum %[2]d | 元数据密钥 %[1]d 字节，至少需要 %[2]d 字节",
+			len(o.metadataKey), metadataMACMinKeyBytes)
+	}
+	if len(o.metadataKey) == 0 && o.metadataMAC && o.keyRing == nil {
+		return errs.Detail(ErrInvalidOptions, "WithMetadataMAC requires WithMetadataKey or WithEncryption | WithMetadataMAC 需要 WithMetadataKey 或 WithEncryption")
 	}
 	if err := o.compression.validate(); err != nil {
 		return err

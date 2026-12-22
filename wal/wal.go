@@ -45,6 +45,8 @@ type WAL struct {
 	gaps       *gapSet
 	fdcache    *fdCache
 	idxcache   *indexCache
+	metaMAC    *metadataMAC
+	hwm        *hwmStore
 
 	closing  chan struct{}
 	closedCh chan struct{}
@@ -151,6 +153,7 @@ type WAL struct {
 	closeOnce       sync.Once
 	engineCloseOnce sync.Once
 	anchorMu        sync.Mutex
+	hwmMu           sync.Mutex
 	writerErrMu     sync.Mutex
 
 	notifyMu sync.Mutex
@@ -199,6 +202,8 @@ type WAL struct {
 	closed              bool
 	encrypted           bool
 	serializableDurable bool
+	hwmEnabled          bool
+	hwmReady            bool
 	hashAlg             HashAlgorithm
 
 	keyIndexOverflow bool
@@ -260,8 +265,13 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 				"backup directory must differ from the WAL directory | 备份目录不得与 WAL 目录相同")
 		}
 	}
+	metaMAC, err := newMetadataMAC(&o)
+	if err != nil {
+		return nil, err
+	}
 	lock, err := acquireDirLock(filepath.Join(dir, lockFileName), o.readOnly, o.noLock)
 	if err != nil {
+		metaMAC.close()
 		return nil, err
 	}
 	w := &WAL{
@@ -269,6 +279,7 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		opts:             o,
 		lock:             lock,
 		gaps:             newGapSet(),
+		metaMAC:          metaMAC,
 		closing:          make(chan struct{}),
 		closedCh:         make(chan struct{}),
 		notifyCh:         make(chan struct{}),
@@ -329,13 +340,13 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 				// redundancy that heals a lost META or MANIFEST. | 仅凭标志或文件
 				// 存在不能证明锚点可读；撕裂或全零文件会静默失去在 META 或 MANIFEST
 				// 丢失时自愈的冗余。
-				if anchorFileValid(w.dir) {
+				if anchorFileValid(w.dir, w.metaMAC) {
 					w.anchorPersisted = true
 				} else {
 					anchorMissing = true
 				}
 			} else if _, statErr := os.Stat(anchorPath(w.dir)); statErr == nil {
-				if anchorFileValid(w.dir) {
+				if anchorFileValid(w.dir, w.metaMAC) {
 					w.anchorPersisted = true
 				} else {
 					anchorMissing = true
@@ -367,6 +378,15 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		// 前启动；其它 worker 在第一次准入时惰性启动。
 		if o.backup != nil {
 			w.startWorkers()
+		}
+		// Establish or advance the TAIL baseline after the recovered META and
+		// anchor are durable. A clean open with no writes still records the
+		// recovered high water so later truncation is detectable. | 在恢复的 META
+		// 与锚点持久化后建立或推进 TAIL 基线。无写入的干净打开同样记录恢复高水位，
+		// 使之后的截断可被检测。
+		if err := w.persistDurableHWM(); err != nil {
+			w.abortOpen()
+			return nil, err
 		}
 	}
 	w.flushRecoveryReports()
@@ -409,6 +429,13 @@ func (w *WAL) abortOpen() {
 	}
 	if w.anchorFile != nil {
 		_ = w.anchorFile.close()
+	}
+	if w.hwm != nil {
+		_ = w.hwm.close()
+		w.hwm = nil
+	}
+	if w.metaMAC != nil {
+		w.metaMAC.close()
 	}
 	if w.manifest != nil {
 		w.manifest.closeHandle()
@@ -497,6 +524,9 @@ func (w *WAL) metaSnapshot() metaState {
 	if w.anchorPersisted {
 		st.flags |= metaFlagAnchor
 	}
+	if w.hwmEnabled || w.opts.durableHighWater {
+		st.flags |= metaFlagDurableHWM
+	}
 	return st
 }
 
@@ -550,13 +580,23 @@ func (w *WAL) Snapshot() Snapshot {
 }
 
 // publishSnapshot atomically publishes a committed prefix. | publishSnapshot
-// 原子发布已提交前缀。
+// 原子发布已提交前缀。On the SyncAlways path the caller has already fsynced
+// the batch, so the durable high water advances before any result is delivered;
+// a TAIL failure poisons the WAL and is reported through the writer error. |
+// 在 SyncAlways 路径上调用方已完成批次 fsync，因此持久高水位在任何结果投递前推进；
+// TAIL 失败会 poison WAL 并记入写入错误。
 func (w *WAL) publishSnapshot(commit, last uint64) {
 	v := w.snapVersion.Load()
 	w.snapVersion.Store(v + 1)
 	w.snapCommit.Store(commit)
 	w.snapLast.Store(last)
 	w.snapVersion.Store(v + 2)
+	if w.hwmReady && !w.opts.readOnly && w.opts.syncPolicy.Mode == SyncModeAlways && !w.pendingSync {
+		if err := w.persistDurableHWM(); err != nil {
+			w.setPoison(err)
+			w.setWriterErr(err)
+		}
+	}
 }
 
 // Stats returns a point-in-time counter snapshot. | Stats 返回时间点计数器快照。
@@ -969,6 +1009,15 @@ func (w *WAL) control(ctx context.Context, kind reqKind) (appendResult, error) {
 	}
 	res := <-req.done
 	w.releaseControlRequest(req)
+	if res.err == nil && kind == kindSync && !w.opts.readOnly && w.hwmReady {
+		// Rotation and truncation advance TAIL through persistAnchorIfChanged;
+		// an explicit Sync needs its own durable-prefix watermark. | 轮转与截断
+		// 通过 persistAnchorIfChanged 推进 TAIL；显式 Sync 需要自己的持久前缀水位。
+		if err := w.persistDurableHighWaterSync(); err != nil {
+			w.setPoison(err)
+			return res, err
+		}
+	}
 	return res, res.err
 }
 
@@ -1144,6 +1193,15 @@ func (w *WAL) doClose() error {
 			firstErr = err
 		}
 	}
+	// Close is the final durability barrier for NoSync callers; record the
+	// recovered/advanced high water even when no anchor rewrite was needed. |
+	// Close 是 NoSync 调用方的最终持久性屏障；即使无需重写锚点，也记录已恢复/推进的
+	// 高水位。
+	if !w.opts.readOnly && w.poisonedErr() == nil {
+		if err := w.persistDurableHWM(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if w.manifest != nil && !w.opts.readOnly {
 		// Always release the shard handle; a poisoned manifest skips compaction
 		// internally but must still be closed. | 始终释放分片句柄；poisoned 的
@@ -1161,6 +1219,14 @@ func (w *WAL) doClose() error {
 		if err := w.anchorFile.close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if w.hwm != nil {
+		if err := w.hwm.close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if w.metaMAC != nil {
+		w.metaMAC.close()
 	}
 	// Wait for any in-flight on-demand sidecar upgrade before releasing the
 	// directory lock. | 释放目录锁前等待所有按需侧车升级结束。

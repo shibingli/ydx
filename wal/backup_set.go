@@ -1,6 +1,7 @@
 package wal
 
 import (
+	"crypto/hmac"
 	"encoding/binary"
 	"math"
 	"sort"
@@ -13,12 +14,17 @@ import (
 // restore-complete backup. | 备份快照线格式。集合元数据由 SnapshotBackup 实现
 // 最后写入，因此它的存在就是完整恢复集的提交点。
 const (
-	backupSnapshotMagic      = "YDXBSN01"
-	backupSnapshotVersion    = uint16(1)
+	backupSnapshotMagic   = "YDXBSN01"
+	backupSnapshotVersion = uint16(1)
+	// backupSnapshotVersionMAC appends a truncated HMAC-SHA256 tag after the
+	// CRC. Readers that predate it return ErrUnsupported. | backupSnapshotVersionMAC
+	// 在 CRC 之后追加截断的 HMAC-SHA256 标签；早于它的读者返回 ErrUnsupported。
+	backupSnapshotVersionMAC = uint16(2)
 	backupSnapshotHeaderSize = uint32(104)
 	backupSegmentEntrySize   = 80
 	backupGapEntrySize       = 16
 	backupSnapshotTrailer    = 4
+	backupSnapshotMACSize    = metadataMACSize
 )
 
 // Backup snapshot header offsets. | 备份快照头字段偏移。
@@ -159,17 +165,44 @@ func validateBackupSet(set BackupSet) error {
 }
 
 // EncodeBackupSet encodes a restore-complete set. The trailing CRC covers
-// every preceding byte. | EncodeBackupSet 编码完整恢复集；尾部 CRC 覆盖之前
-// 全部字节。
+// every preceding byte; when the set carries a metadata key, a v2 snapshot with
+// a truncated HMAC-SHA256 tag is written instead. | EncodeBackupSet 编码完整
+// 恢复集。尾部 CRC 覆盖之前全部字节；集合携带元数据密钥时改为写出带截断
+// HMAC-SHA256 标签的 v2 快照。
 func EncodeBackupSet(set BackupSet) ([]byte, error) {
+	return encodeBackupSet(set, set.macKey)
+}
+
+// EncodeBackupSetWithMetadataKey encodes a snapshot authenticated with an
+// explicit metadata key. The key is expanded with HKDF-SHA256 before use. |
+// EncodeBackupSetWithMetadataKey 使用显式元数据密钥编码已认证快照；密钥先经
+// HKDF-SHA256 扩展。
+func EncodeBackupSetWithMetadataKey(set BackupSet, key []byte) ([]byte, error) {
+	derived, err := deriveMetadataKey(key)
+	if err != nil {
+		return nil, err
+	}
+	defer zero(derived)
+	return encodeBackupSet(set, derived)
+}
+
+// encodeBackupSet implements both snapshot versions. | encodeBackupSet 实现两种快照版本。
+func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
 	if err := validateBackupSet(set); err != nil {
 		return nil, err
 	}
+	mac := len(macKey) > 0
+	trailer := backupSnapshotTrailer
+	version := backupSnapshotVersion
+	if mac {
+		trailer += backupSnapshotMACSize
+		version = backupSnapshotVersionMAC
+	}
 	size := int(backupSnapshotHeaderSize) + len(set.Segments)*backupSegmentEntrySize +
-		len(set.Gaps)*backupGapEntrySize + backupSnapshotTrailer
+		len(set.Gaps)*backupGapEntrySize + trailer
 	buf := make([]byte, size)
 	copy(buf[bsOffMagic:], backupSnapshotMagic)
-	binary.LittleEndian.PutUint16(buf[bsOffVersion:], backupSnapshotVersion)
+	binary.LittleEndian.PutUint16(buf[bsOffVersion:], version)
 	var flags uint16
 	if set.Encrypted {
 		flags |= metaFlagEncrypted
@@ -214,25 +247,72 @@ func EncodeBackupSet(set BackupSet) ([]byte, error) {
 		off += backupGapEntrySize
 	}
 	binary.LittleEndian.PutUint32(buf[off:], checksum(buf[:off]))
+	if mac {
+		tag := hmacSHA256(macKey, metadataMACDomainBackup, buf[:off+backupSnapshotTrailer])
+		copy(buf[off+backupSnapshotTrailer:], tag[:backupSnapshotMACSize])
+	}
 	return buf, nil
 }
 
-// DecodeBackupSet decodes and validates a restore-complete set. | DecodeBackupSet
-// 解码并校验完整恢复集。
+// DecodeBackupSet decodes and validates a restore-complete set. An
+// authenticated v2 snapshot cannot be decoded without a metadata key and fails
+// closed with ErrAuth. | DecodeBackupSet 解码并校验完整恢复集。已认证 v2 快照
+// 没有元数据密钥时无法解码，以 ErrAuth 失败关闭。
 func DecodeBackupSet(data []byte) (BackupSet, error) {
+	return decodeBackupSet(data, nil)
+}
+
+// DecodeBackupSetWithMetadataKey decodes a snapshot authenticated with an
+// explicit metadata key. The key is expanded with HKDF-SHA256 before use. |
+// DecodeBackupSetWithMetadataKey 使用显式元数据密钥解码已认证快照；密钥先经
+// HKDF-SHA256 扩展。
+func DecodeBackupSetWithMetadataKey(data []byte, key []byte) (BackupSet, error) {
+	derived, err := deriveMetadataKey(key)
+	if err != nil {
+		return BackupSet{}, err
+	}
+	defer zero(derived)
+	return decodeBackupSet(data, [][]byte{derived})
+}
+
+// decodeBackupSet implements both snapshot versions. | decodeBackupSet 实现两种快照版本。
+func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 	if len(data) < int(backupSnapshotHeaderSize)+backupSnapshotTrailer {
 		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot is only %[1]d bytes | 备份快照仅 %[1]d 字节", len(data))
 	}
 	if string(data[bsOffMagic:bsOffMagic+8]) != backupSnapshotMagic {
 		return BackupSet{}, errs.Detail(ErrCorrupt, "bad backup snapshot magic | 备份快照 magic 非法")
 	}
-	if binary.LittleEndian.Uint16(data[bsOffVersion:]) != backupSnapshotVersion ||
-		binary.LittleEndian.Uint32(data[bsOffHeaderSize:]) != backupSnapshotHeaderSize {
-		return BackupSet{}, errs.Detail(ErrUnsupported, "unsupported backup snapshot version/layout | 不支持的备份快照版本/布局")
+	version := binary.LittleEndian.Uint16(data[bsOffVersion:])
+	trailer := backupSnapshotTrailer
+	authenticated := false
+	switch version {
+	case backupSnapshotVersion:
+	case backupSnapshotVersionMAC:
+		authenticated = true
+		trailer += backupSnapshotMACSize
+	default:
+		return BackupSet{}, errs.Detail(ErrUnsupported, "unsupported backup snapshot version %[1]d | 不支持的备份快照版本 %[1]d", version)
 	}
-	body := data[:len(data)-backupSnapshotTrailer]
-	if got, want := binary.LittleEndian.Uint32(data[len(data)-backupSnapshotTrailer:]), checksum(body); got != want {
+	if binary.LittleEndian.Uint32(data[bsOffHeaderSize:]) != backupSnapshotHeaderSize {
+		return BackupSet{}, errs.Detail(ErrUnsupported, "unsupported backup snapshot layout | 不支持的备份快照布局")
+	}
+	if len(data) < int(backupSnapshotHeaderSize)+trailer {
+		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot is only %[1]d bytes | 备份快照仅 %[1]d 字节", len(data))
+	}
+	body := data[:len(data)-trailer]
+	if got, want := binary.LittleEndian.Uint32(data[len(data)-trailer:]), checksum(body); got != want {
 		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot CRC mismatch | 备份快照 CRC 不匹配")
+	}
+	if authenticated {
+		tagStart := len(data) - backupSnapshotMACSize
+		if len(keys) == 0 {
+			return BackupSet{}, errs.Detail(ErrAuth,
+				"authenticated backup snapshot requires DecodeBackupSetWithMetadataKey | 已认证备份快照需要 DecodeBackupSetWithMetadataKey")
+		}
+		if !backupMACVerify(keys, data[:tagStart], data[tagStart:]) {
+			return BackupSet{}, errs.Detail(ErrAuth, "backup snapshot authentication tag mismatch | 备份快照认证标签不匹配")
+		}
 	}
 	segCount := int(binary.LittleEndian.Uint32(data[bsOffSegmentCount:]))
 	gapCount := int(binary.LittleEndian.Uint32(data[bsOffGapCount:]))
@@ -299,6 +379,24 @@ func DecodeBackupSet(data []byte) (BackupSet, error) {
 	return set, nil
 }
 
+// backupMACVerify accepts tag when any candidate key authenticates data. |
+// backupMACVerify 在任意候选密钥能认证 data 时接受 tag。
+func backupMACVerify(keys [][]byte, data, tag []byte) bool {
+	if len(tag) != backupSnapshotMACSize {
+		return false
+	}
+	for _, key := range keys {
+		if len(key) == 0 {
+			continue
+		}
+		want := hmacSHA256(key, metadataMACDomainBackup, data)
+		if hmac.Equal(want[:backupSnapshotMACSize], tag) {
+			return true
+		}
+	}
+	return false
+}
+
 // captureBackupSet builds a consistent set at the current writer boundary. It
 // runs on the writer goroutine and never calls user code. | captureBackupSet
 // 在写入协程边界构建一致集合；运行于写协程，不调用用户代码。
@@ -313,6 +411,25 @@ func (w *WAL) captureBackupSet() *BackupSet {
 		WalID: w.walID, CreatedNano: w.createdNano, FirstLSN: w.firstLSN,
 		Encrypted: w.encrypted, Serializable: w.serializableDurable,
 		HashAlgorithm: hash, ActiveKeyID: w.activeKeyID, ActiveKeyKCV: w.activeKCV,
+	}
+	if w.metaMAC != nil && w.metaMAC.enabled {
+		key, err := w.currentMetadataKey()
+		if err != nil {
+			// Publishing a CRC-only snapshot after MACs were enabled would be a
+			// silent downgrade; poison instead. | 在已启用 MAC 后发布仅含 CRC 的
+			// 快照属于静默降级；改为 poison。
+			w.setPoison(err)
+			return nil
+		}
+		if len(key) == 0 {
+			w.setPoison(errs.Detail(ErrInvalidKey,
+				"metadata MAC is enabled but no signing key is available | 元数据 MAC 已启用但没有可用签名密钥"))
+			return nil
+		}
+		// Copy so a later WAL close zeroing derived key material cannot change a
+		// snapshot a target still holds. | 复制密钥，避免之后 WAL 关闭清零派生密钥
+		// 时改变目标仍持有的快照。
+		set.macKey = append([]byte(nil), key...)
 	}
 	var maxSeq, maxLast uint64
 	for _, seg := range w.segments {

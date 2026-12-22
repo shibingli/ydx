@@ -14,10 +14,32 @@ import (
 // destination must not exist or must be an empty directory. Segments, META,
 // the recovery anchor, and (when present) sidecars are written into a private
 // sibling directory and published with one rename, so an interrupted restore
-// never leaves a half-valid WAL. | RestoreDir 把完整恢复集还原到 walDir；
+// never leaves a half-valid WAL. An authenticated BACKUP.snap requires
+// RestoreDirWithMetadataKey. | RestoreDir 把完整恢复集还原到 walDir；
 // 目标必须不存在或为空目录。分段、META、恢复锚点与（存在时）侧车先写入私有
-// 兄弟目录，再用一次 rename 发布；中途失败不会留下半有效 WAL。
+// 兄弟目录，再用一次 rename 发布；中途失败不会留下半有效 WAL。已认证
+// BACKUP.snap 需使用 RestoreDirWithMetadataKey。
 func RestoreDir(ctx context.Context, backupDir, walDir string) error {
+	return restoreDir(ctx, backupDir, walDir, nil)
+}
+
+// RestoreDirWithMetadataKey restores a backup whose BACKUP.snap carries a
+// metadata authentication tag. key is the explicit metadata secret; it is
+// expanded with HKDF-SHA256 before verification. | RestoreDirWithMetadataKey
+// 还原 BACKUP.snap 带元数据认证标签的备份。key 是显式元数据秘密；校验前先经
+// HKDF-SHA256 扩展。
+func RestoreDirWithMetadataKey(ctx context.Context, backupDir, walDir string, key []byte) error {
+	derived, err := deriveMetadataKey(key)
+	if err != nil {
+		return err
+	}
+	defer zero(derived)
+	return restoreDir(ctx, backupDir, walDir, [][]byte{derived})
+}
+
+// restoreDir implements RestoreDir with optional metadata verification keys. |
+// restoreDir 实现带可选元数据校验密钥的 RestoreDir。
+func restoreDir(ctx context.Context, backupDir, walDir string, metadataKeys [][]byte) error {
 	if backupDir == "" || walDir == "" {
 		return errs.Detail(ErrInvalidOptions, "backup and WAL directories must not be empty | 备份目录与 WAL 目录不得为空")
 	}
@@ -36,7 +58,7 @@ func RestoreDir(ctx context.Context, backupDir, walDir string) error {
 		}
 		return errs.WrapDetail(err, ErrStorage, "read backup snapshot | 读取备份快照失败")
 	}
-	set, err := DecodeBackupSet(data)
+	set, err := decodeBackupSet(data, metadataKeys)
 	if err != nil {
 		return err
 	}
@@ -108,10 +130,17 @@ func RestoreDir(ctx context.Context, backupDir, walDir string) error {
 	return nil
 }
 
-// RestoreBackup restores backupDir into walDir and opens the result. | RestoreBackup
-// 把 backupDir 还原到 walDir 并打开结果。
+// RestoreBackup restores backupDir into walDir and opens the result. An
+// authenticated BACKUP.snap is verified with the metadata key from opts
+// (WithMetadataKey or WithMetadataMAC plus WithEncryption). | RestoreBackup
+// 把 backupDir 还原到 walDir 并打开结果。已认证 BACKUP.snap 使用 opts 中的
+// 元数据密钥校验（WithMetadataKey，或 WithMetadataMAC 加 WithEncryption）。
 func RestoreBackup(ctx context.Context, backupDir, walDir string, opts ...Option) (*WAL, error) {
-	if err := RestoreDir(ctx, backupDir, walDir); err != nil {
+	keys, err := metadataKeysForOptions(opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := restoreDir(ctx, backupDir, walDir, keys); err != nil {
 		return nil, err
 	}
 	return Open(walDir, opts...)

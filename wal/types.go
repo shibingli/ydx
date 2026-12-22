@@ -304,6 +304,13 @@ type BackupSet struct {
 	Encrypted     bool
 	Serializable  bool
 	HashAlgorithm HashAlgorithm
+
+	// macKey is the metadata authentication key captured by the owning WAL. It
+	// is intentionally unexported: EncodeBackupSet writes a v2 snapshot when it
+	// is set, so snapshot targets never handle the key themselves. | macKey 是
+	// 所属 WAL 捕获的元数据认证密钥。它故意不导出：设置后 EncodeBackupSet 写出
+	// v2 快照，快照目标自身无需处理密钥。
+	macKey []byte
 }
 
 // SnapshotBackup is implemented by backup targets that can atomically publish

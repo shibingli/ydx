@@ -107,7 +107,7 @@ func (w *WAL) recover() error {
 	// directory scans instead of two extra readdirs on every clean Open. |
 	// 残留的原子写 .tmp 会被恢复忽略，并会被同一路径的下一次写覆盖；清理改为
 	// 目录扫描中的机会式动作，避免每次干净 Open 多两次 readdir。
-	meta, err := openMetaStore(w.dir, w.opts.fileMode)
+	meta, err := openMetaStore(w.dir, w.opts.fileMode, w.metaMAC)
 	if err != nil {
 		return err
 	}
@@ -128,7 +128,7 @@ func (w *WAL) recover() error {
 	// skips one file read entirely. | 仅在 META 不可用、存在缺口或 MANIFEST
 	// 无法佐证截断水位时读取锚点；干净的默认打开因此完全跳过该文件读取。
 	if !metaValid || state.gapFloor > 0 || !manifestUsable {
-		anchorFile, err := openAnchorStore(anchorPath(w.dir), w.opts.fileMode)
+		anchorFile, err := openAnchorStore(anchorPath(w.dir), w.opts.fileMode, w.metaMAC)
 		if err != nil {
 			return err
 		}
@@ -287,6 +287,13 @@ func (w *WAL) recover() error {
 		// v1 WAL: gapFloor is a single upper bound; seed its exact interval. |
 		// v1 WAL：gapFloor 是单一上界；以精确区间播种子。
 		w.gaps.add(state.gapFloor, state.gapFloor)
+	}
+	// Deleting every authenticated metadata copy must not silently downgrade to
+	// a CRC-only auto-repair when the caller supplied a metadata key. | 调用方
+	// 提供元数据密钥时，删除全部已认证元数据副本不得静默降级为仅 CRC 的自动修复。
+	if w.metaMAC != nil && w.metaMAC.enabled && !metaValid && !anchorValid && len(segs) > 0 {
+		return errs.Detail(ErrAuth,
+			"authenticated metadata is missing; refusing to auto-repair from unauthenticated segments | 已认证元数据缺失；拒绝从未认证分段自动修复")
 	}
 	stateTrusted := metaValid || anchorValid
 	if !stateTrusted && len(segs) > 0 && !manifestUsable {
@@ -792,6 +799,29 @@ func (w *WAL) recover() error {
 		last.metaMu.RLock()
 		w.lastTimestamp = last.maxTime
 		last.metaMu.RUnlock()
+	}
+	if w.opts.durableHighWater || state.flags&metaFlagDurableHWM != 0 {
+		// Seed the synchronized-prefix watermarks so an explicit Sync on a freshly
+		// opened WAL records only records that were actually flushed by that Sync.
+		// Recovered bytes were read from disk, so they form the initial durable
+		// prefix. | 预置已同步前缀水位，使刚打开的 WAL 上的显式 Sync 只记录该次
+		// Sync 实际刷新的记录。恢复读取的字节来自磁盘，构成初始持久前缀。
+		if w.active != nil {
+			w.active.metaMu.RLock()
+			w.syncedSize = w.active.size
+			w.syncedLSN = w.active.lastLSN
+			w.syncedRecordCount = w.active.recordCount
+			w.syncedCRC = w.active.crc
+			w.active.metaMu.RUnlock()
+		}
+		w.syncedCommitSeq = w.commitSeq
+		w.pendingSync = false
+	}
+	// Validate the rollback witness before any repair write (the MANIFEST
+	// rewrite below) can overwrite evidence of the rolled-back state. |
+	// 在任何修复写入（下方 MANIFEST 重写）覆盖回退状态证据之前校验回滚见证。
+	if err := w.initDurableHighWater(state.flags, metaValid); err != nil {
+		return err
 	}
 	// Rewrite the manifest when the fast path was unusable. | 快速路径不可用时重建 MANIFEST。
 	if !w.opts.readOnly && w.manifest.enabled &&

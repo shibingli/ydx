@@ -104,4 +104,10 @@ var (
 	// ErrIdempotencyConflict reports the same idempotency key used with a
 	// different payload. | 表示同一幂等键对应不同内容。
 	ErrIdempotencyConflict = errs.New("wal: idempotency key conflict | wal：幂等键冲突")
+
+	// ErrLSNRollback reports that recovered LSN or commit-sequence state is
+	// below a durably recorded high water. It is returned instead of reusing an
+	// LSN after an external truncation or an old-copy rollback. | 表示恢复出的 LSN
+	// 或提交序号低于持久高水位。外部截断或旧副本回滚后返回该错误，而不是复用 LSN。
+	ErrLSNRollback = errs.New("wal: LSN high-water rolled back | wal：LSN 高水位回退")
 )

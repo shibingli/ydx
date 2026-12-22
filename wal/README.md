@@ -200,7 +200,10 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   同时拒绝重叠的分段 LSN 区间与缺少活动 KCV 的加密集合，避免发布无法打开或
   记录归属含糊的恢复集。
   `RestoreBackup` 在还原后直接 `Open`。加密备份不需要在还原阶段提供密钥，
-  打开时用 KCV 校验密钥是否正确。
+  打开时用 KCV 校验密钥是否正确。启用元数据 MAC 时 `BACKUP.snap` 为 v2 并带
+  认证标签：`DecodeBackupSet`/`RestoreDir` 失败关闭，需使用
+  `DecodeBackupSetWithMetadataKey`/`RestoreDirWithMetadataKey`，或给
+  `RestoreBackup` 传入相同密钥选项。
 
 ## 只读与并发
 
@@ -217,6 +220,56 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 - 每个 `Tx` 单协程使用；`Reader.Next` 串行化，不作为多协程并发读对象。
 - 写路径 worker（writer/checkpoint/cleaner/retention）在首次写请求时按需启动；
   仅配置备份时在 Open 阶段启动备份对账。干净关闭不会为从未写入的 WAL 启动协程。
+
+## 元数据认证与持久高水位
+
+两项能力默认关闭，以保持 v0.3.13 的格式、读者兼容与写路径成本；启用后才会改变
+磁盘格式或增加 I/O。
+
+### 持久高水位（`WithDurableHighWater`）
+
+- 新增独立双槽 `TAIL` 文件（`YDXHWM01`），记录 generation、`walID`、`firstLSN`、
+  `nextLSN`、`commitSeq` 与 CRC。原位交替写两个槽，槽代次更高者胜，写入后 fsync；
+  撕裂更新保留上一代。
+- `SyncAlways` 下每个组提交在数据 fsync 之后额外做一次小型 fsync。显式 `Sync`、
+  轮转、截断与 `Close` 也更新；`NoSync` 与 `SyncInterval` 下不会按批或按定时器
+  更新。
+- `Open` 把恢复出的 `nextLSN`/`commitSeq`/`firstLSN` 与 TAIL 比较，低于持久高水位
+  时返回新的 `ErrLSNRollback`，可写与只读打开都会拒绝，绝不复用已确认 LSN。这覆盖
+  “目录被外部截断到提交标记边界”和“整目录用旧副本回滚”。
+- META 新增粘性 `DurableHWM` 标志：启用过的 WAL 即使后续 `Open` 省略该选项仍继续
+  强制；旧 v0.3.13 读者看到新标志返回 `ErrUnsupported`，不会忽略 TAIL 后复用 LSN。
+- 没有 TAIL 的旧目录（升级路径）允许打开，通过 `ErrorHandler` 告警并在当前恢复
+  高水位建立基线；META 已记录启用却缺少 TAIL 时以 `ErrCorrupt` 失败关闭。TAIL
+  双槽都不可读为 `ErrCorrupt`；TAIL 写入失败会 poison WAL，后续操作与 `Close` 返回
+  该存储错误。
+- `TAIL` 是本地单调见证。攻击者若同时删除 TAIL 与所有记录该功能的元数据，本地副本
+  无法区分“从未启用”与“被降级”；需要跨主机保证时应结合远端备份的
+  `BACKUP.snap` `NextLSN`、审计日志或共识存储。
+
+### 元数据 MAC（`WithMetadataKey` / `WithMetadataMAC`）
+
+- `WithMetadataKey([]byte)` 提供至少 16 字节显式密钥，经 HKDF-SHA256（info
+  `ydx/wal/metadata`）扩展后启用认证；`WithMetadataMAC(true)` 为加密 WAL 从每个
+  主密钥经同一 HKDF 派生元数据密钥。密钥绝不持久化。
+- 认证对象：META 槽（v3）、恢复锚点（v2）、TAIL（存在密钥时）与 `BACKUP.snap`
+  （v2）。标签为截断到 24 字节的 HMAC-SHA256：META 标签放在原保留区
+  100..124，锚点与快照标签追加在 CRC 之后；**既有字段偏移与 META 槽大小不变**。
+- 覆盖字段：`walID`、`firstLSN`、`nextLSN`、`commitSeq`、`gapFloor`、
+  `generation`、`activeKeyID`、KCV、加密/可串行化/哈希标志、TAIL 的全部字段，
+  以及备份集的 LSN/seq/walID/分段摘要。锚点标签覆盖头部、缺口列表与 CRC。
+- 版本兼容：新读者接受旧的仅 CRC v1/v2 META、v1 锚点与 v1 `BACKUP.snap`，并在
+  下一次写入时升级；旧 v0.3.13 读者看到 v3 META / v2 锚点或快照会得到
+  `ErrUnsupported`，不会误读。v3 META 缺少密钥、标签错误，或已认证槽之上出现更新
+  却未认证的槽，均以 `ErrAuth` 失败关闭，绝不回退到仅 CRC。
+- 提供密钥时，META 与锚点同时校验；锚点缺失不降低 META 的认证要求；删除全部已认证
+  元数据副本会拒绝自动修复（`ErrAuth`）。MAC 本身不提供单调性，检测“旧但合法的
+  元数据重放”需要同时启用 `WithDurableHighWater(true)`。
+- `BackupNow` 在启用 MAC 时写出 v2 `BACKUP.snap`。`DecodeBackupSet` 对此类快照
+  失败关闭；使用 `DecodeBackupSetWithMetadataKey`、`RestoreDirWithMetadataKey`，
+  或给 `RestoreBackup` 传入相同密钥选项（`WithMetadataKey`，或
+  `WithEncryption` + `WithMetadataMAC(true)`）完成校验与还原。错误密钥返回
+  `ErrAuth`。
 
 ## 主要选项
 
@@ -242,6 +295,9 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 | `WithSerializableDurability` | false | 持久化写键摘要 |
 | `WithKeyIndex` | false | 内存 Key 索引 |
 | `WithEncryption` | nil | 密钥环 |
+| `WithMetadataKey` | nil | 显式元数据认证密钥（≥16 字节）；提供即启用 MAC |
+| `WithMetadataMAC` | false | 加密 WAL 经 HKDF 派生元数据密钥并启用 MAC |
+| `WithDurableHighWater` | false | 独立双槽 `TAIL` 持久高水位，检测外部截断/旧副本回滚 |
 | `WithCompression` | 关闭 | 记录级压缩 |
 | `WithContentDedup` | 关闭 | 段内内容去重 |
 | `WithIdempotency` | 关闭 | `AppendOnce` 幂等窗口 |
@@ -367,10 +423,15 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
     已接受缺口（锚点持久化）；因此 `Append` 返回过的 LSN 永不复用，下游可安全把
     LSN 当作位置/游标。提交序号同样只保留高水位，不回退。
     **边界**：该承诺覆盖进程/主机崩溃、掉电与 NoSync 尾部丢失。若 WAL 目录被外部
-    截断到某个提交标记边界、整段回滚或用旧副本替换，本地文件已不包含证明缺失批次
-    存在过的任何字节；仅凭 WAL 自身无法区分“外部截断”与“从未写入”。需要抵御这类
-    具备目录写权限的攻击时，应使用外部单调高水位（如远端备份的 `BACKUP.snap`
-    `NextLSN`）、审计日志或上层共识存储，而不是依赖本地 WAL 单副本。
+    截断到某个提交标记边界、整段回滚或用旧副本替换，默认配置的本地文件已不包含
+    证明缺失批次存在过的任何字节；仅凭 WAL 自身无法区分“外部截断”与“从未写入”。
+    `WithDurableHighWater(true)` 通过独立双槽 `TAIL` 记录持久 `nextLSN`/`commitSeq`，
+    能在下次 `Open` 返回 `ErrLSNRollback` 而不是复用 LSN（只读打开同样拒绝）。它
+    默认关闭以保持 v0.3.13 性能与格式；首次在旧目录启用时没有历史证据，只能在当前
+    恢复高水位建立基线。删除 `TAIL` 与全部记录该标志的元数据属于本地单副本无法区分
+    的降级，需要更强保证时应结合外部单调高水位（如远端备份的 `BACKUP.snap`
+    `NextLSN`）、审计日志或上层共识存储。元数据 MAC 提供认证但不提供单调性，建议与
+    `WithDurableHighWater(true)` 同时启用。
 21. **旧 `YDRWAL01` 目录**：旧 raft WAL 分段格式不可读取，`Open` 返回
     `ErrUnsupported` 并给出迁移提示，而不是误报 `ErrCorrupt`；需要先用旧版本导出
     再导入新目录。未来格式版本同样以 `ErrUnsupported` 分类。
