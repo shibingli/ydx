@@ -290,7 +290,11 @@ func (n *Node) applyEntries(entries []Entry) bool {
 	var pending []futureEntry
 	delivered := 0
 	if n.futures.hasWaiting() {
-		pending = n.futures.takeRange(entries[0].Index, entries[len(entries)-1].Index, pending)
+		// Clear pointers retained by a previous early return before reusing the
+		// scratch capacity. | 复用 scratch 容量前清空上次提前返回遗留的指针。
+		clear(n.futures.scratch)
+		pending = n.futures.takeRange(entries[0].Index, entries[len(entries)-1].Index, n.futures.scratch[:0])
+		n.futures.scratch = pending
 		if len(pending) > 1 {
 			slices.SortFunc(pending, func(a, b futureEntry) int {
 				switch {
@@ -397,6 +401,8 @@ func (n *Node) applyEntries(entries []Entry) bool {
 	for ; delivered < len(pending); delivered++ {
 		pending[delivered].future.fail(ErrProposalDropped)
 	}
+	clear(pending)
+	n.futures.scratch = pending[:0]
 	last := entries[len(entries)-1]
 	n.applied.Store(last.Index)
 	n.appliedNotify.notify()

@@ -167,6 +167,11 @@ type futureEntry struct {
 type futureStore struct {
 	shards  [futureShards]futureShard
 	waiting atomic.Int64
+	// scratch is reused by the single apply goroutine when it takes a range of
+	// futures, so a batch with waiters does not allocate a slice per apply task.
+	// | scratch 由唯一的 apply 协程复用，用于一次取出区间 Future，使有待处理提案的
+	// 批次不再为每个 apply 任务分配切片。
+	scratch []futureEntry
 }
 
 // newFutureStore returns an empty store. | newFutureStore 返回空存储。
