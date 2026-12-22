@@ -25,7 +25,11 @@ const (
 	hwmHeaderSize = uint32(68)
 	hwmCRCOffset  = 64
 	hwmMACOffset  = 128
-	hwmMACSize    = 32
+	// hwmMACSize matches metadataMACSize: every metadata artifact stores the
+	// same truncated 24-byte tag, and metadataMAC.verify rejects any other
+	// length. | hwmMACSize 与 metadataMACSize 一致：所有元数据产物都存储相同的
+	// 24 字节截断标签，metadataMAC.verify 拒绝其它长度。
+	hwmMACSize = metadataMACSize
 
 	hwmFlagMAC = uint16(1 << 0)
 )
