@@ -53,7 +53,9 @@ func (n *Node) run() {
 		default:
 		}
 		worked := n.drainControl()
+		worked = n.drainPriority() || worked
 		worked = n.drainMessages() || worked
+		worked = n.drainHardStateAcks() || worked
 		worked = n.drainPersistAcks() || worked
 		worked = n.drainProposalNotify() || worked
 		worked = n.drainTick() || worked
@@ -75,7 +77,13 @@ func (n *Node) run() {
 		case m := <-n.controlCh:
 			n.step(m)
 			releaseMessage(m)
+		case m := <-n.priorityCh:
+			n.step(m)
+			releaseMessage(m)
 		case m := <-n.recvCh:
+			// Reads and acknowledgements that arrived while the loop was blocked
+			// are served before this bulk message on the next fast pass. |
+			// 事件循环阻塞期间到达的读与确认会在下一轮快速排空中先于本条批量消息处理。
 			n.step(m)
 			releaseMessage(m)
 		case <-n.proposals.notify:
@@ -99,6 +107,8 @@ func (n *Node) run() {
 			n.handleSnapshotFileCompletion(result)
 		case ack := <-n.persistAckCh:
 			n.handlePersistAck(ack)
+		case ack := <-n.hardStateAckCh:
+			n.handleHardStateAck(ack)
 		case err := <-n.fatalCh:
 			n.failWaiters(err)
 			n.stopped.Store(true)
@@ -128,6 +138,47 @@ func (n *Node) drainMessages() bool {
 		case m := <-n.recvCh:
 			n.step(m)
 			releaseMessage(m)
+			worked = true
+		default:
+			return worked
+		}
+	}
+	return true
+}
+
+// priorityDrainBatch bounds one read/acknowledgement drain. The lane is small
+// and cheap to service; a larger cap than the data lane clears a burst of
+// follower acknowledgements without ever starving control traffic, which is
+// drained first. | priorityDrainBatch 限制单次读/确认排空量。该通道小而处理
+// 廉价；比数据通道更大的上限可快速清空一批跟随者确认，同时不会饿死先排空的
+// 控制流量。
+const priorityDrainBatch = 256
+
+// drainPriority processes the read and acknowledgement lane before bulk
+// replication. | drainPriority 在批量复制之前处理读与确认通道。
+func (n *Node) drainPriority() bool {
+	worked := false
+	for i := 0; i < priorityDrainBatch; i++ {
+		select {
+		case m := <-n.priorityCh:
+			n.step(m)
+			releaseMessage(m)
+			worked = true
+		default:
+			return worked
+		}
+	}
+	return true
+}
+
+// drainHardStateAcks reaps completed dedicated hard-state writes. | drainHardStateAcks
+// 回收已完成的专用硬状态写入。
+func (n *Node) drainHardStateAcks() bool {
+	worked := false
+	for i := 0; i < fastDrainBatch; i++ {
+		select {
+		case ack := <-n.hardStateAckCh:
+			n.handleHardStateAck(ack)
 			worked = true
 		default:
 			return worked

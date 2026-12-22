@@ -149,13 +149,24 @@ type futureShard struct {
 	mu sync.Mutex
 }
 
+// futureEntry is one taken future paired with its log index. | futureEntry 是取出
+// 的 Future 及其日志索引。
+type futureEntry struct {
+	future *Future
+	index  uint64
+}
+
 // futureStore tracks proposals by log index. Apply runs on its own goroutine,
 // so the store is the synchronization point between apply and the Raft loop.
-// Sharding keeps producers and the apply worker off one global mutex. | futureStore
-// 按日志索引跟踪提案。Apply 在独立协程运行，因此该存储是 apply 与 Raft 循环之间的
-// 同步点。分片让生产者与 apply 协程避开单一全局互斥锁。
+// Sharding keeps producers and the apply worker off one global mutex. The
+// waiting counter is the apply fast-path short circuit: followers and batches
+// without proposals never touch a shard lock. | futureStore 按日志索引跟踪提案。
+// Apply 在独立协程运行，因此该存储是 apply 与 Raft 循环之间的同步点。分片让生产者
+// 与 apply 协程避开单一全局互斥锁。等待计数是 apply 快路径的短路条件：没有提案的
+// 跟随者与批次从不触碰分片锁。
 type futureStore struct {
-	shards [futureShards]futureShard
+	shards  [futureShards]futureShard
+	waiting atomic.Int64
 }
 
 // newFutureStore returns an empty store. | newFutureStore 返回空存储。
@@ -180,11 +191,22 @@ func (s *futureStore) add(f *Future) {
 	sh := s.shard(index)
 	sh.mu.Lock()
 	if old := sh.m[index]; old != nil {
+		// The replaced future is failed and removed from the count by the same
+		// registration, so waiters still equal map entries. | 被取代的 Future 在同一次
+		// 注册中失败并计入移除，等待计数因此始终等于映射条目数。
 		old.fail(ErrProposalDropped)
+	} else {
+		s.waiting.Add(1)
 	}
 	sh.m[index] = f
 	sh.mu.Unlock()
 }
+
+// hasWaiting reports whether any proposal future is registered. Apply uses it
+// to skip every per-entry lookup when no caller waits, which is the common
+// follower and internal-entry path. | hasWaiting 报告是否注册了提案 Future。
+// apply 用它跳过无人等待时的逐条查询，这是跟随者与内部日志项的常见路径。
+func (s *futureStore) hasWaiting() bool { return s.waiting.Load() > 0 }
 
 // take removes and returns the future at index. | take 移除并返回 index 处的 Future。
 func (s *futureStore) take(index uint64) *Future {
@@ -193,9 +215,36 @@ func (s *futureStore) take(index uint64) *Future {
 	f := sh.m[index]
 	if f != nil {
 		delete(sh.m, index)
+		s.waiting.Add(-1)
 	}
 	sh.mu.Unlock()
 	return f
+}
+
+// takeRange removes every future whose index is in [start, end] and appends
+// them to dst. Apply calls it once per batch instead of locking a shard for
+// every entry; the caller sorts the result by index before delivering. A zero
+// global count skips all shard locks. | takeRange 移除索引在 [start, end] 内的
+// 所有 Future 并追加到 dst。apply 每批次调用一次，而不是为每条日志项锁一次分片；
+// 调用方按索引排序后再投递。全局计数为零时跳过所有分片锁。
+func (s *futureStore) takeRange(start, end uint64, dst []futureEntry) []futureEntry {
+	if start > end || !s.hasWaiting() {
+		return dst
+	}
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.Lock()
+		for index, f := range sh.m {
+			if index < start || index > end {
+				continue
+			}
+			delete(sh.m, index)
+			s.waiting.Add(-1)
+			dst = append(dst, futureEntry{future: f, index: index})
+		}
+		sh.mu.Unlock()
+	}
+	return dst
 }
 
 // failFrom fails every future at or after index. | failFrom 使 index 及之后的每个
@@ -207,6 +256,7 @@ func (s *futureStore) failFrom(index uint64, err error) {
 		for idx, f := range sh.m {
 			if idx >= index {
 				delete(sh.m, idx)
+				s.waiting.Add(-1)
 				f.fail(err)
 			}
 		}
@@ -225,6 +275,7 @@ func (s *futureStore) failAll(err error) int {
 		sh.mu.Lock()
 		for idx, f := range sh.m {
 			delete(sh.m, idx)
+			s.waiting.Add(-1)
 			f.fail(err)
 			n++
 		}

@@ -61,7 +61,11 @@ type Stats struct {
 	ProbeBelowRecoveries uint64
 	PersistBatches       uint64
 	PersistErrors        uint64
-	StorageCompacts      uint64
+	// HardStateWrites counts dedicated term/vote/commit writes, including the
+	// synchronous fallback for immediate stores. | HardStateWrites 统计专用
+	// term/vote/commit 写入，包括立即存储的同步回退路径。
+	HardStateWrites uint64
+	StorageCompacts uint64
 }
 
 // metrics owns atomic counters. | metrics 持有原子计数器。
@@ -94,6 +98,7 @@ type metrics struct {
 	probeBelowRecoveries atomic.Uint64
 	persistBatches       atomic.Uint64
 	persistErrors        atomic.Uint64
+	hardStateWrites      atomic.Uint64
 	storageCompacts      atomic.Uint64
 }
 
@@ -131,6 +136,7 @@ func (m *metrics) snapshot() Stats {
 		ProbeBelowRecoveries: m.probeBelowRecoveries.Load(),
 		PersistBatches:       m.persistBatches.Load(),
 		PersistErrors:        m.persistErrors.Load(),
+		HardStateWrites:      m.hardStateWrites.Load(),
 		StorageCompacts:      m.storageCompacts.Load(),
 	}
 }

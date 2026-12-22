@@ -201,6 +201,23 @@ func isControlMessage(t MessageType) bool {
 	}
 }
 
+// isPriorityMessage reports whether a message belongs on the dedicated read and
+// acknowledgement lane. Append acknowledgements release the leader's commit
+// index, and ReadIndex requests/replies gate linearizable reads; all three are
+// tiny and latency-critical, so they must not queue behind a saturated
+// replication backlog on the ordinary inbound lane. | isPriorityMessage 报告消息
+// 是否属于专用的读与确认通道。追加确认会释放领导者的提交索引，ReadIndex 请求/应答
+// 决定线性一致读能否返回；三者都很小且延迟敏感，不能排在普通入站通道上饱和的复制
+// 积压之后。
+func isPriorityMessage(t MessageType) bool {
+	switch t {
+	case MsgAppResp, MsgReadIndex, MsgReadIndexResp:
+		return true
+	default:
+		return false
+	}
+}
+
 // isTransportControl reports whether a message takes the transport's
 // high-priority lane. Unlike isControlMessage, whole snapshots and snapshot
 // chunks are data here: they are large and must not delay elections,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -71,12 +72,13 @@ func (a *appliedNotifier) wait(ctx context.Context, stop <-chan struct{}, ready 
 	return err
 }
 
-// maxApplyBatchEntries bounds one apply task. A single huge task would keep
-// Close waiting for the whole committed backlog and would delay snapshot
-// boundaries; each task can still use BatchFSM. | maxApplyBatchEntries 限制单个
-// apply 任务。单个超大任务会让 Close 等待整个已提交积压，并推迟快照边界；每个任务
-// 仍可使用 BatchFSM。
-const maxApplyBatchEntries = 4096
+// maxApplyBatchEntries bounds one apply task. A smaller task publishes applied
+// progress and wakes WaitApplied callers more often, while still giving
+// BatchFSM a meaningful batch; a huge task would hide the whole committed
+// backlog behind one publication. | maxApplyBatchEntries 限制单个 apply 任务。
+// 更小的任务会更频繁地发布 applied 进度并唤醒 WaitApplied 调用方，同时仍为
+// BatchFSM 提供有意义的批次；超大任务会让整个已提交积压隐藏在一次发布之后。
+const maxApplyBatchEntries = 512
 
 // applyTask is a committed batch or a snapshot restore. | applyTask 是已提交批次或
 // 快照还原。
@@ -277,8 +279,40 @@ func (n *Node) processApplyTask(task applyTask) bool {
 // | applyEntries 应用连续已提交批次并完成提案 Future。用户代码 panic 会停止节点，
 // 而不是破坏顺序。
 func (n *Node) applyEntries(entries []Entry) bool {
+	if len(entries) == 0 {
+		return true
+	}
+	// Take every proposal future for this contiguous range in one pass. Without
+	// registered waiters the store is untouched, which removes a shard lock and
+	// map lookup per entry from the follower and internal-entry path. | 一次取出
+	// 该连续区间内的全部提案 Future。没有注册等待者时不触碰存储，从而从跟随者与内部
+	// 日志项路径上移除逐条的锁与映射查询。
+	var pending []futureEntry
+	delivered := 0
+	if n.futures.hasWaiting() {
+		pending = n.futures.takeRange(entries[0].Index, entries[len(entries)-1].Index, pending)
+		if len(pending) > 1 {
+			slices.SortFunc(pending, func(a, b futureEntry) int {
+				switch {
+				case a.index < b.index:
+					return -1
+				case a.index > b.index:
+					return 1
+				default:
+					return 0
+				}
+			})
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
+			// Futures already removed from the store must not be orphaned when the
+			// FSM panics: the fatal shutdown only resolves futures still
+			// registered there. | FSM panic 时，已经从存储取出的 Future 不得被遗弃；
+			// 致命停机只会结束仍注册在存储中的 Future。
+			for ; delivered < len(pending); delivered++ {
+				pending[delivered].future.fail(errs.Detail(ErrFSMPanic, "%v", r))
+			}
 			n.metrics.applyErrors.Add(1)
 			n.fatal(errs.Detail(ErrFSMPanic, "%v", r))
 		}
@@ -310,9 +344,16 @@ func (n *Node) applyEntries(entries []Entry) bool {
 		if len(normals) > 0 {
 			values = batchFSM.ApplyBatch(normals)
 			if len(values) != len(normals) {
+				err := errs.Detail(ErrFSMPanic, "ApplyBatch returned %d values for %d entries",
+					len(values), len(normals))
+				// The batch failed before any value was delivered; taken futures are
+				// no longer in the store and must be failed here. | 批次在任何值投递
+				// 前失败；已取出的 Future 不在存储中，必须在这里结束。
+				for ; delivered < len(pending); delivered++ {
+					pending[delivered].future.fail(err)
+				}
 				n.metrics.applyErrors.Add(1)
-				n.fatal(errs.Detail(ErrFSMPanic, "ApplyBatch returned %d values for %d entries",
-					len(values), len(normals)))
+				n.fatal(err)
 				return false
 			}
 		}
@@ -322,8 +363,13 @@ func (n *Node) applyEntries(entries []Entry) bool {
 		if i > 0 && i&1023 == 0 && n.stopped.Load() {
 			// Shutdown is in progress. Do not keep Close waiting for a large
 			// committed backlog; failWaiters has already resolved its futures.
-			// | 正在关闭。不要让 Close 等待大量已提交积压；failWaiters 已结束其
-			// Future。
+			// Taken futures must be resolved here because they are no longer in
+			// the store for failWaiters to find. | 正在关闭。不要让 Close 等待大量
+			// 已提交积压；failWaiters 已结束其 Future。已取出的 Future 不在存储中，
+			// failWaiters 找不到它们，因此必须在这里结束。
+			for ; delivered < len(pending); delivered++ {
+				pending[delivered].future.fail(ErrStopped)
+			}
 			return false
 		}
 		e := &entries[i]
@@ -338,10 +384,18 @@ func (n *Node) applyEntries(entries []Entry) bool {
 			}
 			valueIndex++
 		}
-		if f := n.futures.take(e.Index); f != nil {
-			f.deliver(value)
+		if delivered < len(pending) && pending[delivered].index == e.Index {
+			pending[delivered].future.deliver(value)
+			delivered++
 		}
 		n.appliedTerm = e.Term
+	}
+	// A future outside the applied range or in an index gap would otherwise wait
+	// forever; fail it instead of leaving it taken-but-undelivered. | 超出已应用
+	// 区间或落在索引空洞中的 Future 会永久等待；使其失败，而不是让它处于已取出但
+	// 未投递的状态。
+	for ; delivered < len(pending); delivered++ {
+		pending[delivered].future.fail(ErrProposalDropped)
 	}
 	last := entries[len(entries)-1]
 	n.applied.Store(last.Index)

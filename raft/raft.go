@@ -37,12 +37,15 @@ type Node struct {
 	// Channels. Sizes come from Config. | 通道；大小来自 Config。
 	recvCh          chan *Message
 	controlCh       chan *Message
+	priorityCh      chan *Message
 	proposals       *proposalQueue
 	readCh          chan *readRequest
 	tickCh          chan struct{}
 	outCh           chan outboundBatch
 	persistNotify   chan struct{}
 	persistAckCh    chan persistAck
+	hardStateNotify chan struct{}
+	hardStateAckCh  chan hardStateAck
 	snapshotReadyCh chan snapshotReady
 	snapshotFileCh  chan snapshotFileResult
 	snapshotStageCh chan snapshotStageRequest
@@ -81,6 +84,7 @@ type Node struct {
 	electionTimer     *time.Timer
 	electionRankConf  *membership
 	persistQueue      []*persistRequest
+	hardStateQueue    []hardStateRequest
 	preVoteRemaining  []NodeID
 	pendingReads      []*readRequest
 	pendingRemoteRead []remoteReadResponse
@@ -89,14 +93,20 @@ type Node struct {
 	pendingRemoval    []NodeID
 	snapshotWaiters   []chan error
 	pending           []deferredAction
-	outBuf            []Message
-	outCtrlBuf        []Message
-	outDataBuf        []Message
-	scratch           []uint64
-	campaignWaiters   []chan error
-	preVoteReq        Message
-	cfg               Config
-	wg                sync.WaitGroup
+	// pendingHardState holds protocol actions gated on the dedicated hard-state
+	// writer. It is separate from pending so an out-of-order WAL acknowledgement
+	// can never release an action whose term or vote is not yet durable. |
+	// pendingHardState 保存等待专用硬状态写协程的协议动作。它与 pending 分开，使乱序
+	// 到达的 WAL 确认绝不可能放行任期或选票尚未持久化的动作。
+	pendingHardState []deferredAction
+	outBuf           []Message
+	outCtrlBuf       []Message
+	outDataBuf       []Message
+	scratch          []uint64
+	campaignWaiters  []chan error
+	preVoteReq       Message
+	cfg              Config
+	wg               sync.WaitGroup
 
 	preVoteExpandTick uint64
 	pendingReadLimit  int
@@ -162,6 +172,7 @@ type Node struct {
 	termStartIndex      uint64
 	appliedTerm         uint64
 	persistSeq          uint64
+	hardStateSeq        uint64
 	outControls         int
 
 	// Config-derived hot fields. | 由配置导出的热字段。
@@ -196,6 +207,7 @@ type Node struct {
 	closeOnce     sync.Once
 	stopOnce      sync.Once
 	persistMu     sync.Mutex
+	hardStateMu   sync.Mutex
 	fatalMu       sync.Mutex
 	persistFailed atomic.Bool
 
@@ -206,6 +218,7 @@ type Node struct {
 
 	immediateStore     bool
 	immediateTransport bool
+	hardStateAsync     bool
 
 	state           State
 	transferSent    bool
@@ -332,6 +345,22 @@ func controlQueueSize(messageQueue int) int {
 	return size
 }
 
+// priorityQueueSize returns the read/acknowledgement lane capacity. It is a
+// quarter of the data lane with a 512-entry floor: enough to absorb the
+// per-follower pipeline window of a large cluster while remaining a small,
+// bounded allocation. The lane never blocks the event loop; a full queue drops
+// with the ordinary dropped-message counter. | priorityQueueSize 返回读/确认通道
+// 容量。它是数据通道容量的四分之一，下限 512：足以吸收大集群中每跟随者的流水线
+// 窗口，同时保持小而固定的分配。该通道绝不阻塞事件循环；队列满时按普通丢弃消息
+// 计数丢弃。
+func priorityQueueSize(messageQueue int) int {
+	size := messageQueue / 4
+	if size < 512 {
+		size = 512
+	}
+	return size
+}
+
 // New creates and starts a node. Recovery, bootstrap and FSM restore happen
 // before the first caller receives the node.
 //
@@ -418,12 +447,15 @@ func New(cfg Config) (*Node, error) {
 		remoteEpoch:            newRemoteReadEpoch(),
 		recvCh:                 make(chan *Message, cfg.MessageQueue),
 		controlCh:              make(chan *Message, controlQueueSize(cfg.MessageQueue)),
+		priorityCh:             make(chan *Message, priorityQueueSize(cfg.MessageQueue)),
 		proposals:              newProposalQueue(cfg.ProposalQueue),
 		readCh:                 make(chan *readRequest, 256),
 		tickCh:                 make(chan struct{}, 1),
 		outCh:                  make(chan outboundBatch, cfg.OutboundQueue),
 		persistNotify:          make(chan struct{}, 1),
 		persistAckCh:           make(chan persistAck, 256),
+		hardStateNotify:        make(chan struct{}, 1),
+		hardStateAckCh:         make(chan hardStateAck, 256),
 		snapshotReadyCh:        make(chan snapshotReady, 16),
 		snapshotFileCh:         make(chan snapshotFileResult, 16),
 		snapshotStageCh:        make(chan snapshotStageRequest, 1),
@@ -504,6 +536,13 @@ func New(cfg Config) (*Node, error) {
 	if tr, ok := n.transport.(ImmediateTransport); ok && tr.SendImmediate() {
 		n.immediateTransport = true
 	}
+	// Only a durable store benefits from moving term/vote off the event loop.
+	// An immediate store persists in O(1), so its synchronous path is already
+	// cheap and avoids a goroutine handoff. | 只有持久存储才需要把 term/vote 移出
+	// 事件循环。立即存储的同步路径本就是 O(1)，无需额外协程交接。
+	if _, ok := n.storage.(HardStateStorage); ok && !n.immediateStore {
+		n.hardStateAsync = true
+	}
 	if cfg.Join && len(cfg.Peers) == 0 {
 		if addr, ok := n.transport.(PeerAddressTransport); ok && addr.RequiresPeerAddresses() {
 			n.logf("warn", "raft Join node has no peer seeds and may never answer the leader | raft Join 节点未配置对端种子，可能永远无法回复领导者",
@@ -529,13 +568,20 @@ func New(cfg Config) (*Node, error) {
 		return nil, errs.Wrap(startErr, ErrInvalidConfig)
 	}
 	n.autoCampaign = n.singleVoter() && !cfg.Join
-	n.wg.Add(7)
+	workers := 6
+	if n.hardStateAsync {
+		workers++
+	}
+	n.wg.Add(workers + 1)
 	go n.applyLoop()
 	go n.persistLoop()
 	go n.senderLoop()
 	go n.tickerLoop()
 	go n.snapshotLoaderLoop()
 	go n.snapshotStageLoop()
+	if n.hardStateAsync {
+		go n.hardStateLoop()
+	}
 	success = true
 	go n.run()
 	return n, nil
@@ -1043,6 +1089,23 @@ func (n *Node) stepPtr(m *Message) {
 		return
 	}
 	n.metrics.messagesIn.Add(1)
+	// Reads and append acknowledgements take their own lane ahead of bulk
+	// replication. Routing here, rather than at the event loop, keeps the queue
+	// independent of a saturated data backlog. A dropped request under extreme
+	// overload surfaces as a caller timeout, which is the same backpressure the
+	// bounded queues already apply elsewhere; the event loop is never blocked. |
+	// 读与追加确认使用先于批量复制的独立通道。在此处而非事件循环中分流，使该队列不受
+	// 饱和数据积压影响。极端过载下被丢弃的请求表现为调用方超时，与其它有界队列已有的
+	// 背压一致；事件循环绝不会被阻塞。
+	if isPriorityMessage(m.Type) {
+		select {
+		case n.priorityCh <- m:
+		default:
+			n.metrics.messagesDropped.Add(1)
+			releaseMessage(m)
+		}
+		return
+	}
 	if isControlMessage(m.Type) {
 		select {
 		case n.controlCh <- m:

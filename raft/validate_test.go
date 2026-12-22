@@ -77,6 +77,7 @@ func newGuardNode(t *testing.T, term uint64, state State, leader NodeID, voters 
 		preVotes:      make(map[NodeID]bool),
 		recvCh:        make(chan *Message, 16),
 		controlCh:     make(chan *Message, 16),
+		priorityCh:    make(chan *Message, 16),
 		persistNotify: make(chan struct{}, 1),
 		fatalCh:       make(chan error, 1),
 		stopCh:        make(chan struct{}),
@@ -342,6 +343,11 @@ func TestMaxUint64MessagesRejected(t *testing.T) {
 	select {
 	case m := <-n.controlCh:
 		t.Fatalf("poisoned message queued on controlCh: %+v", m)
+	default:
+	}
+	select {
+	case m := <-n.priorityCh:
+		t.Fatalf("poisoned message queued on priorityCh: %+v", m)
 	default:
 	}
 	requireGuardState(t, n, before)

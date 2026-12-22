@@ -72,6 +72,36 @@ type deferredAction struct {
 	seq uint64
 }
 
+// hardStateSeqFlag tags a dedicated hard-state sequence. WAL and hard-state
+// writers complete independently, so their sequence spaces must never share a
+// prefix-resolution list: a fast hard-state acknowledgement must not release a
+// WAL callback whose batch is still in flight, or vice versa. A WAL sequence
+// would need 2^63 writes to collide with the tag, which the event loop cannot
+// reach. | hardStateSeqFlag 标记专用硬状态序号。WAL 与硬状态写协程独立完成，
+// 因此它们的序号空间绝不能共享同一个前缀解析列表：较快的硬状态确认不得放行批次
+// 仍在途的 WAL 回调，反之亦然。WAL 序号需要 2^63 次写入才会与标记冲突，事件循环
+// 不可能达到。
+const hardStateSeqFlag = uint64(1) << 63
+
+// isHardStateSeq reports whether seq belongs to the dedicated hard-state writer.
+// | isHardStateSeq 报告 seq 是否属于专用硬状态写协程。
+func isHardStateSeq(seq uint64) bool { return seq&hardStateSeqFlag != 0 }
+
+// hardStateRequest is one term/vote/commit snapshot queued for the dedicated
+// writer. | hardStateRequest 是排队给专用写协程的一次 term/vote/commit 快照。
+type hardStateRequest struct {
+	seq uint64
+	hs  HardState
+}
+
+// hardStateAck reports the completion of one dedicated hard-state write. The
+// single writer yields ascending sequence numbers. | hardStateAck 报告一次专用
+// 硬状态写入完成。单一写协程产生递增序号。
+type hardStateAck struct {
+	err error
+	seq uint64
+}
+
 // hardState snapshots the durable state for a batch. | hardState 为批次生成持久状态
 // 快照。
 func (n *Node) hardState() HardState {
@@ -153,8 +183,17 @@ func (n *Node) persist(batch PersistBatch, compact uint64, fn func(error)) uint6
 	return seq
 }
 
-// persistHardState records term, vote and commit. | persistHardState 记录任期、选票
-// 与提交索引。
+// persistHardState records term, vote and commit. A dedicated hard-state store
+// normally runs on its own writer goroutine: the event loop only queues the
+// snapshot and receives a tagged sequence, and every protocol action gated on
+// durability (vote responses, counting the self vote, becoming leader) waits
+// for that sequence through deferAction. A full temp-write/fsync/rename cycle
+// therefore no longer stalls elections or message processing. Immediate stores
+// keep the synchronous path because it is already O(1). | persistHardState 记录
+// 任期、选票与提交索引。专用硬状态存储通常由独立写协程处理：事件循环只排队快照并
+// 获得带标记的序号，所有以持久性为门槛的协议动作（投票应答、计入自投票、成为领导者）
+// 都通过 deferAction 等待该序号。完整的临时写/fsync/rename 周期因此不再阻塞选举或
+// 消息处理。立即存储保持同步路径，因为它本就是 O(1)。
 func (n *Node) persistHardState() uint64 {
 	hs := n.hardState()
 	// A dedicated hard-state store keeps term/vote off the WAL queue. This is
@@ -164,15 +203,154 @@ func (n *Node) persistHardState() uint64 {
 	// 大快照时尤其关键：否则选票会排在镜像 fsync 之后，组可能在整个写入期间无
 	// leader。
 	if store, ok := n.storage.(HardStateStorage); ok {
+		if n.hardStateAsync {
+			n.hardStateSeq++
+			seq := hardStateSeqFlag | n.hardStateSeq
+			n.enqueueHardState(hardStateRequest{seq: seq, hs: hs})
+			return seq
+		}
 		if err := store.PersistHardState(&hs); err != nil {
 			n.metrics.persistErrors.Add(1)
 			n.fatal(errs.Wrap(err, ErrStorage))
 			return 0
 		}
+		n.metrics.hardStateWrites.Add(1)
 		n.metrics.persistBatches.Add(1)
 		return 0
 	}
 	return n.persist(PersistBatch{HardState: &hs}, 0, nil)
+}
+
+// enqueueHardState appends one hard-state snapshot without blocking the event
+// loop. The queue is unbounded because hard-state writes are rare and each
+// entry is tiny; a bounded channel could stall elections if the disk wedged. |
+// enqueueHardState 以不阻塞事件循环的方式追加一次硬状态快照。写入罕见且每项很小，
+// 因此队列无界；有界通道在磁盘卡住时可能阻塞选举。
+func (n *Node) enqueueHardState(req hardStateRequest) {
+	n.hardStateMu.Lock()
+	n.hardStateQueue = append(n.hardStateQueue, req)
+	n.hardStateMu.Unlock()
+	select {
+	case n.hardStateNotify <- struct{}{}:
+	default:
+	}
+}
+
+// popHardState removes the oldest queued snapshot. | popHardState 取出最旧的排队快照。
+func (n *Node) popHardState() (hardStateRequest, bool) {
+	n.hardStateMu.Lock()
+	if len(n.hardStateQueue) == 0 {
+		n.hardStateMu.Unlock()
+		return hardStateRequest{}, false
+	}
+	req := n.hardStateQueue[0]
+	n.hardStateQueue[0] = hardStateRequest{}
+	n.hardStateQueue = n.hardStateQueue[1:]
+	if len(n.hardStateQueue) == 0 {
+		n.hardStateQueue = nil
+	}
+	n.hardStateMu.Unlock()
+	return req, true
+}
+
+// hardStateLoop is the only goroutine that calls PersistHardState. It writes
+// queued snapshots in event-loop order, so a later term or vote can never be
+// overwritten by an earlier one and the dedicated file stays monotonic with the
+// WAL's hard state (recovery merges the highest term and preserves its vote). A
+// write failure is terminal and is reported to the event loop. | hardStateLoop
+// 是唯一调用 PersistHardState 的协程。它按事件循环顺序写入排队快照，因此较新的任期
+// 或选票绝不会被较旧快照覆盖，专用文件与 WAL 硬状态保持单调（恢复时取最高任期并
+// 保留其选票）。写入失败即终态，并报告给事件循环。
+func (n *Node) hardStateLoop() {
+	defer n.wg.Done()
+	store, ok := n.storage.(HardStateStorage)
+	if !ok {
+		return
+	}
+	for {
+		req, ok := n.popHardState()
+		if !ok {
+			select {
+			case <-n.stopCh:
+				n.flushHardState(store)
+				return
+			case <-n.hardStateNotify:
+				continue
+			}
+		}
+		err := store.PersistHardState(&req.hs)
+		if err != nil {
+			n.metrics.persistErrors.Add(1)
+		}
+		select {
+		case n.hardStateAckCh <- hardStateAck{seq: req.seq, err: err}:
+		case <-n.stopCh:
+			n.flushHardState(store)
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// flushHardState writes the remaining queue during shutdown without feeding
+// acknowledgements to an event loop that may already be gone. A clean Close
+// therefore keeps every term and vote that was already handed to the writer. |
+// flushHardState 在停机期间写完剩余队列，且不再向可能已经结束的事件循环投递确认。
+// 因此干净 Close 会保留所有已交给写协程的任期与选票。
+func (n *Node) flushHardState(store HardStateStorage) {
+	for {
+		req, ok := n.popHardState()
+		if !ok {
+			return
+		}
+		if err := store.PersistHardState(&req.hs); err != nil {
+			n.metrics.persistErrors.Add(1)
+			return
+		}
+		n.metrics.hardStateWrites.Add(1)
+	}
+}
+
+// handleHardStateAck releases protocol actions whose term and vote are now
+// durable. Acks arrive in sequence order from the single writer, so a prefix
+// scan preserves ordering without a sort. | handleHardStateAck 放行任期与选票已
+// 持久化的协议动作。确认由单一写协程按序号顺序到达，因此前缀扫描即可保持顺序，无需
+// 排序。
+func (n *Node) handleHardStateAck(ack hardStateAck) {
+	if ack.err != nil {
+		n.failPendingHardState(ack.err)
+		n.fatal(errs.Wrap(ack.err, ErrStorage))
+		return
+	}
+	if n.Err() != nil {
+		// A terminal failure must not release actions whose durability was never
+		// established. | 终态失败不得放行持久性从未成立的动作。
+		return
+	}
+	n.metrics.hardStateWrites.Add(1)
+	for len(n.pendingHardState) > 0 && n.pendingHardState[0].seq <= ack.seq {
+		d := n.pendingHardState[0]
+		n.pendingHardState[0] = deferredAction{}
+		n.pendingHardState = n.pendingHardState[1:]
+		d.fn(nil)
+	}
+	if len(n.pendingHardState) == 0 && cap(n.pendingHardState) > 64 {
+		n.pendingHardState = nil
+	}
+}
+
+// failPendingHardState resolves queued actions with the write error. | failPendingHardState
+// 用写入错误结束排队的动作。
+func (n *Node) failPendingHardState(err error) {
+	for _, d := range n.pendingHardState {
+		d.fn(err)
+	}
+	for i := range n.pendingHardState {
+		n.pendingHardState[i] = deferredAction{}
+	}
+	n.pendingHardState = n.pendingHardState[:0]
 }
 
 // persistEntries records a log mutation and the hard state that accompanies it.
@@ -294,6 +472,15 @@ func (n *Node) deferAction(seq uint64, fn func(error)) {
 		if n.Err() == nil && n.state == StateLeader {
 			n.maybeCommit()
 		}
+		return
+	}
+	if isHardStateSeq(seq) {
+		// Hard-state completion is independent of the WAL pipeline; sharing the
+		// WAL prefix list would let one writer's acknowledgement release the
+		// other's action before its own write is durable. | 硬状态完成独立于 WAL
+		// 流水线；共享 WAL 前缀列表会让一个写协程的确认在另一个写入持久化之前放行
+		// 其动作。
+		n.pendingHardState = append(n.pendingHardState, deferredAction{seq: seq, fn: fn})
 		return
 	}
 	n.pending = append(n.pending, deferredAction{seq: seq, fn: fn})

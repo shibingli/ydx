@@ -54,8 +54,14 @@ func decodeHardStateFile(data []byte) (HardState, error) {
 
 // PersistHardState implements HardStateStorage. It writes a small dedicated file
 // under hsMu, independently of the WAL batch writer, so a large snapshot image
-// write cannot delay a vote. | PersistHardState 实现 HardStateStorage。它在 hsMu
-// 下写入独立的小文件，不经过 WAL 批次写协程，因此大型快照镜像写入不会延迟选票。
+// write cannot delay a vote. A Node calls it from its dedicated hard-state
+// writer goroutine: the event loop only queues a term/vote/commit snapshot and
+// protocol responses wait for the writer's sequence acknowledgement, so no
+// caller observes a term or vote that is not durable. | PersistHardState 实现
+// HardStateStorage。它在 hsMu 下写入独立的小文件，不经过 WAL 批次写协程，因此大型
+// 快照镜像写入不会延迟选票。Node 从专用硬状态写协程调用它：事件循环只排队
+// term/vote/commit 快照，协议响应等待写协程的序号确认，因此调用方绝不会观察到
+// 未持久化的任期或选票。
 func (s *FileStorage) PersistHardState(hs *HardState) error {
 	if hs == nil {
 		return errs.Detail(ErrInvalidConfig, "nil hard state | 硬状态为空")
