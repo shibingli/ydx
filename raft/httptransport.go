@@ -52,7 +52,24 @@ const (
 	// before the message slice is allocated. | minMessageWireBytes 是最小编码消息：
 	// 协议版本、类型、标志与十个单字节 varint。它在分配消息切片前约束声明的批量数量。
 	minMessageWireBytes = 13
+	// maxHTTPResponseBytes bounds the response body drained from a peer. Raft
+	// frames are acknowledged with an empty body; a compromised peer must not be
+	// able to make the sender buffer or wait on an unbounded response. |
+	// maxHTTPResponseBytes 限制从对端读取的响应体。Raft 帧只用空响应体确认；失陷
+	// 对端不得让发送方缓存或等待无界响应。
+	maxHTTPResponseBytes = 64 << 10
+	// httpPostTimeout bounds one outbound POST including connection, request and
+	// response, so a stalled peer cannot pin its peerLoop goroutine forever. |
+	// httpPostTimeout 限制单次出站 POST（含连接、请求与响应），避免停滞对端永久占住
+	// peerLoop 协程。
+	httpPostTimeout = 30 * time.Second
 )
+
+// errUseLastResponse rejects every redirect without following it. | errUseLastResponse
+// 拒绝所有重定向，不跟随跳转。
+func errUseLastResponse(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
 
 // HTTPTransportOptions configures the HTTP transport. | HTTPTransportOptions 配置
 // HTTP 传输。
@@ -143,6 +160,13 @@ type HTTPTransport struct {
 	drops atomic.Uint64
 
 	bodySlots chan struct{}
+	// keysMu serializes keyring use against Close's wipe. Send, post and the
+	// inbound Handler take the read lock around every key selection or MAC; Close
+	// takes the write lock after its peer loops have stopped before zeroing the
+	// key material. | keysMu 串行化密钥环使用与 Close 的擦除。Send、post 与入站
+	// Handler 在每次选择密钥或计算 MAC 时持读锁；Close 在对端协程停止后持写锁清零
+	// 密钥材料。
+	keysMu    sync.RWMutex
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -218,6 +242,12 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 		t.client = &http.Client{Timeout: 30 * time.Second}
 		t.ownClient = true
 	}
+	// Always reject redirects, even for a caller-supplied client: a compromised
+	// peer must not be able to bounce an authenticated frame to a third party. |
+	// 始终拒绝重定向，即使客户端由调用方提供：失陷对端不得把已认证帧引向第三方。
+	client := *t.client
+	client.CheckRedirect = errUseLastResponse
+	t.client = &client
 	return t, nil
 }
 
@@ -305,6 +335,11 @@ func (t *HTTPTransport) Send(_ context.Context, msgs []Message) error {
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	// Hold the key ring stable while batches are checked against it; Close wipes
+	// the ring only after taking the write lock. | 校验批次期间保持密钥环稳定；
+	// Close 在取得写锁后才会擦除密钥环。
+	t.keysMu.RLock()
+	defer t.keysMu.RUnlock()
 	var firstErr error
 	for id, batch := range groups {
 		p := t.peers[id]
@@ -396,7 +431,7 @@ func (t *HTTPTransport) peerLoop(p *httpPeer) {
 		if t.frameMaxAge > 0 {
 			auth = t.nextAuth()
 		}
-		frame, err := encodeHTTPFrameKeys(nil, mergeBatches(batches), t.keys, auth)
+		frame, err := encodeHTTPFrameBatchesKeys(nil, batches, t.keys, auth)
 		if err == nil && int64(len(frame)) > t.maxBody {
 			// A merged frame that exceeds the receiver's body limit must fall back
 			// to the original batches, like an encode failure. | 合并帧超过接收方请求体
@@ -483,30 +518,45 @@ func (t *HTTPTransport) nextAuth() *frameAuth {
 
 // post delivers one frame. Failures are left to Raft retransmission. The
 // signature key is selected from the frame header so per-group transports sign
-// with the group subkey. | post 投递一个帧。失败交由 Raft 重传。签名密钥按帧头
-// 选择，因此按组传输会用该组的子密钥签名。
+// with the group subkey. Redirects are never followed and the response body is
+// drained through a hard limit, so a compromised peer cannot bounce the frame
+// to a third party or pin peerLoop on an endless response. | post 投递一个帧。
+// 失败交由 Raft 重传。签名密钥按帧头选择，因此按组传输会用该组的子密钥签名。绝不
+// 跟随重定向，响应体经硬上限读取，因此失陷对端无法把帧引向第三方，也无法用无休止的
+// 响应拖住 peerLoop。
 func (t *HTTPTransport) post(addr string, frame []byte) {
+	t.keysMu.RLock()
 	key, err := t.keys.keyForFrame(frame)
+	signature := ""
+	if err == nil && len(key) > 0 {
+		signature = signFrame(key, frame)
+	}
+	t.keysMu.RUnlock()
 	if err != nil {
 		t.drops.Add(1)
 		return
 	}
 	url := t.peerURL(addr)
-	req, err := http.NewRequestWithContext(t.ctx, http.MethodPost, url, bytes.NewReader(frame))
+	ctx, cancel := context.WithTimeout(t.ctx, httpPostTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(frame))
 	if err != nil {
 		t.drops.Add(1)
 		return
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	if len(key) > 0 {
-		req.Header.Set(httpSignatureHead, signFrame(key, frame))
+	if signature != "" {
+		req.Header.Set(httpSignatureHead, signature)
 	}
 	resp, err := t.client.Do(req)
 	if err != nil {
 		t.drops.Add(1)
 		return
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
+	// Drain only a bounded prefix; closing discards the rest and a peer that
+	// streams forever cannot grow this transport's memory or block the loop. |
+	// 只读取有界前缀，关闭时丢弃其余数据；无限流的对端无法增长本传输内存或阻塞循环。
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPResponseBytes))
 	_ = resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		t.drops.Add(1)
@@ -583,22 +633,31 @@ func (t *HTTPTransport) Handler() http.Handler {
 		// group header. The group label only becomes trusted after this MAC over
 		// the whole body verifies. A legacy frame on a per-group transport, or a
 		// per-group frame on a legacy transport, is rejected here instead of being
-		// reinterpreted. | 按帧中尚未认证的组头选择签名密钥。只有覆盖整个请求体的
-		// MAC 校验通过后，组标签才可信。按组传输上的旧格式帧，或旧传输上的按组帧，会
-		// 在这里被拒绝，而不是被重新解释。
+		// reinterpreted. The key ring is pinned with a read lock so Close cannot
+		// wipe it between key selection and signature comparison. | 按帧中尚未认证
+		// 的组头选择签名密钥。只有覆盖整个请求体的 MAC 校验通过后，组标签才可信。按组
+		// 传输上的旧格式帧，或旧传输上的按组帧，会在这里被拒绝，而不是被重新解释。密钥环
+		// 在选择密钥与比较签名之间由读锁固定，Close 无法在中间擦除它。
+		t.keysMu.RLock()
+		requireGroup := t.keys.groupBound()
 		if t.keys.secured() {
 			key, kerr := t.keys.keyForFrame(body)
 			if kerr != nil {
+				t.keysMu.RUnlock()
 				http.Error(w, "bad frame", http.StatusBadRequest)
 				return
 			}
-			sig := r.Header.Get(httpSignatureHead)
-			if len(key) > 0 && !hmac.Equal([]byte(sig), []byte(signFrame(key, body))) {
-				http.Error(w, "bad signature", http.StatusUnauthorized)
-				return
+			if len(key) > 0 {
+				sig := r.Header.Get(httpSignatureHead)
+				if !hmac.Equal([]byte(sig), []byte(signFrame(key, body))) {
+					t.keysMu.RUnlock()
+					http.Error(w, "bad signature", http.StatusUnauthorized)
+					return
+				}
 			}
 		}
-		msgs, auth, _, err := decodeFrameAuthMode(body, t.keys.groupBound())
+		t.keysMu.RUnlock()
+		msgs, auth, _, err := decodeFrameAuthMode(body, requireGroup)
 		if err != nil {
 			http.Error(w, "bad frame", http.StatusBadRequest)
 			return
@@ -644,6 +703,14 @@ func (t *HTTPTransport) Close() error {
 		// Cancel in-flight POSTs and wait for every peer loop to observe it. |
 		// 取消在途 POST，并等待所有对端协程退出。
 		t.wg.Wait()
+		// No peer loop or in-flight key user remains. The write lock waits out a
+		// concurrent Handler or Send that is still selecting a key, then the key
+		// material is zeroed so a closed transport cannot be used to forge frames. |
+		// 对端协程与在途密钥使用者都已结束。写锁会等待仍在校验密钥的并发 Handler 或
+		// Send，随后清零密钥材料，使已关闭的传输无法再用于伪造帧。
+		t.keysMu.Lock()
+		t.keys.wipe()
+		t.keysMu.Unlock()
 		if t.ownClient {
 			t.client.CloseIdleConnections()
 		}
@@ -683,24 +750,39 @@ func encodeHTTPFrameInto(dst []byte, msgs []Message, auth *frameAuth) ([]byte, e
 // msgs[0].Group 绑定到版本 2 帧头，并要求帧内每条消息都携带该组；调用方需先拆分
 // 混合批次。
 func encodeHTTPFrameKeys(dst []byte, msgs []Message, keys *frameKeyring, auth *frameAuth) ([]byte, error) {
+	return encodeHTTPFrameBatchesKeys(dst, [][]Message{msgs}, keys, auth)
+}
+
+// encodeHTTPFrameBatchesKeys appends one frame from ordered message batches
+// without flattening them into an intermediate slice. The wire bytes are
+// identical to encoding the concatenation. | encodeHTTPFrameBatchesKeys 从有序
+// 消息批次追加一个帧，不先把它们展平为中间切片。线字节与编码其拼接结果完全相同。
+func encodeHTTPFrameBatchesKeys(dst []byte, batches [][]Message, keys *frameKeyring, auth *frameAuth) ([]byte, error) {
 	var group *GroupID
 	if keys.groupBound() {
 		if !keys.secured() {
 			return nil, errs.Detail(ErrInvalidConfig, "per-group frame keys require a shared secret")
 		}
-		if len(msgs) == 0 {
-			return nil, errs.Detail(ErrInvalidConfig, "per-group frame requires at least one message")
-		}
-		g := msgs[0].Group
-		for i := 1; i < len(msgs); i++ {
-			if msgs[i].Group != g {
-				return nil, errs.Detail(ErrInvalidConfig,
-					"per-group frame mixes groups %d and %d", g, msgs[i].Group)
+		var g GroupID
+		haveGroup := false
+		for _, batch := range batches {
+			for i := range batch {
+				if !haveGroup {
+					g, haveGroup = batch[i].Group, true
+					continue
+				}
+				if batch[i].Group != g {
+					return nil, errs.Detail(ErrInvalidConfig,
+						"per-group frame mixes groups %d and %d", g, batch[i].Group)
+				}
 			}
+		}
+		if !haveGroup {
+			return nil, errs.Detail(ErrInvalidConfig, "per-group frame requires at least one message")
 		}
 		group = &g
 	}
-	return encodeFrameInto(dst, msgs, auth, group)
+	return encodeFrameSegmentsInto(dst, batches, auth, group)
 }
 
 // encodeFrameInto appends one frame. A nil group writes the legacy version 1
@@ -709,15 +791,48 @@ func encodeHTTPFrameKeys(dst []byte, msgs []Message, keys *frameKeyring, auth *f
 // encodeFrameInto 追加一个帧。group 为 nil 时写出版本 1 旧布局，字节格式不变；
 // group 非空时写出版本 2 帧头，组 ID 由 CRC 与传输层 HMAC 双重覆盖。
 func encodeFrameInto(dst []byte, msgs []Message, auth *frameAuth, group *GroupID) ([]byte, error) {
-	if len(msgs) > maxFrameMessages {
-		return nil, errs.Detail(ErrTooLarge, "http frame messages %d", len(msgs))
+	return encodeFrameSegmentsInto(dst, [][]Message{msgs}, auth, group)
+}
+
+// encodeFrameSegmentsInto appends one frame from ordered message segments. It
+// sizes the whole frame exactly before writing, so a frame is allocated at most
+// once and each message is encoded directly into it; no per-message
+// MarshalMessage buffer exists. | encodeFrameSegmentsInto 从有序消息片段追加一个
+// 帧。写入前精确计算整帧长度，因此每帧最多分配一次，每条消息直接编码进帧内；不再
+// 存在逐消息的 MarshalMessage 缓冲。
+func encodeFrameSegmentsInto(dst []byte, segments [][]Message, auth *frameAuth, group *GroupID) ([]byte, error) {
+	count := 0
+	payload := 0
+	if auth != nil {
+		payload += frameAuthLen
 	}
-	start := len(dst)
+	for _, segment := range segments {
+		count += len(segment)
+		for i := range segment {
+			_, size, err := messageWireSize(segment[i])
+			if err != nil {
+				return nil, err
+			}
+			payload += uvarintLen(uint64(size)) + size
+		}
+	}
+	if count > maxFrameMessages {
+		return nil, errs.Detail(ErrTooLarge, "http frame messages %d", count)
+	}
+	payload += uvarintLen(uint64(count))
 	headerLen := httpFrameHeaderLen
 	if group != nil {
 		headerLen = httpFrameGroupHeaderLen
 	}
-	dst = append(dst, make([]byte, headerLen)...)
+	total := headerLen + payload
+	if cap(dst)-len(dst) < total {
+		grown := make([]byte, len(dst), len(dst)+total)
+		copy(grown, dst)
+		dst = grown
+	}
+	start := len(dst)
+	var header [httpFrameGroupHeaderLen]byte
+	dst = append(dst, header[:headerLen]...)
 	payloadStart := len(dst)
 	flags := byte(0)
 	if auth != nil {
@@ -730,14 +845,17 @@ func encodeFrameInto(dst []byte, msgs []Message, auth *frameAuth, group *GroupID
 		flags |= httpFlagGroupKey
 		binary.LittleEndian.PutUint64(dst[start+6:start+14], uint64(*group))
 	}
-	dst = binary.AppendUvarint(dst, uint64(len(msgs)))
-	for i := range msgs {
-		data, err := MarshalMessage(msgs[i])
-		if err != nil {
-			return nil, err
+	dst = binary.AppendUvarint(dst, uint64(count))
+	for _, segment := range segments {
+		for i := range segment {
+			m := &segment[i]
+			msgFlags, size, err := messageWireSize(*m)
+			if err != nil {
+				return nil, err
+			}
+			dst = binary.AppendUvarint(dst, uint64(size))
+			dst = appendMessageWire(dst, *m, msgFlags)
 		}
-		dst = binary.AppendUvarint(dst, uint64(len(data)))
-		dst = append(dst, data...)
 	}
 	copy(dst[start:start+4], httpFrameMagic)
 	dst[start+5] = flags

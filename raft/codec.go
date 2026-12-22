@@ -121,30 +121,91 @@ func UnmarshalMessage(data []byte) (Message, error) {
 	return m, nil
 }
 
-// encodeMessage appends the wire form to dst. | encodeMessage 将线格式追加到 dst。
+// encodeMessage appends the wire form to dst. The encoded size is computed
+// first, so the destination grows at most once and the message body is copied
+// directly into the frame buffer instead of through an intermediate
+// MarshalMessage slice. | encodeMessage 将线格式追加到 dst。编码长度先计算，
+// 因此目标最多增长一次，消息体直接写入帧缓冲，不再经过中间的 MarshalMessage
+// 切片。
 func encodeMessage(dst []byte, m Message) ([]byte, error) {
+	flags, size, err := messageWireSize(m)
+	if err != nil {
+		return nil, err
+	}
+	if size > maxMessageBytes || len(dst) > maxMessageBytes-size {
+		return nil, errs.Detail(ErrTooLarge, "message %d bytes", len(dst)+size)
+	}
+	if cap(dst)-len(dst) < size {
+		grown := make([]byte, len(dst), len(dst)+size)
+		copy(grown, dst)
+		dst = grown
+	}
+	dst = appendMessageWire(dst, m, flags)
+	return dst, nil
+}
+
+// messageWireSize validates one message's optional fields and returns its
+// exact wire size and flags. | messageWireSize 校验消息的可选字段，并返回精确线
+// 长度与标志。
+func messageWireSize(m Message) (byte, int, error) {
 	flags := byte(0)
 	if m.Reject {
 		flags |= flagReject
 	}
 	if len(m.Context) > 0 {
 		if len(m.Context) > maxContextBytes {
-			return nil, errs.Detail(ErrTooLarge, "context %d bytes", len(m.Context))
+			return 0, 0, errs.Detail(ErrTooLarge, "context %d bytes", len(m.Context))
 		}
 		flags |= flagContext
 	}
 	if len(m.Entries) > 0 {
 		if len(m.Entries) > maxMessageEntries {
-			return nil, errs.Detail(ErrTooLarge, "entries %d", len(m.Entries))
+			return 0, 0, errs.Detail(ErrTooLarge, "entries %d", len(m.Entries))
 		}
 		flags |= flagEntries
 	}
 	if m.Snapshot != nil {
 		if len(m.Snapshot.Data) > maxSnapshotBytes {
-			return nil, errs.Detail(ErrTooLarge, "snapshot %d bytes", len(m.Snapshot.Data))
+			return 0, 0, errs.Detail(ErrTooLarge, "snapshot %d bytes", len(m.Snapshot.Data))
 		}
 		flags |= flagSnapshot
 	}
+	size := 3 +
+		uvarintLen(uint64(m.From)) + uvarintLen(uint64(m.To)) +
+		uvarintLen(uint64(m.Group)) + uvarintLen(m.Term) +
+		uvarintLen(m.LogIndex) + uvarintLen(m.LogTerm) +
+		uvarintLen(m.Index) + uvarintLen(m.Commit) +
+		uvarintLen(m.RejectHint) + uvarintLen(m.RejectTerm)
+	if flags&flagContext != 0 {
+		size += uvarintLen(uint64(len(m.Context))) + len(m.Context)
+	}
+	if flags&flagEntries != 0 {
+		size += uvarintLen(uint64(len(m.Entries)))
+		var prev uint64
+		for i := range m.Entries {
+			e := &m.Entries[i]
+			if i == 0 {
+				size += uvarintLen(e.Index)
+			} else {
+				size += uvarintLen(e.Index - prev)
+			}
+			prev = e.Index
+			size += uvarintLen(e.Term) + 1 + uvarintLen(uint64(len(e.Data))) + len(e.Data)
+		}
+	}
+	if flags&flagSnapshot != 0 {
+		s := m.Snapshot
+		size += uvarintLen(s.Index) + uvarintLen(s.Term)
+		size += confStateWireSize(s.ConfState)
+		size += uvarintLen(uint64(len(s.Data))) + len(s.Data)
+	}
+	return flags, size, nil
+}
+
+// appendMessageWire appends one already-validated message. flags must be the
+// result of messageWireSize for the same message. | appendMessageWire 追加一条
+// 已校验消息。flags 必须是同一消息经 messageWireSize 返回的标志。
+func appendMessageWire(dst []byte, m Message, flags byte) []byte {
 	dst = append(dst, protocolVersion, byte(m.Type), flags)
 	dst = binary.AppendUvarint(dst, uint64(m.From))
 	dst = binary.AppendUvarint(dst, uint64(m.To))
@@ -165,10 +226,34 @@ func encodeMessage(dst []byte, m Message) ([]byte, error) {
 	if flags&flagSnapshot != 0 {
 		dst = appendSnapshot(dst, m.Snapshot)
 	}
-	if len(dst) > maxMessageBytes {
-		return nil, errs.Detail(ErrTooLarge, "message %d bytes", len(dst))
+	return dst
+}
+
+// uvarintLen returns the encoded length of v. | uvarintLen 返回 v 的编码长度。
+func uvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
 	}
-	return dst, nil
+	return n
+}
+
+// confStateWireSize returns the exact encoded size of a configuration view
+// without allocating. | confStateWireSize 返回配置视图的精确编码长度，且不分配。
+func confStateWireSize(cs ConfState) int {
+	size := 0
+	for _, list := range [][]NodeID{cs.Voters, cs.Learners, cs.VotersOutgoing, cs.LearnersOutgoing} {
+		size += uvarintLen(uint64(len(list)))
+		for _, id := range list {
+			size += uvarintLen(uint64(id))
+		}
+	}
+	size += uvarintLen(uint64(len(cs.Addresses)))
+	for _, p := range cs.Addresses {
+		size += uvarintLen(uint64(p.ID)) + uvarintLen(uint64(len(p.Addr))) + len(p.Addr)
+	}
+	return size
 }
 
 // appendBytes writes a length-prefixed byte slice. | appendBytes 写入带长度前缀的

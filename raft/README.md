@@ -179,10 +179,15 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
   快照无法发送，领导者会记录 `snapshot exceeds transport frame limit` 错误而不是
   静默重试。RDMA 的 `MaxFrameBytes` 同理（分块不改变重组后的上限）。
 - 设置 `Config.SnapshotChunkBytes > 0` 后，超过该值或传输帧上限的快照改用
-  `MsgSnapChunk`/`MsgSnapChunkResp` 逐块传输。分块不受传输帧上限约束，但总大小仍受
-  协议上限 `256 MiB` 约束。接收端按存储实现选择路径：`FileStorage` 把原始负载暂存到
-  磁盘并交给 `StreamingRestoreFSM`，加密安装直接写成最终镜像；内存存储才整体重组。
-  分块要求所有对端都已升级到支持该消息的版本；默认 `0` 关闭，保持旧线格式兼容。
+  `MsgSnapChunk`/`MsgSnapChunkResp` 逐块传输。`SnapshotChunkBytes` 为零时默认
+  `SnapshotAutoChunkBytes = 4 MiB`：超过 4 MiB 或无法放入单个传输帧的镜像同样
+  自动分块，因此大于帧上限的快照不会再永久无法发送。发送端维持最多 8 块 / 32 MiB
+  的在途窗口，接收端允许有界乱序并只在块落盘后确认；连续 60 个 tick（至少 5 秒）无
+  进展的部分重组会释放主机级安装名额。分块不受传输帧上限约束，但总大小仍受协议上限
+  `256 MiB` 约束。接收端按存储实现选择路径：`FileStorage` 把原始负载暂存到磁盘并
+  交给 `StreamingRestoreFSM`，加密安装直接写成最终镜像；内存存储才整体重组。分块
+  要求所有对端都已升级到支持该消息的版本；升级前请确认混合版本集群不会收到大于
+  4 MiB 的镜像，或显式设置 `SnapshotChunkBytes`/`SnapshotAutoChunkBytes`。
 - 流式传输限制并发连接数（默认 256，`MaxConns` 可调，负值表示不限制）并对空闲/
   停滞读设置 60 秒截止时间；这避免半开连接按声明长度长期占用大缓冲区。每个对端
   通常占用一进一出两条连接，默认上限约容纳 128 个对端，更大集群应提高 `MaxConns`。
@@ -397,9 +402,11 @@ node.TransferLeader(ctx, 2)
   不在内存保留完整负载；小镜像仍保留内存副本，避免单条 `MsgSnap` 在事件循环上
   读文件。
 - **分块传输**：`Config.SnapshotChunkBytes`（或 `GroupConfig.SnapshotChunkBytes`）
-  启用逐块确认的快照传输。每条消息在独立传输批次中发送，避免与其他控制消息合并
-  后再次超过帧上限；丢失的分块按当前偏移重传，最后一块丢失时用零长度探测消息
-  重新获取安装响应。分块是显式 opt-in，要求所有对端支持新消息类型。
+  显式选择分块负载大小；为零时 `SnapshotAutoChunkBytes` 默认 4 MiB，超过该值或
+  传输帧上限的镜像自动分块。每条消息在独立传输批次中发送，避免与其他控制消息合并
+  后再次超过帧上限；发送窗口最多 8 块 / 32 MiB，按连续确认扩大，乱序与重复确认
+  可恢复，丢失的分块按跟随者报告的连续偏移重传，最后一块丢失时用零长度探测消息
+  重新获取安装响应。分块要求所有对端支持 `MsgSnapChunk`。
 - **校验策略**：`FileStorageOptions.SnapshotChecksum` 可选择仅 CRC32C，跳过
   超大镜像的 SHA-256 扫描；仅 CRC 镜像写为新文件版本，恢复时仍可同时读取旧版
   CRC+SHA 文件与新版仅 CRC 文件。
@@ -461,9 +468,9 @@ node.TransferLeader(ctx, 2)
 - 存储目录带进程级排他锁，重复打开返回 `ErrStorageLocked`（Unix 使用 `flock`，
   Solaris 使用 `fcntl` 写锁）；崩溃遗留的临时快照文件
   会在下次打开时清理。
-- 快照超过传输帧上限时，可通过 `SnapshotChunkBytes` 启用分块；未启用时
-  `Status.Peers[].SnapshotError` 会暴露 `ErrTooLarge` 及实际大小/上限，此时应提高
-  `MaxBodyBytes`/`MaxFrameBytes`、启用分块或减小快照。
+- 快照超过传输帧上限时默认会自动分块（`SnapshotAutoChunkBytes` 默认 4 MiB）；
+  只有在显式关闭自动分块后才会出现 `Status.Peers[].SnapshotError` 的 `ErrTooLarge`。
+  仍无法发送时应提高 `MaxBodyBytes`/`MaxFrameBytes` 或减小快照。
 - `FileStorageOptions.NoSync` 只用于临时测试/基准；生产必须保持 fsync。
 
 ## 数据加密
@@ -723,11 +730,12 @@ res, err := host.Propose(ctx, 10, []byte("set key=value"))
   占用，但不会阻塞心跳。
 - 错误与日志文案不泄露口令、DSN、密钥或完整请求体。
 - 快照编码为一个帧；RDMA 传输会按 `BufferSize` 自动分块重组，TCP/HTTP 受单帧
-  上限约束（默认 64 MiB，可配置 `MaxFrameBytes`/`MaxBodyBytes`）。超大状态机在
-  TCP/HTTP 上应调大上限或自行分块。
+  上限约束（默认 64 MiB，可配置 `MaxFrameBytes`/`MaxBodyBytes`）。超过 4 MiB 或
+  传输帧上限的镜像默认自动改用 `MsgSnapChunk`（`SnapshotAutoChunkBytes` 默认
+  4 MiB），因此超大状态机在 TCP/HTTP 上无需手工分块。
 - 入站分块快照在支持 `SnapshotStager` 的存储上落盘暂存，但整包 `MsgSnap` 仍会
-  在传输层解码时占用内存。`SnapshotAutoChunkBytes > 0` 可让超过该值的整包镜像
-  自动改用分块传输（要求所有对端支持 `MsgSnapChunk`）；`MaxSnapshotReceiveBytes`
+  在传输层解码时占用内存。`SnapshotAutoChunkBytes` 控制自动分块阈值（默认
+  4 MiB，要求所有对端支持 `MsgSnapChunk`）；`MaxSnapshotReceiveBytes`
   与 `NodeHostConfig.MaxSnapshotInstalls` 提供预算与并发上限。未实现
   `StreamingRestoreFSM` 的 FSM 在还原时仍会加载完整镜像，超大状态机应实现该扩展。
 - 帧级 HMAC 认证完整性。`FrameMaxAge > 0` 时帧携带时间戳与发送方单调计数器，

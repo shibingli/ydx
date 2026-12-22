@@ -224,12 +224,18 @@ type Config struct {
 	SnapshotChunkBytes int
 	// SnapshotAutoChunkBytes enables chunked transfer for a whole image larger
 	// than this many bytes when SnapshotChunkBytes is zero, with this value as
-	// the chunk payload size. Zero disables the automatic path. Enabling it
+	// the chunk payload size. Zero disables the automatic path. The default is
+	// defaultSnapshotAutoChunkBytes (4 MiB), so an image larger than 4 MiB, or
+	// larger than the transport frame limit when that is smaller, is delivered
+	// through ack-gated chunks instead of failing to fit one frame. Enabling it
 	// requires every peer to understand MsgSnapChunk; prefer SnapshotChunkBytes
-	// for explicit control. | SnapshotAutoChunkBytes 在 SnapshotChunkBytes 为零
-	// 时，对超过该字节数的整包镜像自动改用分块传输，并把它作为分块负载大小。零值
-	// 关闭自动路径。启用要求所有对端理解 MsgSnapChunk；需要显式控制时优先使用
-	// SnapshotChunkBytes。
+	// for explicit control. Zero selects the default rather than disabling the
+	// path; auto chunking is required to deliver an image that cannot fit one
+	// transport frame. | SnapshotAutoChunkBytes 在
+	// SnapshotChunkBytes 为零时，对超过该字节数的整包镜像自动改用分块传输，并把它作为
+	// 分块负载大小。零值选择默认值而非关闭该路径；大于 4 MiB 或大于更小传输帧上限的
+	// 镜像会以逐块确认方式投递，而不是无法放入单帧。启用要求所有对端理解
+	// MsgSnapChunk；需要显式控制时优先使用 SnapshotChunkBytes。
 	SnapshotAutoChunkBytes int
 	// MaxSnapshotReceiveBytes caps one inbound snapshot image reassembled from
 	// chunks or delivered whole. Zero uses the protocol maximum (256 MiB). A
@@ -347,6 +353,14 @@ const (
 	maxInflightMsgsLimit = 1 << 20
 	maxInflightBytesLim  = 1 << 30
 	maxDuration          = time.Duration(1<<63 - 1)
+	// defaultSnapshotAutoChunkBytes is the automatic chunk payload size. It keeps
+	// a single snapshot message bounded even when the transport frame limit is
+	// larger than the protocol snapshot maximum, so a >4 MiB image can always be
+	// delivered. Chunking requires every peer to understand MsgSnapChunk. |
+	// defaultSnapshotAutoChunkBytes 是自动分块负载大小。即使传输帧上限大于协议快照
+	// 上限，它也让单条快照消息保持有界，使大于 4 MiB 的镜像总能被投递。分块要求所有
+	// 对端理解 MsgSnapChunk。
+	defaultSnapshotAutoChunkBytes = 4 << 20
 )
 
 // defaults fills unset fields. | defaults 填充未设置的字段。
@@ -389,6 +403,16 @@ func (c *Config) defaults() {
 	}
 	if c.SnapshotCatchUpEntries == 0 {
 		c.SnapshotCatchUpEntries = 256
+	}
+	if c.SnapshotAutoChunkBytes == 0 && c.SnapshotChunkBytes == 0 {
+		// Auto chunking is the safe default: without it a snapshot larger than
+		// the transport frame limit can never be delivered, and the leader would
+		// retry the same unencodable image forever. An explicit SnapshotChunkBytes
+		// selects the chunk size instead; an image that cannot fit one frame is
+		// still split so it remains deliverable. | 自动分块是安全默认：没有它，大于
+		// 传输帧上限的快照永远无法投递，领导者会永久重试同一份无法编码的镜像。显式
+		// SnapshotChunkBytes 会选择分块大小；无法放入单帧的镜像仍会被拆分，以保证可投递。
+		c.SnapshotAutoChunkBytes = defaultSnapshotAutoChunkBytes
 	}
 	if c.ProposalQueue <= 0 {
 		c.ProposalQueue = 4096

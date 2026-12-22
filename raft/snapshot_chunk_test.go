@@ -108,21 +108,34 @@ func TestChunkedSnapshotSenderState(t *testing.T) {
 	if len(transport.msgs) != before {
 		t.Fatal("stale chunk acknowledgement advanced the sender")
 	}
-	// Valid acknowledgements advance one chunk at a time. | 合法确认逐块推进。
+	// Valid acknowledgements advance the send window; a contiguous ack grows it,
+	// so the second acknowledgement may release several chunks at once. |
+	// 合法确认推进发送窗口；连续确认会扩大窗口，因此第二次确认可能一次释放多个分块。
+	before = len(transport.msgs)
 	n.handleSnapshotChunkResp(&Message{Type: MsgSnapChunkResp, From: 2, Term: 1,
 		Index: 64, LogIndex: 0, Commit: 5})
-	if got := transport.msgs[len(transport.msgs)-1]; got.LogIndex != 64 || len(got.Snapshot.Data) != 64 {
-		t.Fatalf("second chunk offset=%d size=%d", got.LogIndex, len(got.Snapshot.Data))
+	chunkAt := func(offset uint64) *Message {
+		for i := before; i < len(transport.msgs); i++ {
+			if transport.msgs[i].LogIndex == offset {
+				return &transport.msgs[i]
+			}
+		}
+		return nil
 	}
+	if got := chunkAt(64); got == nil || len(got.Snapshot.Data) != 64 {
+		t.Fatalf("second chunk missing at offset 64: %+v", transport.msgs[before:])
+	}
+	// Acknowledge the window out of order; the leader must accept both and send
+	// the tail without regressing. | 乱序确认窗口；领导者必须接受两者并发送尾部，
+	// 不得回退。
+	before = len(transport.msgs)
 	n.handleSnapshotChunkResp(&Message{Type: MsgSnapChunkResp, From: 2, Term: 1,
 		Index: 128, LogIndex: 64, Commit: 5})
-	if got := transport.msgs[len(transport.msgs)-1]; got.LogIndex != 128 || len(got.Snapshot.Data) != 64 {
-		t.Fatalf("third chunk offset=%d size=%d", got.LogIndex, len(got.Snapshot.Data))
-	}
 	n.handleSnapshotChunkResp(&Message{Type: MsgSnapChunkResp, From: 2, Term: 1,
 		Index: 192, LogIndex: 128, Commit: 5})
-	if got := transport.msgs[len(transport.msgs)-1]; got.LogIndex != 192 || len(got.Snapshot.Data) != 8 {
-		t.Fatalf("last chunk offset=%d size=%d", got.LogIndex, len(got.Snapshot.Data))
+	last := transport.msgs[len(transport.msgs)-1]
+	if last.LogIndex != 192 || len(last.Snapshot.Data) != 8 {
+		t.Fatalf("last chunk offset=%d size=%d", last.LogIndex, len(last.Snapshot.Data))
 	}
 	n.handleSnapshotChunkResp(&Message{Type: MsgSnapChunkResp, From: 2, Term: 1,
 		Index: 200, LogIndex: 192, Commit: 5})
@@ -133,7 +146,7 @@ func TestChunkedSnapshotSenderState(t *testing.T) {
 	// carrying the total offset. | 最后一块确认后，重试发送携带总偏移的零长度探测。
 	pr.snapshotSentAt = time.Now().Add(-2 * snapshotRetryInterval)
 	n.sendSnapshot(2)
-	last := transport.msgs[len(transport.msgs)-1]
+	last = transport.msgs[len(transport.msgs)-1]
 	if last.Type != MsgSnapChunk || last.LogIndex != 200 || len(last.Snapshot.Data) != 0 {
 		t.Fatalf("probe = type %v offset %d size %d", last.Type, last.LogIndex, len(last.Snapshot.Data))
 	}

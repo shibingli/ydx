@@ -118,17 +118,26 @@ type StreamingFSM interface {
 ### 3.7 分块快照传输
 
 `Config.SnapshotChunkBytes > 0` 时，超过配置或传输帧上限的快照使用
-`MsgSnapChunk` / `MsgSnapChunkResp`：
+`MsgSnapChunk` / `MsgSnapChunkResp`；为零时 `SnapshotAutoChunkBytes` 默认
+4 MiB，超过该值或传输帧上限的镜像自动分块：
 
 - 每条分块是独立传输批次，避免与其他控制消息合并后再次超过帧上限。
-- 逐块确认：领导者只在收到当前块确认后发送下一块；丢失的块按跟随者报告的连续
-  偏移重传。
+- 有界窗口：发送端最多同时保留 8 块 / 32 MiB 在途分块。窗口从 1 块开始，只有
+  确认证明连续进展时才扩大；乱序、重复与过期确认都可恢复，确认全部丢失时按跟随者
+  报告的连续偏移重启。
+- 接收端允许乱序块进入有界暂存（最多 8 块 / 32 MiB）：内存镜像直接按偏移写入预
+  分配负载，磁盘暂存由单个写协程按偏移顺序落盘，写完一块才确认；超过窗口的块被
+  拒绝并由领导者稍后重传，不会无界分配。
 - 最后一块的安装响应丢失时，领导者发送零长度探测消息；跟随者已安装则重发
   `MsgSnapResp`，未安装则从缺失偏移继续。
+- 部分重组连续 60 个 tick（至少 5 秒、至多 60 秒）没有进展时丢弃并释放主机级安装
+  名额；换领导者或停机同样清理。
 - 文件支持的镜像逐块 `ReadAt`/`Seek` 读取，领导者峰值内存仅为一块负载。
 - 接收端一次性重组完整镜像，因此协议总上限仍为 256 MiB；分块解除的是传输帧上限。
   启用快照加密时，接收端边收边写最终加密镜像，暂存文件不落明文（见 3.14）。
-- 分块消息是显式扩展，要求所有对端支持；默认 `SnapshotChunkBytes=0` 保持旧线格式。
+- 分块消息是线格式扩展，要求所有对端支持；默认自动分块（4 MiB）意味着升级前的
+  旧节点无法接收大于 4 MiB 的镜像，混合版本集群应先升级全部成员或显式配置
+  `SnapshotChunkBytes`/`SnapshotAutoChunkBytes`。
 
 ### 3.8 安装快照期间的选票持久化
 
@@ -359,9 +368,9 @@ Clone，供解码后的 `Entry.Data` 安全持有。
   p99 提案延迟与 fsync 次数；新的自适应窗口会在 fsync 较慢时自动向上扩展。
 - 快照间隔 `SnapshotEntries` 过小会造成频繁整份镜像 fsync；过大则恢复时间和 WAL
   体积增加。按状态大小与可接受 RTO 选择。
-- 大状态优先实现 `StreamingFSM.SnapshotTo`，并设置
-  `SnapshotChunkBytes`（建议 1–8 MiB）；分块要求所有对端升级到支持
-  `MsgSnapChunk` 的版本。
+- 大状态优先实现 `StreamingFSM.SnapshotTo`，并显式设置
+  `SnapshotChunkBytes`（建议 1–8 MiB）；不设置时 `SnapshotAutoChunkBytes`
+  默认 4 MiB 自动分块。分块要求所有对端升级到支持 `MsgSnapChunk` 的版本。
 - 对 GB 级状态，优先采用流式快照、分块传输与独立快照磁盘；仅 CRC 校验可在 CPU
   成为瓶颈时启用，但会失去 SHA-256 的更强完整性。
 
@@ -369,7 +378,8 @@ Clone，供解码后的 `Entry.Data` 安全持有。
 
 | 配置 | 默认 | 作用 |
 |---|---|---|
-| `Config.SnapshotChunkBytes` | 0 | 启用分块快照，值为单块目标负载字节数 |
+| `Config.SnapshotChunkBytes` | 0 | 显式启用分块快照，值为单块目标负载字节数 |
+| `Config.SnapshotAutoChunkBytes` | 4 MiB | 自动分块阈值与负载大小；仅在 `SnapshotChunkBytes` 为零时生效 |
 | `GroupConfig.SnapshotChunkBytes` | 0 | NodeHost 组的对应配置 |
 | `Config.PersistBatchDelay` | 0 | 组提交基础窗口；零关闭，实际窗口自适应 |
 | `FileStorageOptions.SnapshotDir` | 空 | 快照镜像独立目录，空为 `Dir/snapshots` |
@@ -378,8 +388,10 @@ Clone，供解码后的 `Entry.Data` 安全持有。
 | `FileStorageOptions.SnapshotKeep` | 2 | 保留的快照文件数量 |
 | `Config.SnapshotCatchUpEntries` | 256 | 内存中保留的追赶日志条数 |
 
-兼容性提示：`SnapshotChunkBytes > 0` 会发送新的 `MsgSnapChunk` /
-`MsgSnapChunkResp` 消息类型，所有对端必须先升级；默认 0 保持旧线格式。明文快照
+兼容性提示：`SnapshotChunkBytes > 0` 或默认自动分块（`SnapshotAutoChunkBytes`
+默认 4 MiB）会发送新的 `MsgSnapChunk` / `MsgSnapChunkResp` 消息类型，所有对端必须
+先升级；显式把 `SnapshotChunkBytes` 设为不小于镜像的值可避免额外分块，但无法放入
+单个传输帧的镜像仍会被拆分。明文快照
 新文件使用版本 4，加密快照使用版本 5；读取端仍兼容版本 1/2/3，但旧版本节点无法
 读取版本 4/5。需要回退旧版本时应在升级前保留 CRC+SHA 配置、关闭加密或先创建兼容
 快照。

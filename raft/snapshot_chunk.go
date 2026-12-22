@@ -28,6 +28,10 @@ type incomingSnapshot struct {
 	// stage until the completion arrives. | writeInFlight 表示暂存协程持有 stage
 	// 并正在写入当前分块；完成结果到达前事件循环不得关闭或替换 stage。
 	writeInFlight bool
+	// writeOffset is the offset of the chunk currently being written by the
+	// staging worker; a duplicate of it must not be buffered again. | writeOffset
+	// 是暂存协程当前写入分块的偏移；其重复副本不得再次缓存。
+	writeOffset uint64
 	// discardAfterWrite asks the completion handler to drop the transfer instead
 	// of acknowledging the waiting chunk. | discardAfterWrite 要求完成处理丢弃该
 	// 传输，而不是确认等待中的分块。
@@ -36,7 +40,40 @@ type incomingSnapshot struct {
 	// and the worker's shutdown path. | slotReleased 在事件循环与协程停机路径之间
 	// 去重主机级名额释放。
 	slotReleased atomic.Bool
+	// pending holds out-of-order chunks within the bounded receive window. For a
+	// staged image it owns a private copy of the bytes; for a memory image the
+	// bytes are already copied to snap.Data at their offset and only the length
+	// is retained. | pending 持有有界接收窗口内的乱序分块。磁盘暂存镜像持有字节的
+	// 私有副本；内存镜像的字节已按偏移写入 snap.Data，只保留长度。
+	pending      map[uint64]pendingSnapshotChunk
+	pendingBytes int
+	// lastProgress is when the last chunk was accepted. It drives the inactivity
+	// TTL that releases the host slot when a sender disappears. | lastProgress 是
+	// 最近接受分块的时间，用于驱动无进展 TTL，在发送方消失时释放主机级名额。
+	lastProgress time.Time
+	timer        *time.Timer
 }
+
+// pendingSnapshotChunk is one buffered out-of-order chunk. | pendingSnapshotChunk
+// 是一个缓存的乱序分块。
+type pendingSnapshotChunk struct {
+	data []byte
+	size int
+}
+
+// Chunk window and inactivity bounds. The sender keeps at most eight chunks and
+// 32 MiB in flight; the receiver buffers at most the same count and byte budget
+// of out-of-order data. Both bounds are independent of the image size, so a
+// malicious or stalled peer cannot grow memory without limit. | 分块窗口与无进展
+// 上限。发送方最多在途 8 个分块和 32 MiB；接收方最多缓存同样数量与字节预算的乱序
+// 数据。两个上限均与镜像大小无关，恶意或停滞对端无法无界增长内存。
+const (
+	snapshotChunkWindowChunks   = 8
+	snapshotChunkWindowBytes    = 32 << 20
+	snapshotChunkPendingChunks  = snapshotChunkWindowChunks
+	snapshotChunkPendingBytes   = snapshotChunkWindowBytes
+	snapshotReassemblyIdleTicks = 60
+)
 
 // snapshotStageRequest asks the staging worker to write one chunk. data is owned
 // by the worker until the completion is queued. | snapshotStageRequest 请求暂存
@@ -48,8 +85,8 @@ type snapshotStageRequest struct {
 	last   bool
 }
 
-// snapshotStageResult reports one completed staging write. | snapshotStageResult
-// 报告一次完成的暂存写入。
+// snapshotStageResult reports one completed staging write or one inactivity
+// expiry. | snapshotStageResult 报告一次完成的暂存写入或一次无进展过期。
 type snapshotStageResult struct {
 	inc    *incomingSnapshot
 	from   NodeID
@@ -60,16 +97,31 @@ type snapshotStageResult struct {
 	err    error
 	last   bool
 	closed bool
+	// expire carries a transfer whose inactivity timer fired. | expire 携带无进展
+	// 定时器触发的传输。
+	expire *incomingSnapshot
 }
 
 // snapshotChunkPlan caches the fixed header/configuration overhead and chunk
-// limit for one image transfer. | snapshotChunkPlan 缓存一次镜像传输的固定头部/
-// 配置开销与分块上限。
+// limit for one image transfer, plus the per-peer send window. | snapshotChunkPlan
+// 缓存一次镜像传输的固定头部/配置开销、分块上限以及每对端的发送窗口。
 type snapshotChunkPlan struct {
-	index uint64
-	term  uint64
-	limit int
-	valid bool
+	windows map[NodeID]*snapshotChunkWindow
+	index   uint64
+	term    uint64
+	limit   int
+	valid   bool
+}
+
+// snapshotChunkWindow tracks the bounded in-flight window for one peer. | snapshotChunkWindow
+// 跟踪一个对端的有界在途窗口。
+type snapshotChunkWindow struct {
+	inflight map[uint64]uint64
+	next     uint64
+	bytes    uint64
+	window   int
+	max      int
+	probe    bool
 }
 
 // snapshotLoadKey identifies the image a whole-snapshot load is reading. |
@@ -138,16 +190,86 @@ func (n *Node) discardIncoming(force bool) {
 	}
 	if inc.writeInFlight && !force {
 		inc.discardAfterWrite = true
+		n.stopIncomingSnapshotTimer(inc)
 		return
 	}
 	n.incomingSnapshot = nil
+	n.stopIncomingSnapshotTimer(inc)
 	if inc.stage != nil {
 		_ = inc.stage.Close()
 		_ = os.Remove(inc.stage.Name())
 		inc.stage = nil
 	}
-	inc.image = nil
+	if inc.image != nil {
+		inc.image.Abort()
+		inc.image = nil
+	}
+	inc.pending = nil
+	inc.pendingBytes = 0
 	n.releaseIncomingSlot(inc)
+}
+
+// stopIncomingSnapshotTimer cancels the inactivity timer of a transfer. |
+// stopIncomingSnapshotTimer 取消传输的无进展定时器。
+func (n *Node) stopIncomingSnapshotTimer(inc *incomingSnapshot) {
+	if inc == nil || inc.timer == nil {
+		return
+	}
+	inc.timer.Stop()
+	inc.timer = nil
+}
+
+// snapshotReassemblyTTL returns the inactivity deadline for a partial
+// reassembly. It is derived from the tick interval but bounded so tiny test
+// ticks do not expire a healthy slow link and very coarse ticks do not pin a
+// host slot for minutes. | snapshotReassemblyTTL 返回部分重组的无进展截止时间。
+// 它由 tick 间隔推导但有上下界，避免极小测试 tick 让健康慢链路过期，也避免粗粒度
+// tick 长时间占住主机级名额。
+func (n *Node) snapshotReassemblyTTL() time.Duration {
+	interval := n.tickInterval
+	if interval <= 0 {
+		interval = n.cfg.TickInterval
+	}
+	if interval <= 0 {
+		interval = 100 * time.Millisecond
+	}
+	ttl := time.Duration(snapshotReassemblyIdleTicks) * interval
+	if ttl < 5*time.Second {
+		ttl = 5 * time.Second
+	}
+	if ttl > time.Minute {
+		ttl = time.Minute
+	}
+	return ttl
+}
+
+// armIncomingSnapshotTimer starts or restarts the inactivity timer of one
+// transfer. The callback only enqueues an expiry result; all state changes stay
+// on the Raft event loop. | armIncomingSnapshotTimer 启动或重启一个传输的无进展
+// 定时器。回调只入队过期结果；所有状态变更仍发生在 Raft 事件循环上。
+func (n *Node) armIncomingSnapshotTimer(inc *incomingSnapshot) {
+	if inc == nil {
+		return
+	}
+	ttl := n.snapshotReassemblyTTL()
+	inc.lastProgress = time.Now()
+	if inc.timer == nil {
+		inc.timer = time.AfterFunc(ttl, func() {
+			n.expireIncomingSnapshot(inc)
+		})
+		return
+	}
+	inc.timer.Reset(ttl)
+}
+
+// expireIncomingSnapshot queues an inactivity expiry for the event loop. |
+// expireIncomingSnapshot 为事件循环入队一次无进展过期。
+func (n *Node) expireIncomingSnapshot(inc *incomingSnapshot) {
+	result := snapshotFileResult{stage: &snapshotStageResult{expire: inc}}
+	select {
+	case n.snapshotFileCh <- result:
+	case <-n.stopCh:
+	}
 }
 
 // releaseIncomingSlot returns the host-wide install slot exactly once. Both the
@@ -212,25 +334,32 @@ func (n *Node) snapshotChunkLimitFor(snap *Snapshot) int {
 // snapshotChunkLimit 返回单个分块可承载的负载字节数；对具有硬帧上限的传输会相应
 // 缩小。零表示分块不可用。
 func (n *Node) snapshotChunkLimit(snap *Snapshot) int {
+	total := n.snapshotSize(snap)
 	limit := n.snapshotChunkBytes
-	if limit <= 0 {
+	auto := limit <= 0
+	if auto {
 		limit = n.snapshotAutoChunkBytes
-		if limit <= 0 || n.snapshotSize(snap) <= int64(limit) {
+		if limit <= 0 {
 			return 0
 		}
 	}
-	limiter, ok := n.transport.(interface{ FrameLimit() int64 })
-	if !ok {
-		return limit
-	}
-	frame := int(limiter.FrameLimit())
-	if frame <= 0 {
-		return limit
+	frame := 0
+	if limiter, ok := n.transport.(interface{ FrameLimit() int64 }); ok {
+		frame = int(limiter.FrameLimit())
 	}
 	// Leave room for the message header, snapshot metadata, configuration and
 	// framing. The estimate is deliberately conservative. | 为消息头、快照元数据、
 	// 配置与帧格式预留空间；估算有意保守。
 	overhead := n.snapshotChunkOverheadFor(snap.ConfState)
+	if auto && total <= int64(limit) && !(frame > 0 && total+int64(overhead) > int64(frame)) {
+		// The automatic path only splits an image that either exceeds the
+		// configured threshold or cannot fit one transport frame. | 自动路径只拆分
+		// 超过配置阈值或无法放入单个传输帧的镜像。
+		return 0
+	}
+	if frame <= 0 {
+		return limit
+	}
 	if frame-overhead < limit {
 		limit = frame - overhead
 	}
@@ -285,8 +414,12 @@ func (n *Node) snapshotChunkData(snap *Snapshot, offset uint64, size int) ([]byt
 	return buf, nil
 }
 
-// startChunkedSnapshot begins an ack-gated chunk transfer. | startChunkedSnapshot
-// 开始一个逐块确认的分块传输。
+// startChunkedSnapshot begins a windowed, ack-gated chunk transfer. The window
+// starts at one chunk and grows only while acknowledgements prove contiguous
+// progress, so an old follower that only supports stop-and-wait still works and
+// a healthy one reaches up to eight outstanding chunks. | startChunkedSnapshot
+// 开始带窗口的逐块确认传输。窗口从一块开始，只有在确认证明连续进展时才增长，因此仅
+// 支持停等的旧跟随者仍可工作，健康跟随者可达到最多 8 个在途分块。
 func (n *Node) startChunkedSnapshot(to NodeID, snap *Snapshot, total int64) {
 	pr := n.progress[to]
 	if pr == nil {
@@ -301,18 +434,85 @@ func (n *Node) startChunkedSnapshot(to NodeID, snap *Snapshot, total int64) {
 	pr.snapshotErrIndex = 0
 	pr.lastSnapshotTick = n.tickCount
 	pr.snapshotSentAt = n.now()
+	limit := n.snapshotChunkLimitFor(snap)
+	n.resetSnapshotChunkWindow(to, pr, limit)
 	n.logf("info", "raft sending chunked snapshot | raft 发送分块快照",
 		ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
 		ydlog.Uint64("index", snap.Index), ydlog.Int64("bytes", total),
-		ydlog.Int("chunk_bytes", n.snapshotChunkBytes))
-	n.sendSnapshotChunk(to, snap, n.snapshotChunkLimitFor(snap))
+		ydlog.Int("chunk_bytes", limit))
+	n.fillSnapshotChunkWindow(to, snap, limit)
 }
 
-// sendSnapshotChunk sends the current chunk or, when the payload is complete, a
-// zero-length liveness probe for the install response. limit is computed once
-// per transfer. | sendSnapshotChunk 发送当前分块；负载已完成时发送零长度存活探测以
-// 获取安装响应。limit 按每次传输只计算一次。
-func (n *Node) sendSnapshotChunk(to NodeID, snap *Snapshot, limit int) {
+// snapshotChunkWindowLimit bounds the window count by the in-flight byte
+// budget. A 64 MiB chunk still gets one slot so the transfer can progress,
+// while small chunks reach the full eight-chunk window. | snapshotChunkWindowLimit
+// 按在途字节预算限制窗口数量。64 MiB 分块仍有一个槽位以保证传输推进，小分块可达
+// 完整的 8 块窗口。
+func snapshotChunkWindowLimit(limit int) int {
+	if limit <= 0 {
+		return 1
+	}
+	max := snapshotChunkWindowBytes / limit
+	if max < 1 {
+		max = 1
+	}
+	if max > snapshotChunkWindowChunks {
+		max = snapshotChunkWindowChunks
+	}
+	return max
+}
+
+// ensureSnapshotChunkWindow returns the per-peer window for the current image,
+// resetting it when the cached image identity changed. | ensureSnapshotChunkWindow
+// 返回当前镜像的每对端窗口；缓存的镜像身份变化时会重置。
+func (n *Node) ensureSnapshotChunkWindow(to NodeID, pr *progress, limit int) *snapshotChunkWindow {
+	if n.snapshotChunkPlan.windows == nil {
+		n.snapshotChunkPlan.windows = make(map[NodeID]*snapshotChunkWindow, 4)
+	}
+	max := snapshotChunkWindowLimit(limit)
+	w := n.snapshotChunkPlan.windows[to]
+	if w == nil {
+		w = &snapshotChunkWindow{
+			inflight: make(map[uint64]uint64, snapshotChunkWindowChunks),
+			next:     pr.snapshotOffset,
+			window:   1,
+			max:      max,
+		}
+		n.snapshotChunkPlan.windows[to] = w
+		return w
+	}
+	w.max = max
+	if w.window > max {
+		w.window = max
+	}
+	if w.window < 1 {
+		w.window = 1
+	}
+	return w
+}
+
+// resetSnapshotChunkWindow clears in-flight state and restarts from the first
+// byte the follower has not acknowledged contiguously. | resetSnapshotChunkWindow
+// 清除在途状态，并从跟随者尚未连续确认的第一个字节重新开始。
+func (n *Node) resetSnapshotChunkWindow(to NodeID, pr *progress, limit int) *snapshotChunkWindow {
+	w := n.ensureSnapshotChunkWindow(to, pr, limit)
+	for offset := range w.inflight {
+		delete(w.inflight, offset)
+	}
+	w.bytes = 0
+	w.next = pr.snapshotOffset
+	w.window = 1
+	w.probe = false
+	return w
+}
+
+// fillSnapshotChunkWindow sends chunks until the window is full or the image is
+// exhausted. Reading a chunk may touch the filesystem, but each read is bounded
+// by the chunk limit; the window only multiplies in-flight network messages,
+// never the buffer used to read one chunk. | fillSnapshotChunkWindow 发送分块直到
+// 窗口填满或镜像耗尽。读取分块可能访问文件系统，但每次读取都受分块上限约束；窗口只
+// 增加在途网络消息，从不增加读取单个分块所用的缓冲。
+func (n *Node) fillSnapshotChunkWindow(to NodeID, snap *Snapshot, limit int) {
 	pr := n.progress[to]
 	if pr == nil || !pr.snapshotChunked || snap == nil {
 		return
@@ -324,43 +524,108 @@ func (n *Node) sendSnapshotChunk(to NodeID, snap *Snapshot, limit int) {
 		pr.snapshotErrIndex = snap.Index
 		return
 	}
-	offset := pr.snapshotOffset
+	w := n.ensureSnapshotChunkWindow(to, pr, limit)
 	total := pr.snapshotSize
-	if offset > total {
-		offset = total
+	if pr.snapshotOffset > total {
+		pr.snapshotOffset = total
 	}
-	size := 0
-	if offset < total {
-		size = limit
+	if w.next < pr.snapshotOffset {
+		w.next = pr.snapshotOffset
+	}
+	for len(w.inflight) < w.window && w.bytes < snapshotChunkWindowBytes {
+		if w.next >= total {
+			if len(w.inflight) == 0 && !w.probe {
+				// The payload is complete but the install response was lost. A
+				// zero-length chunk makes the follower repeat its contiguous offset
+				// without restarting the image. | 负载已完整但安装响应丢失。零长度
+				// 分块让跟随者重报其连续偏移，而无需重启镜像。
+				n.sendSolo(Message{
+					Type: MsgSnapChunk, To: to, Term: n.term,
+					LogIndex: total, LogTerm: total,
+					Snapshot: &Snapshot{
+						Index: snap.Index, Term: snap.Term, ConfState: snap.ConfState,
+					},
+				})
+				w.probe = true
+				pr.snapshotSentAt = n.now()
+				n.metrics.snapshotChunksOut.Add(1)
+			}
+			return
+		}
+		offset := w.next
+		size := limit
 		if uint64(size) > total-offset {
 			size = int(total - offset)
 		}
+		data, err := n.snapshotChunkData(snap, offset, size)
+		if err != nil {
+			pr.snapshotInFlight = false
+			pr.snapshotErr = err
+			pr.snapshotErrIndex = snap.Index
+			n.logf("error", "raft cannot read snapshot chunk | raft 无法读取快照分块",
+				ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
+				ydlog.Uint64("snapshot", snap.Index), ydlog.Uint64("offset", offset),
+				ydlog.Err(err))
+			return
+		}
+		if len(w.inflight) > 0 && w.bytes+uint64(len(data)) > snapshotChunkWindowBytes {
+			return
+		}
+		n.sendSolo(Message{
+			Type: MsgSnapChunk, To: to, Term: n.term,
+			LogIndex: offset, LogTerm: total,
+			Snapshot: &Snapshot{
+				Index: snap.Index, Term: snap.Term, ConfState: snap.ConfState, Data: data,
+			},
+		})
+		w.inflight[offset] = uint64(len(data))
+		w.bytes += uint64(len(data))
+		w.next = offset + uint64(len(data))
+		pr.snapshotInFlight = true
+		pr.snapshotSentAt = n.now()
+		n.metrics.snapshotChunksOut.Add(1)
 	}
-	data, err := n.snapshotChunkData(snap, offset, size)
-	if err != nil {
-		pr.snapshotInFlight = false
-		pr.snapshotErr = err
-		pr.snapshotErrIndex = snap.Index
-		n.logf("error", "raft cannot read snapshot chunk | raft 无法读取快照分块",
-			ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
-			ydlog.Uint64("snapshot", snap.Index), ydlog.Uint64("offset", offset),
-			ydlog.Err(err))
-		return
-	}
-	n.sendSolo(Message{
-		Type: MsgSnapChunk, To: to, Term: n.term,
-		LogIndex: offset, LogTerm: total,
-		Snapshot: &Snapshot{
-			Index: snap.Index, Term: snap.Term, ConfState: snap.ConfState, Data: data,
-		},
-	})
-	pr.snapshotInFlight = true
-	pr.snapshotSentAt = n.now()
-	n.metrics.snapshotChunksOut.Add(1)
 }
 
-// handleSnapshotChunkResp advances a chunk transfer. | handleSnapshotChunkResp
-// 推进分块传输。
+// sendSnapshotChunk continues a chunk transfer, filling the window from the
+// next unacknowledged chunk. | sendSnapshotChunk 继续分块传输，从下一个未确认分块
+// 开始填充窗口。
+func (n *Node) sendSnapshotChunk(to NodeID, snap *Snapshot, limit int) {
+	pr := n.progress[to]
+	if pr == nil || !pr.snapshotChunked || snap == nil {
+		return
+	}
+	n.fillSnapshotChunkWindow(to, snap, limit)
+}
+
+// retrySnapshotChunks restarts a window after an acknowledgement timeout or a
+// lost chunk, resending from the first byte the follower has not confirmed. |
+// retrySnapshotChunks 在确认超时或丢块后重启窗口，从跟随者尚未确认的第一个字节重发。
+func (n *Node) retrySnapshotChunks(to NodeID, snap *Snapshot, limit int) {
+	pr := n.progress[to]
+	if pr == nil || !pr.snapshotChunked || snap == nil {
+		return
+	}
+	n.resetSnapshotChunkWindow(to, pr, limit)
+	n.fillSnapshotChunkWindow(to, snap, limit)
+}
+
+// dropSnapshotChunkWindow forgets one peer's send window when its transfer
+// ends or is superseded. | dropSnapshotChunkWindow 在传输结束或被取代时忘记一个
+// 对端的发送窗口。
+func (n *Node) dropSnapshotChunkWindow(to NodeID) {
+	if n.snapshotChunkPlan.windows == nil {
+		return
+	}
+	delete(n.snapshotChunkPlan.windows, to)
+}
+
+// handleSnapshotChunkResp advances a chunk transfer. Windowed acknowledgements
+// may arrive out of order and duplicates are harmless: every acknowledged
+// range is removed, contiguous progress advances the restart cursor, and an
+// unknown offset is ignored so a forged response cannot skip chunks. |
+// handleSnapshotChunkResp 推进分块传输。窗口确认可以乱序且重复无害：每个已确认区间
+// 都会被移除，连续进展推进重启游标，未知偏移被忽略，伪造响应因此无法跳过任何分块。
 func (n *Node) handleSnapshotChunkResp(m *Message) {
 	if n.state != StateLeader {
 		return
@@ -376,30 +641,99 @@ func (n *Node) handleSnapshotChunkResp(m *Message) {
 	if pr == nil || !pr.snapshotChunked || pr.state != snapshot {
 		return
 	}
-	// A stale or reordered acknowledgment must not move the transfer backwards.
-	// | 过期或乱序的确认不得让传输回退。
-	if m.LogIndex != pr.snapshotOffset || m.Commit != pr.pendingSnapshot {
+	if m.Commit != pr.pendingSnapshot || m.LogIndex > pr.snapshotSize {
 		return
 	}
-	pr.recentActive = true
-	pr.snapshotInFlight = false
 	snap := n.latestSnapshot
 	if snap == nil || snap.Index != pr.pendingSnapshot {
 		return
 	}
-	next := m.Index
-	if next > pr.snapshotSize {
-		next = pr.snapshotSize
+	w := n.snapshotChunkPlan.windows[m.From]
+	known := false
+	if w != nil {
+		if end, ok := w.inflight[m.LogIndex]; ok {
+			known = true
+			delete(w.inflight, m.LogIndex)
+			if w.bytes >= end {
+				w.bytes -= end
+			} else {
+				w.bytes = 0
+			}
+			if m.Index >= m.LogIndex+end && m.Index <= pr.snapshotSize {
+				// Contiguous progress proves the receiver keeps up; widen slowly
+				// so a burst never outruns a slow follower or an old receiver. |
+				// 连续进展证明接收方跟得上；缓慢扩大窗口，避免突发超过慢速跟随者或
+				// 旧接收方。
+				if w.window < w.max {
+					w.window++
+				}
+			} else if m.Index < m.LogIndex+end {
+				w.window = 1
+			}
+		} else if m.LogIndex == pr.snapshotOffset {
+			// A stop-and-wait follower or a retransmitted chunk acknowledges the
+			// restart cursor itself. | 停等跟随者或重传分块确认的是重启游标本身。
+			known = true
+			w.probe = false
+		} else if m.LogIndex == pr.snapshotSize {
+			// Liveness probe response. | 存活探测响应。
+			known = true
+			w.probe = false
+		}
+	} else if m.LogIndex == pr.snapshotOffset {
+		known = true
 	}
-	pr.snapshotOffset = next
-	if next >= pr.snapshotSize {
+	if !known {
+		return
+	}
+	pr.recentActive = true
+	pr.snapshotInFlight = false
+	if w != nil {
+		// A contiguous offset covers every earlier range, even if its own
+		// acknowledgement was lost. | 连续偏移覆盖所有更早区间，即使其确认消息丢失。
+		for offset, size := range w.inflight {
+			if m.Index >= offset+size {
+				delete(w.inflight, offset)
+				if w.bytes >= size {
+					w.bytes -= size
+				} else {
+					w.bytes = 0
+				}
+			}
+		}
+		if m.Index > w.next {
+			// The follower cannot have received bytes the leader never sent. |
+			// 跟随者不可能收到领导者从未发送的字节。
+			m.Index = w.next
+		}
+		if m.Index > pr.snapshotSize {
+			m.Index = pr.snapshotSize
+		}
+	}
+	if m.Index > pr.snapshotOffset {
+		pr.snapshotOffset = m.Index
+	}
+	if pr.snapshotOffset >= pr.snapshotSize {
 		// The final chunk is received. Wait for MsgSnapResp; heartbeat retries
 		// send the liveness probe if the response was lost. | 最后一块已收到。等待
 		// MsgSnapResp；若响应丢失，心跳重试会发送存活探测。
 		pr.snapshotSentAt = n.now()
+		pr.snapshotInFlight = false
 		return
 	}
-	n.sendSnapshotChunk(m.From, snap, n.snapshotChunkLimitFor(snap))
+	if w != nil {
+		if len(w.inflight) == 0 && w.next > pr.snapshotOffset {
+			// Nothing is outstanding but bytes remain: a chunk or its
+			// acknowledgement was lost. Restart from the first missing byte. |
+			// 没有在途分块但仍有缺失字节：分块或其确认丢失。从第一个缺失字节重启。
+			w.next = pr.snapshotOffset
+			w.window = 1
+			w.probe = false
+		}
+		n.fillSnapshotChunkWindow(m.From, snap, n.snapshotChunkLimitFor(snap))
+		return
+	}
+	n.retrySnapshotChunks(m.From, snap, n.snapshotChunkLimitFor(snap))
 }
 
 // handleSnapshotChunk accepts one chunk and installs the image when complete.
@@ -564,83 +898,153 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 			}
 		}
 		n.incomingSnapshot = inc
+		n.armIncomingSnapshotTimer(inc)
 	}
-	if offset != inc.received {
+	if offset < inc.received {
+		// An already delivered or duplicate chunk only refreshes the sender's
+		// window bookkeeping; it must not regress the receive cursor. |
+		// 已投递或重复分块只刷新发送方窗口记账，不得让接收游标回退。
 		n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
 		return
 	}
-	if uint64(len(snap.Data)) > inc.total-inc.received {
+	if offset > inc.total || uint64(len(snap.Data)) > inc.total-offset {
+		// A chunk beyond the declared payload is a malformed image, not a window
+		// gap: drop the partial image so the leader restarts cleanly. | 超出声明
+		// 负载的分块属于畸形镜像而非窗口缺口：丢弃部分镜像，让领导者干净重启。
 		n.discardIncomingSnapshot()
 		n.sendSnapshotChunkResp(m.From, 0, offset, snap.Index)
 		return
 	}
-	if inc.stage != nil {
-		if inc.writeInFlight {
-			// One chunk is already being staged. The leader normally waits for
-			// this transfer's acknowledgement, so a second chunk means a stray or
-			// duplicate message; re-announce the current offset instead of
-			// queueing unbounded work. | 已有一个分块正在暂存。领导者通常会等待本次
-			// 传输的确认，因此第二个分块属于游离或重复消息；重新通告当前偏移，而不是
-			// 排队无限工作。
-			n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
-			return
-		}
-		data := append([]byte(nil), snap.Data...)
-		req := snapshotStageRequest{
-			inc: inc, data: data, offset: offset,
-			last: inc.received+uint64(len(data)) == inc.total,
-		}
-		select {
-		case n.snapshotStageCh <- req:
-			inc.writeInFlight = true
-			return
-		default:
-		}
-		// The bounded worker is busy; throttle the leader rather than blocking the
-		// event loop on disk I/O. | 有界协程繁忙时让领导者重试，而不是让事件循环
-		// 阻塞在磁盘 I/O 上。
+	if len(snap.Data) == 0 && offset < inc.total {
+		// Zero-length chunks only exist as the completed-transfer liveness probe,
+		// handled above. | 零长度分块只作为已完成传输的存活探测存在，上面已处理。
 		n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
 		return
 	}
-	copy(inc.snap.Data[inc.received:], snap.Data)
-	inc.received += uint64(len(snap.Data))
+	if !n.bufferIncomingChunk(inc, offset, snap.Data) {
+		// The bounded out-of-order window or the staging worker is full. Report
+		// the contiguous cursor and let the leader retry this chunk later. |
+		// 有界乱序窗口或暂存协程已满。报告连续游标，让领导者稍后重试该分块。
+		n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
+		return
+	}
+	n.armIncomingSnapshotTimer(inc)
+	if inc.stage != nil {
+		n.drainStagedSnapshotChunks(inc)
+		if _, buffered := inc.pending[offset]; !buffered {
+			// This chunk was handed to the staging worker; its completion sends
+			// the acknowledgement after the bytes reach disk. | 该分块已交给暂存
+			// 协程；字节落盘后由完成结果发送确认。
+			return
+		}
+		n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
+		return
+	}
+	inc.advancePendingMemory()
 	n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
 	if inc.received == inc.total {
 		complete := inc.snap
-		if inc.image != nil {
-			// The encrypted image stage already holds the final format; Commit
-			// seals, fsyncs and renames it, and the marker write later reuses it
-			// without touching plaintext. That fsync can cover up to 256 MiB, so it
-			// must not run on the Raft event loop: detach the stage, keep the
-			// install guard, and finalize on a goroutine that reports back through
-			// snapshotFileCh like other deferred image work. | 加密镜像暂存已是最终
-			// 格式；Commit 会封存、fsync 并重命名，随后的标记写入直接复用，不再接触
-			// 明文。该 fsync 可能覆盖最多 256 MiB，绝不能运行在 Raft 事件循环上：
-			// 分离暂存、保持安装守卫，并在协程中定稿，完成后像其它延迟镜像工作一样经
-			// snapshotFileCh 回报。
-			image := inc.image
-			inc.image = nil
-			inc.stage = nil
-			n.discardIncomingSnapshot()
-			n.installingSnapshotIndex = snap.Index
-			from, term := m.From, m.Term
-			n.wg.Add(1)
-			go n.finalizeIncomingSnapshotImage(image, complete, from, term)
-			return
-		}
-		if inc.stage != nil {
-			if err := inc.stage.Close(); err != nil {
-				n.discardIncomingSnapshot()
-				n.sendSnapshotChunkResp(m.From, 0, offset, snap.Index)
-				return
-			}
-			// Detach: the completed file is now owned by handleSnapshot. |
-			// 分离：完成后的文件交给 handleSnapshot 所有。
-			inc.stage = nil
-		}
 		n.discardIncomingSnapshot()
 		n.handleSnapshot(&Message{Type: MsgSnap, From: m.From, To: n.id,
 			Term: m.Term, Snapshot: complete})
+	}
+}
+
+// bufferIncomingChunk stores one chunk at its offset inside the bounded
+// out-of-order window. A memory image copies the bytes directly into the
+// preallocated payload and records only the length; a staged image retains a
+// private copy until the staging worker can write it in order. It reports
+// false when the chunk must be retried later. | bufferIncomingChunk 在有界乱序窗口
+// 内按偏移保存一个分块。内存镜像把字节直接写入预分配负载，只记录长度；磁盘暂存镜像
+// 保留私有副本，等暂存协程按序写入。窗口不允许时返回 false，表示稍后重试。
+func (n *Node) bufferIncomingChunk(inc *incomingSnapshot, offset uint64, data []byte) bool {
+	if inc.writeInFlight && offset == inc.writeOffset {
+		return false
+	}
+	if inc.pending == nil {
+		inc.pending = make(map[uint64]pendingSnapshotChunk, snapshotChunkPendingChunks)
+	}
+	if _, ok := inc.pending[offset]; ok {
+		return false
+	}
+	if len(inc.pending) >= snapshotChunkPendingChunks {
+		return false
+	}
+	if inc.stage == nil {
+		end := offset + uint64(len(data))
+		if end > inc.total {
+			return false
+		}
+		copy(inc.snap.Data[offset:end], data)
+		inc.pending[offset] = pendingSnapshotChunk{size: len(data)}
+		return true
+	}
+	if len(inc.pending) > 0 && inc.pendingBytes+len(data) > snapshotChunkPendingBytes {
+		return false
+	}
+	copied := append([]byte(nil), data...)
+	inc.pending[offset] = pendingSnapshotChunk{data: copied, size: len(copied)}
+	inc.pendingBytes += len(copied)
+	return true
+}
+
+// advancePendingMemory applies every buffered memory chunk that became
+// contiguous and advances received. The payload bytes were copied at arrival,
+// so only lengths move here. | advancePendingMemory 应用所有已连续的缓存内存分块并
+// 推进 received。负载字节在到达时已复制，这里只推进长度。
+func (inc *incomingSnapshot) advancePendingMemory() {
+	for {
+		p, ok := inc.pending[inc.received]
+		if !ok {
+			inc.dropStalePending()
+			return
+		}
+		delete(inc.pending, inc.received)
+		inc.received += uint64(p.size)
+	}
+}
+
+// dropStalePending releases buffered chunks that a contiguous write already
+// covered, so a duplicate or a retried boundary cannot pin window memory. |
+// dropStalePending 释放已连续写入覆盖的缓存分块，避免重复或重试边界长期占用窗口
+// 内存。
+func (inc *incomingSnapshot) dropStalePending() {
+	for offset, p := range inc.pending {
+		if offset < inc.received {
+			delete(inc.pending, offset)
+			inc.pendingBytes -= len(p.data)
+		}
+	}
+}
+
+// drainStagedSnapshotChunks submits the next contiguous buffered chunk to the
+// staging worker. Only one write is outstanding at a time, so the disk queue
+// stays bounded and the event loop never writes a stage file itself. |
+// drainStagedSnapshotChunks 把下一个连续缓存分块提交给暂存协程。同时只有一个写入，
+// 因此磁盘队列有界，事件循环本身从不写暂存文件。
+func (n *Node) drainStagedSnapshotChunks(inc *incomingSnapshot) {
+	if inc.stage == nil || inc.writeInFlight {
+		return
+	}
+	p, ok := inc.pending[inc.received]
+	if !ok {
+		return
+	}
+	delete(inc.pending, inc.received)
+	inc.pendingBytes -= len(p.data)
+	req := snapshotStageRequest{
+		inc: inc, data: p.data, offset: inc.received,
+		last: inc.received+uint64(p.size) == inc.total,
+	}
+	select {
+	case n.snapshotStageCh <- req:
+		inc.writeInFlight = true
+		inc.writeOffset = req.offset
+	default:
+		// The worker is busy with another transfer; keep the chunk buffered. |
+		// 协程正忙于其它传输；保留该分块在缓冲中。
+		inc.pending[inc.received] = p
+		inc.pendingBytes += len(p.data)
 	}
 }
 
@@ -653,16 +1057,27 @@ func (n *Node) drainSnapshotStageResults() {
 	for {
 		select {
 		case res := <-n.snapshotFileCh:
-			if res.stage == nil || res.stage.inc == nil {
+			if res.stage == nil {
 				continue
 			}
 			inc := res.stage.inc
+			if inc == nil {
+				inc = res.stage.expire
+			}
+			if inc == nil {
+				continue
+			}
 			if inc.stage != nil {
 				_ = inc.stage.Close()
 				_ = os.Remove(inc.stage.Name())
 				inc.stage = nil
 			}
-			inc.image = nil
+			if inc.image != nil {
+				inc.image.Abort()
+				inc.image = nil
+			}
+			inc.pending = nil
+			inc.pendingBytes = 0
 			n.releaseIncomingSlot(inc)
 		default:
 			return
@@ -727,7 +1142,14 @@ func (n *Node) snapshotStageLoop() {
 // handleSnapshotStageCompletion 在事件循环上应用一次暂存写。只有字节到达暂存文件
 // 后才确认分块，因此慢盘只会减慢传输，而不会让内存队列增长。
 func (n *Node) handleSnapshotStageCompletion(res *snapshotStageResult) {
-	if res == nil || res.inc == nil {
+	if res == nil {
+		return
+	}
+	if res.expire != nil {
+		n.expireIncomingSnapshotOnLoop(res.expire)
+		return
+	}
+	if res.inc == nil {
 		return
 	}
 	inc := res.inc
@@ -738,6 +1160,7 @@ func (n *Node) handleSnapshotStageCompletion(res *snapshotStageResult) {
 		if n.incomingSnapshot == inc {
 			n.incomingSnapshot = nil
 		}
+		n.stopIncomingSnapshotTimer(inc)
 		if inc.stage != nil {
 			if !res.closed {
 				_ = inc.stage.Close()
@@ -745,7 +1168,12 @@ func (n *Node) handleSnapshotStageCompletion(res *snapshotStageResult) {
 			_ = os.Remove(inc.stage.Name())
 			inc.stage = nil
 		}
-		inc.image = nil
+		if inc.image != nil {
+			inc.image.Abort()
+			inc.image = nil
+		}
+		inc.pending = nil
+		inc.pendingBytes = 0
 		n.releaseIncomingSlot(inc)
 		if res.err != nil {
 			n.sendSnapshotChunkResp(res.from, 0, res.offset, res.index)
@@ -753,8 +1181,11 @@ func (n *Node) handleSnapshotStageCompletion(res *snapshotStageResult) {
 		return
 	}
 	inc.received += uint64(res.n)
+	delete(inc.pending, res.offset)
+	inc.dropStalePending()
+	n.drainStagedSnapshotChunks(inc)
 	n.sendSnapshotChunkResp(res.from, inc.received, res.offset, inc.snap.Index)
-	if !res.last {
+	if inc.received < inc.total || inc.writeInFlight {
 		return
 	}
 	complete := inc.snap
@@ -766,6 +1197,7 @@ func (n *Node) handleSnapshotStageCompletion(res *snapshotStageResult) {
 	inc.stage = nil
 	inc.image = nil
 	n.incomingSnapshot = nil
+	n.stopIncomingSnapshotTimer(inc)
 	n.releaseIncomingSlot(inc)
 	if image != nil {
 		from, term := res.from, res.term
@@ -776,6 +1208,29 @@ func (n *Node) handleSnapshotStageCompletion(res *snapshotStageResult) {
 	}
 	n.handleSnapshot(&Message{Type: MsgSnap, From: res.from, To: n.id,
 		Term: res.term, Snapshot: complete})
+}
+
+// expireIncomingSnapshotOnLoop drops a partial reassembly whose sender made no
+// progress for a full inactivity window, releasing the host-wide install slot.
+// A write already in flight keeps the stage and is dropped on completion. |
+// expireIncomingSnapshotOnLoop 丢弃发送方在完整无进展窗口内没有进展的部分重组，
+// 释放主机级安装名额。已开始的写入保留 stage，并在完成时丢弃。
+func (n *Node) expireIncomingSnapshotOnLoop(inc *incomingSnapshot) {
+	if inc == nil || n.incomingSnapshot != inc {
+		return
+	}
+	if time.Since(inc.lastProgress) < n.snapshotReassemblyTTL() {
+		// Progress raced the timer; the refreshed timer owns the next deadline. |
+		// 进展与定时器竞争；刷新后的定时器负责下一个截止时间。
+		return
+	}
+	if inc.writeInFlight {
+		// Never close a stage under its writer; the completion path releases it. |
+		// 绝不在写入期间关闭 stage；完成路径会释放它。
+		inc.discardAfterWrite = true
+		return
+	}
+	n.discardIncomingSnapshot()
 }
 
 // finalizeIncomingSnapshotImage runs the encrypted image Commit (header write,
@@ -963,13 +1418,15 @@ func (n *Node) sendSnapshot(to NodeID) {
 		// A newer local snapshot superseded the image being transferred. |
 		// 更新的本地快照取代了正在传输的镜像。
 		pr.resetSnapshotChunks()
+		n.dropSnapshotChunkWindow(to)
 	}
 	if pr.snapshotChunked && pr.pendingSnapshot == snap.Index {
 		if pr.snapshotSize != uint64(total) {
 			pr.resetSnapshotChunks()
+			n.dropSnapshotChunkWindow(to)
 		} else {
 			pr.snapshotInFlight = false
-			n.sendSnapshotChunk(to, snap, n.snapshotChunkLimitFor(snap))
+			n.retrySnapshotChunks(to, snap, n.snapshotChunkLimitFor(snap))
 			return
 		}
 	}
@@ -982,10 +1439,14 @@ func (n *Node) sendSnapshot(to NodeID) {
 		frameLimit = limiter.FrameLimit()
 	}
 	chunkSize := n.snapshotChunkBytes
-	if chunkSize <= 0 && n.snapshotAutoChunkBytes > 0 && total > int64(n.snapshotAutoChunkBytes) {
+	if chunkSize <= 0 {
 		chunkSize = n.snapshotAutoChunkBytes
 	}
+	// A chunk transfer needs a positive payload budget and an image that either
+	// exceeds the configured chunk size or cannot fit one transport frame. |
+	// 分块传输需要正的分块预算，且镜像超过配置分块大小或无法放入单个传输帧。
 	needsChunks := chunkSize > 0 && total > 0 &&
+		n.snapshotChunkLimitFor(snap) > 0 &&
 		(total > int64(chunkSize) ||
 			(frameLimit > 0 && total+overhead > frameLimit-64))
 	if needsChunks {

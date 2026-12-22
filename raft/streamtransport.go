@@ -268,10 +268,15 @@ type streamTransport struct {
 	conns    map[io.ReadWriteCloser]bool
 	budget   *preAuthBudget
 
-	handler     atomic.Pointer[func(Message)]
-	stopCh      chan struct{}
-	keys        *frameKeyring
-	wg          sync.WaitGroup
+	handler atomic.Pointer[func(Message)]
+	stopCh  chan struct{}
+	keys    *frameKeyring
+	wg      sync.WaitGroup
+	// keysMu pins the key ring across Send's group checks and Close's wipe. The
+	// read and write loops are already covered by wg; Send runs in a caller
+	// goroutine and needs its own barrier. | keysMu 在 Send 的组检查与 Close 的
+	// 擦除之间固定密钥环。读写协程已由 wg 覆盖；Send 运行在调用方协程，需要独立屏障。
+	keysMu      sync.RWMutex
 	queue       int
 	maxFrame    int
 	maxConns    int
@@ -480,6 +485,11 @@ func (t *streamTransport) Send(_ context.Context, msgs []Message) error {
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	// Hold the key ring stable while batches are checked against it; Close wipes
+	// the ring only after taking the write lock. | 校验批次期间保持密钥环稳定；
+	// Close 在取得写锁后才会擦除密钥环。
+	t.keysMu.RLock()
+	defer t.keysMu.RUnlock()
 	var firstErr error
 	for id, batch := range groups {
 		p := t.peers[id]
@@ -594,6 +604,14 @@ func (t *streamTransport) Close() error {
 			_ = c.Close()
 		}
 		t.wg.Wait()
+		// Every reader, writer and peer loop has exited; a concurrent Send is the
+		// only remaining key user and is excluded by the write lock. Zero the key
+		// material last so a stopped transport cannot sign or accept frames. |
+		// 所有读取、写入与对端协程均已退出；并发的 Send 是唯一剩余的密钥使用者，由写锁
+		// 排除。最后清零密钥材料，使已停止的传输无法再签发或接受帧。
+		t.keysMu.Lock()
+		t.keys.wipe()
+		t.keysMu.Unlock()
 	})
 	return nil
 }
@@ -795,12 +813,11 @@ func (t *streamTransport) peerLoop(p *streamPeer) {
 			conn = c
 			connAddr = addr
 		}
-		merged := mergeBatches(batches)
 		var auth *frameAuth
 		if t.frameMaxAge > 0 {
 			auth = t.nextAuth()
 		}
-		frame, err := encodeStreamFrameKeys(merged, t.keys, t.maxFrame, auth)
+		frame, err := encodeStreamFrameBatchesKeys(batches, t.keys, t.maxFrame, auth)
 		if err != nil {
 			// A merged frame over the transport limit is split back into the
 			// original batches; each batch still gets a chance to be written. |
@@ -888,8 +905,9 @@ func (t *streamTransport) tryBatch(p *streamPeer, control bool) ([]Message, bool
 	}
 }
 
-// mergeBatches flattens queued batches while preserving their order. |
-// mergeBatches 按顺序展平排队的批次。
+// mergeBatches is retained only for tests that compare the flattened encoding
+// with the batch encoder; production paths encode batches in place. |
+// mergeBatches 仅供测试比较展平编码与批次编码；生产路径就地编码各批次。
 func mergeBatches(batches [][]Message) []Message {
 	total := 0
 	for _, batch := range batches {
@@ -998,23 +1016,37 @@ func encodeStreamFrame(msgs []Message, secret []byte, maxFrame int, auth *frameA
 // image is not copied twice. | encodeStreamFrameKeys 使用密钥环的线格式与 MAC
 // 密钥构建一个流帧。它直接编码到最终缓冲区，避免大快照镜像被复制两次。
 func encodeStreamFrameKeys(msgs []Message, keys *frameKeyring, maxFrame int, auth *frameAuth) ([]byte, error) {
+	return encodeStreamFrameBatchesKeys([][]Message{msgs}, keys, maxFrame, auth)
+}
+
+// encodeStreamFrameBatchesKeys builds one stream frame from ordered message
+// batches without a flattened intermediate slice. The resulting bytes are
+// identical to encoding the concatenation. | encodeStreamFrameBatchesKeys 从有序
+// 消息批次构建一个流帧，不产生展平的中间切片。结果字节与编码其拼接完全相同。
+func encodeStreamFrameBatchesKeys(batches [][]Message, keys *frameKeyring, maxFrame int, auth *frameAuth) ([]byte, error) {
 	var group GroupID
 	var groupPtr *GroupID
 	if keys.groupBound() {
 		if !keys.secured() {
 			return nil, errs.Detail(ErrInvalidConfig, "per-group frame keys require a shared secret")
 		}
-		if len(msgs) == 0 {
-			return nil, errs.Detail(ErrInvalidConfig, "per-group frame requires at least one message")
-		}
-		g := msgs[0].Group
-		for i := 1; i < len(msgs); i++ {
-			if msgs[i].Group != g {
-				return nil, errs.Detail(ErrInvalidConfig,
-					"per-group frame mixes groups %d and %d", g, msgs[i].Group)
+		haveGroup := false
+		for _, batch := range batches {
+			for i := range batch {
+				if !haveGroup {
+					group, haveGroup = batch[i].Group, true
+					continue
+				}
+				if batch[i].Group != group {
+					return nil, errs.Detail(ErrInvalidConfig,
+						"per-group frame mixes groups %d and %d", group, batch[i].Group)
+				}
 			}
 		}
-		group, groupPtr = g, &g
+		if !haveGroup {
+			return nil, errs.Detail(ErrInvalidConfig, "per-group frame requires at least one message")
+		}
+		groupPtr = &group
 	}
 	key, err := keys.key(group)
 	if err != nil {
@@ -1024,8 +1056,8 @@ func encodeStreamFrameKeys(msgs []Message, keys *frameKeyring, maxFrame int, aut
 	if len(key) > 0 {
 		macLen = sha256.Size
 	}
-	out := make([]byte, 4, 4+256+macLen)
-	out, err = encodeFrameInto(out, msgs, auth, groupPtr)
+	out := make([]byte, 4, 4+macLen)
+	out, err = encodeFrameSegmentsInto(out, batches, auth, groupPtr)
 	if err != nil {
 		return nil, err
 	}

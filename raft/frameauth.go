@@ -108,6 +108,11 @@ type frameKeyring struct {
 	master       []byte
 	perGroup     bool
 	groupSecrets map[GroupID][]byte
+	// wiped marks a keyring whose material was zeroed at transport shutdown.
+	// Every key lookup then fails closed instead of degrading to an unsigned
+	// legacy frame. | wiped 标记传输停止时已清零材料的密钥环。此后所有密钥查询都
+	// 直接拒绝，而不会退化为无签名的旧格式帧。
+	wiped bool
 
 	mu      sync.Mutex
 	derived map[GroupID][]byte
@@ -158,14 +163,45 @@ func newFrameKeyringSecrets(secret []byte, derive bool, groupSecrets map[GroupID
 	return kr, nil
 }
 
-// secured reports whether frames carry a MAC. | secured 报告帧是否携带 MAC。
+// secured reports whether frames carry a MAC. A wiped keyring reports true so
+// every later lookup fails closed rather than silently accepting unsigned
+// frames. | secured 报告帧是否携带 MAC。已擦除的密钥环报告 true，使后续每次查询
+// 都直接失败，而不是静默接受无签名帧。
 func (k *frameKeyring) secured() bool {
-	return k != nil && (len(k.master) > 0 || len(k.groupSecrets) > 0)
+	return k != nil && (k.wiped || len(k.master) > 0 || len(k.groupSecrets) > 0)
 }
 
 // groupBound reports whether frames must use the version 2 group header. |
 // groupBound 报告帧是否必须使用版本 2 组头。
-func (k *frameKeyring) groupBound() bool { return k != nil && k.perGroup }
+func (k *frameKeyring) groupBound() bool { return k != nil && k.perGroup && !k.wiped }
+
+// wipe zeroes the shared secret, every explicit group secret and every cached
+// derived subkey. The caller must guarantee that no goroutine is using the
+// keyring concurrently; transports call it after their read and write loops
+// have stopped and under their key lock. | wipe 清零共享密钥、每个显式组密钥与所有
+// 缓存的派生子密钥。调用方必须保证没有协程并发使用该密钥环；传输层在读写协程停止
+// 后、持有密钥锁时调用。
+func (k *frameKeyring) wipe() {
+	if k == nil {
+		return
+	}
+	zero(k.master)
+	k.master = nil
+	for group, secret := range k.groupSecrets {
+		zero(secret)
+		delete(k.groupSecrets, group)
+	}
+	k.groupSecrets = nil
+	k.mu.Lock()
+	for group, key := range k.derived {
+		zero(key)
+		delete(k.derived, group)
+	}
+	k.derived = nil
+	k.mu.Unlock()
+	k.perGroup = false
+	k.wiped = true
+}
 
 // key returns the MAC key for one group. An explicit group secret wins; an
 // unlisted group uses the shared secret directly in legacy mode or its HKDF
@@ -176,6 +212,10 @@ func (k *frameKeyring) groupBound() bool { return k != nil && k.perGroup }
 func (k *frameKeyring) key(group GroupID) ([]byte, error) {
 	if k == nil {
 		return nil, nil
+	}
+	if k.wiped {
+		return nil, errs.Detail(ErrKeyNotFound,
+			"frame keyring is wiped | 帧密钥环已擦除")
 	}
 	if secret, ok := k.groupSecrets[group]; ok {
 		return secret, nil
@@ -199,7 +239,14 @@ func (k *frameKeyring) key(group GroupID) ([]byte, error) {
 // checkGroup 在入队前报告某个组的帧能否被认证。不加密传输允许所有组；组绑定传输
 // 缺少该组密钥时以 ErrKeyNotFound 直接拒绝。
 func (k *frameKeyring) checkGroup(group GroupID) error {
-	if k == nil || !k.secured() {
+	if k == nil {
+		return nil
+	}
+	if k.wiped {
+		return errs.Detail(ErrKeyNotFound,
+			"frame keyring is wiped | 帧密钥环已擦除")
+	}
+	if !k.secured() {
 		return nil
 	}
 	if _, ok := k.groupSecrets[group]; ok {
@@ -247,6 +294,10 @@ func (k *frameKeyring) keyForFrame(frame []byte) ([]byte, error) {
 	meta, err := parseFrameMeta(frame)
 	if err != nil {
 		return nil, err
+	}
+	if k != nil && k.wiped {
+		return nil, errs.Detail(ErrKeyNotFound,
+			"frame keyring is wiped | 帧密钥环已擦除")
 	}
 	if k.groupBound() && !k.secured() {
 		return nil, errs.Detail(ErrInvalidConfig, "per-group frame keys require a shared secret")

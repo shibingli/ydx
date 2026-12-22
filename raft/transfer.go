@@ -1,10 +1,66 @@
 package raft
 
 import (
+	"sync"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
 )
+
+// remoteTransferLimit retains the last accepted remote transfer request per
+// node. Entries are removed by their cooldown timer, so the map never
+// outlives the corresponding cooldown and a long-lived process does not
+// accumulate one entry per node forever. | remoteTransferLimit 保存每个节点最近
+// 一次被接受的远端转移请求。条目由冷却定时器删除，因此 map 不会比对应冷却期更长，
+// 长期运行的进程也不会永久累积每节点一个条目。
+var remoteTransferLimit sync.Map // *Node -> *transferRequestStamp
+
+// transferRequestStamp records when a remote transfer request was accepted. |
+// transferRequestStamp 记录一次远端转移请求被接受的时间。
+type transferRequestStamp struct {
+	at time.Time
+}
+
+// remoteTransferCooldown returns the minimum interval between accepted remote
+// leadership transfer requests. It is one election timeout, clamped so a tiny
+// test tick still gives a usable window and a coarse tick cannot block
+// legitimate retries for minutes. | remoteTransferCooldown 返回两次被接受的远端
+// 领导权转移请求之间的最小间隔。取一个选举超时并做上下钳制，使极小的测试 tick 仍有
+// 可用窗口，粗粒度 tick 也不会让合法重试被阻塞数分钟。
+func (n *Node) remoteTransferCooldown() time.Duration {
+	d := time.Duration(n.electionTimeout) * n.tickInterval
+	if d < time.Second {
+		d = time.Second
+	}
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
+// allowRemoteTransfer rate-limits peer-initiated leadership transfer requests.
+// Only voters can reach this path, but without a bound one voter could ask for
+// a transfer back-to-back and repeatedly abort proposals on the leader. |
+// allowRemoteTransfer 限制对端发起的领导权转移请求频率。只有投票成员能到达该路径，
+// 但若没有上限，单个投票成员可以连续请求转移并反复中断领导者的提案。
+func (n *Node) allowRemoteTransfer() bool {
+	now := n.now()
+	cooldown := n.remoteTransferCooldown()
+	entry := &transferRequestStamp{at: now}
+	if prev, loaded := remoteTransferLimit.Swap(n, entry); loaded {
+		if last, ok := prev.(*transferRequestStamp); ok && now.Sub(last.at) < cooldown {
+			// Another request was accepted inside the cooldown; put the previous
+			// stamp back so its timer still removes the right entry. | 冷却期内已有
+			// 请求被接受；放回原时间戳，使其定时器仍删除正确条目。
+			remoteTransferLimit.CompareAndSwap(n, entry, prev)
+			return false
+		}
+	}
+	time.AfterFunc(cooldown, func() {
+		remoteTransferLimit.CompareAndDelete(n, entry)
+	})
+	return true
+}
 
 // handleTransferRequest starts a leadership transfer. New proposals are
 // rejected until the transfer finishes or times out. | handleTransferRequest 启动
@@ -98,10 +154,27 @@ func (n *Node) resolveTransfer(err error) {
 
 // handleTransferMessage accepts a transfer request from a peer. Local callers
 // use TransferLeader; this path keeps the protocol usable by custom clients.
-// | handleTransferMessage 接受来自对端的转移请求。本地调用方使用 TransferLeader；
-// 该路径让自定义客户端也能使用协议。
+// Only the leader of the message's term honors a request, the sender must be a
+// current voter addressing this node, and requests are rate limited so a single
+// voter cannot repeatedly abort proposals. The explicit TransferLeader API is
+// unchanged. | handleTransferMessage 接受来自对端的转移请求。本地调用方使用
+// TransferLeader；该路径让自定义客户端也能使用协议。只有消息任期内的领导者会处理
+// 请求，发送方必须是当前投票成员且消息发往本节点，请求还受频率限制，使单个投票成员
+// 无法反复中断提案。显式 TransferLeader API 不受影响。
 func (n *Node) handleTransferMessage(m *Message) {
 	if n.state != StateLeader || m.Term != n.term || !n.conf.isVoter(m.From) {
+		return
+	}
+	if m.To != n.id || m.From == n.id {
+		return
+	}
+	// One transfer attempt at a time: a queued or in-flight transfer already
+	// blocks proposals, and a second request must not extend that window. |
+	// 同时只允许一次转移尝试：已排队或在途的转移已经阻塞提案，第二个请求不得延长该窗口。
+	if n.leadTransferee != 0 || n.transferActive.Load() {
+		return
+	}
+	if !n.allowRemoteTransfer() {
 		return
 	}
 	req := &transferRequest{target: m.From, done: make(chan error, 1)}

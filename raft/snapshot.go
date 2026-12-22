@@ -264,6 +264,7 @@ func (n *Node) handleSnapshotResp(m *Message) {
 		pr.snapshotErrIndex = 0
 		pr.snapshotSentAt = time.Time{}
 		pr.resetSnapshotChunks()
+		n.dropSnapshotChunkWindow(m.From)
 		n.maybeSendAppend(m.From)
 		return
 	}
@@ -288,6 +289,7 @@ func (n *Node) handleSnapshotResp(m *Message) {
 	pr.snapshotErrIndex = 0
 	pr.snapshotSentAt = time.Time{}
 	pr.resetSnapshotChunks()
+	n.dropSnapshotChunkWindow(m.From)
 	if m.Index > n.log.lastIndex {
 		m.Index = n.log.lastIndex
 	}
