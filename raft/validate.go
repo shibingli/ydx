@@ -43,7 +43,13 @@ func validInbound(m *Message) bool {
 		for i := range m.Entries {
 			e := &m.Entries[i]
 			if e.Index == 0 || e.Index > maxCounter || e.Term == 0 || e.Term > maxCounter ||
-				e.Index != prev+1 {
+				e.Term > m.Term || e.Index != prev+1 {
+				// An entry term ahead of its carrying message would let an
+				// authenticated but faulty peer install a term no election can
+				// reproduce; the replica would then reject every legitimate
+				// candidate until a later leader truncates the suffix. | 日志项任期
+				// 高于承载消息时，已认证但故障的对端可以写入任何选举都无法重现的任期；
+				// 副本随后会拒绝所有合法候选，直到后续领导者截断该后缀。
 				return false
 			}
 			prev = e.Index

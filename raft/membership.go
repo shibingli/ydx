@@ -30,6 +30,21 @@ const (
 	// 传输地址，不改变成员集合或法定人数。该值进入日志前所有副本都必须理解它；
 	// 混合版本集群应先完成升级，再调用 UpdateNodeAddress。
 	ConfChangeUpdateNode
+	// ConfChangeRemoveNodeSimple removes one voter without joint consensus. It is
+	// used only when the current configuration has exactly two voters and the
+	// leader removes the other voter, which is the one case where joint consensus
+	// can never commit after that peer fails: the joint entry needs both old
+	// voters, so a two-voter group would be left permanently leaderless. The
+	// removed node alone can never form a majority of the old two-voter
+	// configuration, so committing the new one-voter configuration on the leader
+	// does not weaken safety. Every surviving replica must understand this value;
+	// in the two-voter case the only survivor is the leader itself. |
+	// ConfChangeRemoveNodeSimple 不经联合共识移除一个投票成员。它只用于当前配置恰有
+	// 两个投票成员、且领导者移除另一个成员的情况：对端故障后联合条目需要旧集合两票，
+	// 永远无法提交，两节点组会永久无 leader。被移除节点自身永远无法组成旧两节点配置
+	// 的多数，因此由领导者单独提交新的一节点配置不削弱安全性。所有存活副本都必须理解
+	// 该值；两节点场景下唯一的存活者就是领导者本身。
+	ConfChangeRemoveNodeSimple
 )
 
 // ConfChange is the command stored in an EntryConfChange log entry. | ConfChange
@@ -325,6 +340,24 @@ func (m *membership) apply(cc ConfChange) (*membership, error) {
 		} else {
 			delete(next.learners, cc.NodeID)
 		}
+		delete(next.addrs, cc.NodeID)
+	case ConfChangeRemoveNodeSimple:
+		// A simple removal is only valid for a two-voter group and never creates
+		// outgoing sets. Restricting it to that exact shape keeps every other
+		// reconfiguration on the safer joint path. | 简单移除只对两投票成员组有效，
+		// 且绝不创建 outgoing 集合。把它限定为该精确形态，使其它所有重配置继续走更
+		// 安全的联合路径。
+		if next.joint() {
+			return nil, errs.Detail(ErrConfChangeInProgress, "joint configuration")
+		}
+		if _, voter := next.voters[cc.NodeID]; !voter {
+			return nil, errs.Detail(ErrUnknownNode, "node %d is not a voter", cc.NodeID)
+		}
+		if len(next.voters) != 2 {
+			return nil, errs.Detail(ErrInvalidConfig,
+				"simple removal requires exactly two voters, have %d", len(next.voters))
+		}
+		delete(next.voters, cc.NodeID)
 		delete(next.addrs, cc.NodeID)
 	case ConfChangeAddLearner:
 		if next.isMember(cc.NodeID) {

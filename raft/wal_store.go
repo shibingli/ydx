@@ -18,11 +18,12 @@ type walRecordMeta struct {
 	// maxIndex is the highest raft index the record covers through entries or a
 	// snapshot marker. | maxIndex 是记录通过日志项或快照标记覆盖的最高 raft 索引。
 	maxIndex uint64
-	// stateOnly marks a record that carries a hard state but no entries or
-	// snapshot. Compaction must retain it: an older term or vote could otherwise
-	// resurface after recovery. | stateOnly 标记只含硬状态、不含日志项或快照的记录。
-	// 压缩必须保留它，否则恢复后可能复用更旧的任期或选票。
-	stateOnly bool
+	// hasHS marks a record that carries a hard state, with or without entries or
+	// a snapshot. Compaction must retain the newest such record: an older term or
+	// vote could otherwise resurface after recovery. | hasHS 标记携带硬状态的记录，
+	// 无论是否同时含日志项或快照。压缩必须保留最新一条此类记录，否则恢复后可能复用
+	// 更旧的任期或选票。
+	hasHS bool
 	// isMarker marks a snapshot marker record. | isMarker 标记快照标记记录。
 	isMarker bool
 	// snapIndex and snapTerm identify the marker so compaction retains the
@@ -46,7 +47,7 @@ func walRecordMetaOf(lsn uint64, b walBatch) walRecordMeta {
 			m.maxIndex = b.snapIndex
 		}
 	}
-	m.stateOnly = b.hs != nil && !hasEntries && !b.hasSnapshot
+	m.hasHS = b.hs != nil
 	return m
 }
 
@@ -273,10 +274,12 @@ func walBatchOf(batch PersistBatch) walBatch {
 
 // compact logically removes the covered prefix while retaining every record
 // recovery still needs. Truncation is prefix-only, so the boundary is the first
-// record that must survive: a hard-state-only record, an entry or marker beyond
-// index, or the newest snapshot marker. | compact 逻辑删除已覆盖前缀，同时保留恢复
-// 仍需的每条记录。截断只能作用于前缀，因此边界取第一条必须存活的记录：仅含硬状态的
-// 记录、索引超过 index 的日志项或标记，或最新快照标记。
+// record that must survive: an entry or marker beyond index, the newest snapshot
+// marker, or the newest record carrying a hard state. Only the newest hard-state
+// record is mandatory; older ones no longer affect recovery. | compact 逻辑删除
+// 已覆盖前缀，同时保留恢复仍需的每条记录。截断只能作用于前缀，因此边界取第一条必须
+// 存活的记录：索引超过 index 的日志项或标记、最新快照标记，或最新一条携带硬状态的
+// 记录。只有最新硬状态记录必须保留，更旧的记录不再影响恢复。
 func (st *walStore) compact(index uint64) error {
 	latestMarker := st.newestMarker()
 	if latestMarker < 0 {
@@ -285,13 +288,25 @@ func (st *walStore) compact(index uint64) error {
 		// 保留全部记录是唯一安全的选择。
 		return nil
 	}
+	latestHS := -1
+	for i := range st.recs {
+		if st.recs[i].hasHS {
+			latestHS = i
+		}
+	}
 	cut := len(st.recs)
 	for i := range st.recs {
 		m := &st.recs[i]
-		if m.stateOnly || m.maxIndex > index || i == latestMarker {
+		if m.maxIndex > index || i == latestMarker {
 			cut = i
 			break
 		}
+	}
+	if latestHS >= 0 && latestHS < cut {
+		// Keeping the newest hard state also keeps every record after it, which is
+		// required because Truncate removes a prefix only. | 保留最新硬状态也会保留
+		// 其后的全部记录；Truncate 只能删除前缀，因此这是必要的。
+		cut = latestHS
 	}
 	if cut == 0 || cut >= len(st.recs) {
 		return nil
@@ -304,17 +319,31 @@ func (st *walStore) compact(index uint64) error {
 }
 
 // compactAll releases every record before the newest marker. InstallSnapshot
-// replaces the whole prior log, so this is its reset path. | compactAll 释放最新
-// 标记之前的全部记录。InstallSnapshot 替换此前整段日志，因此这是它的重置路径。
+// replaces the whole prior log, so this is its reset path. The newest hard-state
+// record is still retained when it predates the marker: a marker batch need not
+// carry one, and dropping the only term/vote evidence would corrupt recovery. |
+// compactAll 释放最新标记之前的全部记录。InstallSnapshot 替换此前整段日志，因此
+// 这是它的重置路径。最新硬状态记录若早于标记仍会保留：标记批次不一定携带硬状态，
+// 丢弃唯一的任期/选票证据会破坏恢复。
 func (st *walStore) compactAll() error {
 	latestMarker := st.newestMarker()
 	if latestMarker <= 0 {
 		return nil
 	}
-	if _, err := st.log.Truncate(st.recs[latestMarker].lsn); err != nil {
+	cut := latestMarker
+	for i := latestMarker - 1; i >= 0; i-- {
+		if st.recs[i].hasHS {
+			cut = i
+			break
+		}
+	}
+	if cut == 0 {
+		return nil
+	}
+	if _, err := st.log.Truncate(st.recs[cut].lsn); err != nil {
 		return mapWALWriteError(err)
 	}
-	st.recs = append(st.recs[:0], st.recs[latestMarker:]...)
+	st.recs = append(st.recs[:0], st.recs[cut:]...)
 	return nil
 }
 

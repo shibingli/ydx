@@ -1,6 +1,8 @@
 package raft
 
 import (
+	"time"
+
 	"github.com/shibingli/ydx/errs"
 )
 
@@ -8,6 +10,15 @@ import (
 // a large backlog cannot starve messages, ticks or reads. | handleProposalIntake
 // 每次唤醒最多处理有限个提案批次，避免大量积压饿死消息、tick 或读请求。
 func (n *Node) handleProposalIntake() {
+	// An explicit intake window lets concurrent proposals share one append, one
+	// replication batch and one fsync. The wait is bounded by Config (at most
+	// 5ms) and runs only when work is waiting; zero keeps the latency-optimal
+	// immediate path. | 显式入场窗口让并发提案共享一次追加、一次复制批次与一次
+	// fsync。等待受 Config 限制（至多 5ms），且仅在有工作时运行；零值保持延迟最优的
+	// 立即处理路径。
+	if n.proposalBatchDelay > 0 && n.proposals.hasItems() {
+		time.Sleep(n.proposalBatchDelay)
+	}
 	for i := 0; i < 4; i++ {
 		batch := n.proposals.popBatch(1)
 		if len(batch) == 0 {
@@ -127,6 +138,13 @@ func (n *Node) appendNormalChunk(batch []*proposal) {
 	n.metrics.proposals.Add(uint64(len(batch)))
 	n.metrics.proposalBatches.Add(1)
 	lastNew := entries[len(entries)-1].Index
+	// Replicate before the local fsync completes. Followers can persist and
+	// acknowledge while the leader is still writing; the leader never counts its
+	// own copy before persistedIndex advances, so commit cannot run early. This
+	// removes one fsync from the sequential write latency. | 在本地 fsync 完成前
+	// 复制。跟随者可在领导者仍写入时持久化并确认；领导者在 persistedIndex 推进前
+	// 不会计入自己的副本，因此不会提前提交。顺序写延迟因此少一次 fsync。
+	n.broadcastAppend()
 	seq := n.persistEntries(entries, 0)
 	n.deferAction(seq, func(err error) {
 		if err != nil || n.state != StateLeader {
@@ -139,8 +157,6 @@ func (n *Node) appendNormalChunk(batch []*proposal) {
 			self.next = self.match + 1
 			self.state = replicate
 		}
-		n.broadcastAppend()
-		n.maybeCommit()
 	})
 }
 
@@ -159,6 +175,18 @@ func (n *Node) handleConfProposal(p *proposal) {
 	if p.conf.Type == ConfChangeLeaveJoint {
 		n.failProposal(p, ErrInvalidConfig)
 		return
+	}
+	// A two-voter group can never commit a joint removal after the other voter
+	// fails: the joint entry requires a majority of both the old and the new
+	// sets, and the old set has exactly those two voters. Use the simple removal
+	// for that one shape so the surviving leader can recover the group. The
+	// removed node alone can never form a majority, so safety is preserved. |
+	// 对端故障后，两投票成员组永远无法提交联合移除：联合条目要求旧集合与新集合的多数，
+	// 而旧集合恰好只有这两个成员。对该形态改用简单移除，使存活的领导者能够恢复集群。
+	// 被移除节点自身永远无法组成多数，因此安全性不受影响。
+	if p.conf.Type == ConfChangeRemoveNode && p.conf.NodeID != n.id &&
+		!n.conf.joint() && len(n.conf.voters) == 2 && n.conf.isVoter(p.conf.NodeID) {
+		p.conf.Type = ConfChangeRemoveNodeSimple
 	}
 	next, err := n.conf.apply(*p.conf)
 	if err != nil {
@@ -194,7 +222,8 @@ func (n *Node) handleConfProposal(p *proposal) {
 	// collected by maybeAutoLeave instead. | 学习者移除不经过联合共识即生效。其
 	// 传输条目保留到日志项提交，期间仍可收到配置；随后由 finishRemovals 释放。
 	// 投票成员移除走联合流程，由 maybeAutoLeave 收集。
-	if p.conf.Type == ConfChangeRemoveNode && !next.joint() && !next.isMember(p.conf.NodeID) {
+	if (p.conf.Type == ConfChangeRemoveNode ||
+		p.conf.Type == ConfChangeRemoveNodeSimple) && !next.joint() && !next.isMember(p.conf.NodeID) {
 		n.pendingRemoval = append(n.pendingRemoval, p.conf.NodeID)
 		n.removalIndex = entry.Index
 	}
@@ -208,6 +237,10 @@ func (n *Node) handleConfProposal(p *proposal) {
 		n.cfg.OnConfChange(next.confState())
 	}
 	n.metrics.proposals.Add(1)
+	// The configuration takes effect as soon as the entry enters the log, so it
+	// can be replicated before the leader's local fsync completes. | 配置在日志项
+	// 进入日志时立即生效，因此可以在领导者本地 fsync 完成前复制。
+	n.broadcastAppend()
 	seq := n.persistEntries([]Entry{entry}, 0)
 	n.deferAction(seq, func(err error) {
 		if err != nil || n.state != StateLeader {
@@ -219,8 +252,6 @@ func (n *Node) handleConfProposal(p *proposal) {
 			self.match = max64(self.match, entry.Index)
 			self.next = self.match + 1
 		}
-		n.broadcastAppend()
-		n.maybeCommit()
 	})
 }
 
@@ -276,6 +307,7 @@ func (n *Node) maybeAutoLeave() {
 	if n.cfg.OnConfChange != nil {
 		n.cfg.OnConfChange(next.confState())
 	}
+	n.broadcastAppend()
 	seq := n.persistEntries([]Entry{entry}, 0)
 	n.deferAction(seq, func(err error) {
 		if err != nil || n.state != StateLeader {
@@ -287,8 +319,6 @@ func (n *Node) maybeAutoLeave() {
 			self.match = max64(self.match, entry.Index)
 			self.next = self.match + 1
 		}
-		n.broadcastAppend()
-		n.maybeCommit()
 	})
 }
 

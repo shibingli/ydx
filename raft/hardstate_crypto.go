@@ -2,6 +2,7 @@ package raft
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/binary"
 
 	"github.com/shibingli/ydx/errs"
@@ -124,7 +125,7 @@ func (s *FileStorage) decodeHardState(data []byte) (HardState, error) {
 	nonceOffset := hardStateEncryptedLegacyHeaderSize - encryptionNonceSize
 	if version == hardStateVersionEncrypted {
 		wantKCV := key.kcv()
-		if string(header[14:18]) != string(wantKCV[:]) {
+		if subtle.ConstantTimeCompare(header[14:18], wantKCV[:]) != 1 {
 			return HardState{}, errs.Detail(ErrInvalidKey,
 				"hard state key %d check value mismatch | 硬状态密钥 %d 校验值不匹配", keyID, keyID)
 		}

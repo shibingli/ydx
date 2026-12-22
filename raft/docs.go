@@ -304,15 +304,20 @@
 // across producers, and a synchronous Propose reuses its Future and proposal
 // after completion to keep the hot path allocation-light. PersistBatchDelay
 // adds an optional group-commit window for fsync-bound storage; it delays only
-// the durable acknowledgement and never blocks the Raft event loop. Config
-// rejects clock settings whose election window would overflow time.Duration and
-// queue sizes above sane allocation bounds; duplicate member addresses are
-// rejected regardless of list order, including the local ID. | 控制流量
+// the durable acknowledgement and never blocks the Raft event loop.
+// ProposalBatchDelay waits briefly before appending so concurrent proposals
+// share one append and one fsync; that wait runs on the event loop, so keep it
+// well below the election timeout. Config rejects clock settings whose election
+// window would overflow time.Duration and queue sizes above sane allocation
+// bounds; duplicate member addresses are rejected regardless of list order,
+// including the local ID. | 控制流量
 // （选举、心跳、领导权转移与快照）使用独立高优先级队列，饱和的复制积压无法饿死维持
 // 集群存活的消息。提案按批追加；保持多个 ProposeAsync 在途的客户端可分摊持久化、
 // 复制与应用成本。提案入口按生产者锁分片，同步 Propose 在完成后复用 Future 与提案
 // 对象，使热路径保持低分配。PersistBatchDelay 为 fsync 主导的存储提供可选组提交
-// 窗口；它只延迟持久化确认，绝不阻塞 Raft 事件循环。Config 拒绝会让选举窗口溢出
+// 窗口；它只延迟持久化确认，绝不阻塞 Raft 事件循环。ProposalBatchDelay 在追加前
+// 短暂等待，使并发提案共享一次追加与一次 fsync；该等待运行在事件循环上，应远低于
+// 选举超时。Config 拒绝会让选举窗口溢出
 // time.Duration 的时钟参数与超出合理分配上界的队列大小；成员地址重复与列表顺序无关
 // 地被拒绝，本地 ID 也不例外。
 //
@@ -358,6 +363,19 @@
 // AddLearner、Promote 与 RemoveNode 使用联合共识，同一时间只允许一个变更。配置在
 // 日志项被追加时生效；联合配置日志项提交后，领导者自动追加 LeaveJoint 日志项。
 // 学习者接收日志但不投票。
+//
+// A voter removal from a two-voter configuration uses ConfChangeRemoveNodeSimple
+// instead: a joint entry would need both old voters and could never commit after
+// the other voter fails, leaving the group permanently leaderless. The removed
+// node alone cannot form a majority of the old configuration, so the surviving
+// leader commits the new one-voter configuration directly. If the group already
+// lost its leader, restart the surviving voter with Config.ForceNewCluster to
+// rewrite the configuration to that node alone; only do this when the other
+// members are known to be gone. | 两投票成员组移除投票成员时改用
+// ConfChangeRemoveNodeSimple：联合条目需要旧集合两票，对端故障后永远无法提交，
+// 集群会永久无 leader。被移除节点自身无法组成旧配置的多数，因此存活的领导者直接
+// 提交新的一节点配置。若该组已经失去领导者，用 Config.ForceNewCluster 重启存活的
+// 投票成员，把配置改写为仅含该节点；只有确认其它成员已消失时才能这样做。
 //
 // UpdateNodeAddress changes one member's transport address without touching the
 // voter or learner sets; the entry is replicated like any other configuration

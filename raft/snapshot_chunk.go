@@ -3,6 +3,7 @@ package raft
 import (
 	"io"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
@@ -22,6 +23,43 @@ type incomingSnapshot struct {
 	// image is set when the stage writes the final encrypted image directly. |
 	// image 在暂存直接写出最终加密镜像时设置。
 	image SnapshotImageStage
+	// writeInFlight reports that the staging worker owns the stage and is
+	// writing the current chunk. The event loop must not close or replace the
+	// stage until the completion arrives. | writeInFlight 表示暂存协程持有 stage
+	// 并正在写入当前分块；完成结果到达前事件循环不得关闭或替换 stage。
+	writeInFlight bool
+	// discardAfterWrite asks the completion handler to drop the transfer instead
+	// of acknowledging the waiting chunk. | discardAfterWrite 要求完成处理丢弃该
+	// 传输，而不是确认等待中的分块。
+	discardAfterWrite bool
+	// slotReleased deduplicates host-wide slot release between the event loop
+	// and the worker's shutdown path. | slotReleased 在事件循环与协程停机路径之间
+	// 去重主机级名额释放。
+	slotReleased atomic.Bool
+}
+
+// snapshotStageRequest asks the staging worker to write one chunk. data is owned
+// by the worker until the completion is queued. | snapshotStageRequest 请求暂存
+// 协程写入一个分块。data 在完成结果入队前归协程所有。
+type snapshotStageRequest struct {
+	inc    *incomingSnapshot
+	data   []byte
+	offset uint64
+	last   bool
+}
+
+// snapshotStageResult reports one completed staging write. | snapshotStageResult
+// 报告一次完成的暂存写入。
+type snapshotStageResult struct {
+	inc    *incomingSnapshot
+	from   NodeID
+	term   uint64
+	index  uint64
+	offset uint64
+	n      int
+	err    error
+	last   bool
+	closed bool
 }
 
 // snapshotChunkPlan caches the fixed header/configuration overhead and chunk
@@ -81,19 +119,46 @@ func (n *Node) releaseSnapshotSlot() {
 	}
 }
 
-// discardIncomingSnapshot drops a partial reassembly and releases its slot. |
-// discardIncomingSnapshot 丢弃未完成的重组并释放其名额。
+// discardIncomingSnapshot drops a partial reassembly and releases its slot. A
+// staging write already in flight keeps ownership of the stage; the completion
+// handler finishes the cleanup so the event loop never closes a file under the
+// writer. | discardIncomingSnapshot 丢弃未完成的重组并释放其名额。已开始的暂存
+// 写仍持有 stage；完成处理负责收尾，事件循环绝不会在写入期间关闭文件。
 func (n *Node) discardIncomingSnapshot() {
+	n.discardIncoming(false)
+}
+
+// discardIncoming is discardIncomingSnapshot with an optional force used after
+// the staging worker has stopped. | discardIncoming 是带强制选项的
+// discardIncomingSnapshot，供暂存协程停止后使用。
+func (n *Node) discardIncoming(force bool) {
 	inc := n.incomingSnapshot
 	if inc == nil {
+		return
+	}
+	if inc.writeInFlight && !force {
+		inc.discardAfterWrite = true
 		return
 	}
 	n.incomingSnapshot = nil
 	if inc.stage != nil {
 		_ = inc.stage.Close()
 		_ = os.Remove(inc.stage.Name())
+		inc.stage = nil
 	}
-	if inc.slot {
+	inc.image = nil
+	n.releaseIncomingSlot(inc)
+}
+
+// releaseIncomingSlot returns the host-wide install slot exactly once. Both the
+// event loop and the worker's shutdown path may observe the transfer. |
+// releaseIncomingSlot 恰好归还一次主机级安装名额。事件循环与协程停机路径都可能
+// 观察到该传输。
+func (n *Node) releaseIncomingSlot(inc *incomingSnapshot) {
+	if inc == nil || !inc.slot {
+		return
+	}
+	if inc.slotReleased.CompareAndSwap(false, true) {
 		n.releaseSnapshotSlot()
 	}
 }
@@ -357,7 +422,7 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 	}
 	offset := m.LogIndex
 	total := m.LogTerm
-	if total > uint64(n.maxSnapshotReceive) || offset > total || validateConfState(snap.ConfState) != nil {
+	if total > uint64(n.maxSnapshotReceive) || offset > total {
 		n.send(Message{Type: MsgSnapResp, To: m.From, Term: n.term, Reject: true,
 			Index: n.committed, LogIndex: snap.Index})
 		return
@@ -414,10 +479,28 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 		return
 	}
 	inc := n.incomingSnapshot
-	if inc == nil || inc.from != m.From || inc.term != m.Term ||
-		inc.snap.Index != snap.Index || inc.snap.Term != snap.Term || inc.total != total {
-		if offset != 0 {
+	match := inc != nil && inc.from == m.From && inc.term == m.Term &&
+		inc.snap.Index == snap.Index && inc.snap.Term == snap.Term && inc.total == total
+	if match {
+		// The configuration is validated once, when the transfer starts. Later
+		// chunks only need to prove it did not change; re-encoding and fully
+		// revalidating a multi-megabyte configuration on every chunk would let a
+		// peer turn one image into gigabytes of validation work. | 配置在传输开始时
+		// 只校验一次。后续分块只需证明它没有变化；对每个分块重新编码并完整校验数兆字节
+		// 的配置，会让一个镜像变成数 GB 的校验工作。
+		if !confStateEqual(inc.snap.ConfState, snap.ConfState) {
+			n.discardIncomingSnapshot()
 			n.sendSnapshotChunkResp(m.From, 0, offset, snap.Index)
+			return
+		}
+	} else if offset != 0 {
+		n.sendSnapshotChunkResp(m.From, 0, offset, snap.Index)
+		return
+	}
+	if !match {
+		if err := validateConfState(snap.ConfState); err != nil {
+			n.send(Message{Type: MsgSnapResp, To: m.From, Term: n.term, Reject: true,
+				Index: n.committed, LogIndex: snap.Index})
 			return
 		}
 		// A stale partial image from another sender/term/index must release its
@@ -492,14 +575,34 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 		return
 	}
 	if inc.stage != nil {
-		if _, err := inc.stage.Write(snap.Data); err != nil {
-			n.discardIncomingSnapshot()
-			n.sendSnapshotChunkResp(m.From, 0, offset, snap.Index)
+		if inc.writeInFlight {
+			// One chunk is already being staged. The leader normally waits for
+			// this transfer's acknowledgement, so a second chunk means a stray or
+			// duplicate message; re-announce the current offset instead of
+			// queueing unbounded work. | 已有一个分块正在暂存。领导者通常会等待本次
+			// 传输的确认，因此第二个分块属于游离或重复消息；重新通告当前偏移，而不是
+			// 排队无限工作。
+			n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
 			return
 		}
-	} else {
-		copy(inc.snap.Data[inc.received:], snap.Data)
+		data := append([]byte(nil), snap.Data...)
+		req := snapshotStageRequest{
+			inc: inc, data: data, offset: offset,
+			last: inc.received+uint64(len(data)) == inc.total,
+		}
+		select {
+		case n.snapshotStageCh <- req:
+			inc.writeInFlight = true
+			return
+		default:
+		}
+		// The bounded worker is busy; throttle the leader rather than blocking the
+		// event loop on disk I/O. | 有界协程繁忙时让领导者重试，而不是让事件循环
+		// 阻塞在磁盘 I/O 上。
+		n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
+		return
 	}
+	copy(inc.snap.Data[inc.received:], snap.Data)
 	inc.received += uint64(len(snap.Data))
 	n.sendSnapshotChunkResp(m.From, inc.received, offset, snap.Index)
 	if inc.received == inc.total {
@@ -539,6 +642,140 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 		n.handleSnapshot(&Message{Type: MsgSnap, From: m.From, To: n.id,
 			Term: m.Term, Snapshot: complete})
 	}
+}
+
+// drainSnapshotStageResults discards staged writes whose completion never
+// reached the event loop before shutdown. Without this, a completed transfer
+// whose result is still buffered would leak its temporary file. | drainSnapshotStageResults
+// 丢弃停机前从未到达事件循环的暂存写完成结果。否则已完成但结果仍在缓冲中的传输会
+// 泄漏临时文件。
+func (n *Node) drainSnapshotStageResults() {
+	for {
+		select {
+		case res := <-n.snapshotFileCh:
+			if res.stage == nil || res.stage.inc == nil {
+				continue
+			}
+			inc := res.stage.inc
+			if inc.stage != nil {
+				_ = inc.stage.Close()
+				_ = os.Remove(inc.stage.Name())
+				inc.stage = nil
+			}
+			inc.image = nil
+			n.releaseIncomingSlot(inc)
+		default:
+			return
+		}
+	}
+}
+
+// snapshotStageLoop writes inbound chunks to their staging file outside the
+// Raft event loop. It owns the stage while a write is in flight and exits when
+// the node stops. | snapshotStageLoop 在 Raft 事件循环之外把入站分块写入暂存
+// 文件。写入进行期间它持有 stage，并在节点停止时退出。
+func (n *Node) snapshotStageLoop() {
+	defer n.wg.Done()
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case req := <-n.snapshotStageCh:
+			inc := req.inc
+			written, err := inc.stage.Write(req.data)
+			if err == nil && written != len(req.data) {
+				err = io.ErrShortWrite
+			}
+			closed := false
+			if err == nil && req.last && inc.image == nil {
+				// The raw staging file must be closed before handleSnapshot takes
+				// ownership; an encrypted image stays open for Commit. | 原始暂存
+				// 文件必须在 handleSnapshot 接管前关闭；加密镜像保持打开等待 Commit。
+				err = inc.stage.Close()
+				closed = true
+			}
+			if err != nil && !closed {
+				_ = inc.stage.Close()
+				closed = true
+			}
+			clear(req.data)
+			res := &snapshotStageResult{
+				inc: inc, from: inc.from, term: inc.term, index: inc.snap.Index,
+				offset: req.offset, n: written, err: err, last: req.last, closed: closed,
+			}
+			select {
+			case n.snapshotFileCh <- snapshotFileResult{stage: res}:
+			case <-n.stopCh:
+				// No event loop remains; release the file and host slot here. |
+				// 事件循环已不存在；在此释放文件与主机级名额。
+				if !closed && inc.stage != nil {
+					_ = inc.stage.Close()
+				}
+				if inc.stage != nil {
+					_ = os.Remove(inc.stage.Name())
+				}
+				n.releaseIncomingSlot(inc)
+				return
+			}
+		}
+	}
+}
+
+// handleSnapshotStageCompletion applies one staged write on the event loop. It
+// acknowledges the chunk only after the bytes reached the stage file, so a
+// stalled disk slows the transfer instead of growing an in-memory queue. |
+// handleSnapshotStageCompletion 在事件循环上应用一次暂存写。只有字节到达暂存文件
+// 后才确认分块，因此慢盘只会减慢传输，而不会让内存队列增长。
+func (n *Node) handleSnapshotStageCompletion(res *snapshotStageResult) {
+	if res == nil || res.inc == nil {
+		return
+	}
+	inc := res.inc
+	inc.writeInFlight = false
+	stale := n.incomingSnapshot != inc || inc.discardAfterWrite ||
+		inc.from != res.from || inc.term != res.term || inc.snap.Index != res.index
+	if res.err != nil || stale {
+		if n.incomingSnapshot == inc {
+			n.incomingSnapshot = nil
+		}
+		if inc.stage != nil {
+			if !res.closed {
+				_ = inc.stage.Close()
+			}
+			_ = os.Remove(inc.stage.Name())
+			inc.stage = nil
+		}
+		inc.image = nil
+		n.releaseIncomingSlot(inc)
+		if res.err != nil {
+			n.sendSnapshotChunkResp(res.from, 0, res.offset, res.index)
+		}
+		return
+	}
+	inc.received += uint64(res.n)
+	n.sendSnapshotChunkResp(res.from, inc.received, res.offset, inc.snap.Index)
+	if !res.last {
+		return
+	}
+	complete := inc.snap
+	image := inc.image
+	// The stage is closed (raw) or owned by finalize (encrypted). Detach both so
+	// discard cannot close a file that handleSnapshot or Commit now owns. |
+	// 原始 stage 已关闭，加密镜像归 finalize 所有。两处都分离，避免 discard 关闭
+	// 已由 handleSnapshot 或 Commit 持有的文件。
+	inc.stage = nil
+	inc.image = nil
+	n.incomingSnapshot = nil
+	n.releaseIncomingSlot(inc)
+	if image != nil {
+		from, term := res.from, res.term
+		n.installingSnapshotIndex = res.index
+		n.wg.Add(1)
+		go n.finalizeIncomingSnapshotImage(image, complete, from, term)
+		return
+	}
+	n.handleSnapshot(&Message{Type: MsgSnap, From: res.from, To: n.id,
+		Term: res.term, Snapshot: complete})
 }
 
 // finalizeIncomingSnapshotImage runs the encrypted image Commit (header write,
@@ -587,6 +824,10 @@ func (n *Node) finalizeIncomingSnapshotImage(image SnapshotImageStage, fallback 
 // 保持原语义；target 非零且 load 未置位的结果表示加密分块安装定稿；其余为本地镜像
 // 写入。
 func (n *Node) handleSnapshotFileCompletion(result snapshotFileResult) {
+	if result.stage != nil {
+		n.handleSnapshotStageCompletion(result.stage)
+		return
+	}
 	if !result.load && result.to != 0 {
 		n.handleFinalizedIncomingSnapshot(result)
 		return

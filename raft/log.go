@@ -35,6 +35,7 @@ func newLog(snapshot *Snapshot, entries []Entry) (*raftLog, error) {
 	}
 	if len(entries) > 0 {
 		want := l.firstIndex
+		prevTerm := l.snapshotTerm
 		for i := range entries {
 			if entries[i].Index != want {
 				return nil, errs.Detail(ErrCorrupt, "log gap at index %d, want %d", entries[i].Index, want)
@@ -42,6 +43,16 @@ func newLog(snapshot *Snapshot, entries []Entry) (*raftLog, error) {
 			if entries[i].Term == 0 || entries[i].Term > maxCounter {
 				return nil, errs.Detail(ErrCorrupt, "invalid term at index %d", entries[i].Index)
 			}
+			// Raft log terms never decrease: each leader appends entries in its
+			// own term, which is at least the previous entry's term. A decreasing
+			// sequence could only come from corruption or external tampering. |
+			// Raft 日志任期绝不下降：每个领导者以自己的任期追加日志项，而该任期不低于
+			// 前一项。任期下降只可能来自损坏或外部篡改。
+			if entries[i].Term < prevTerm {
+				return nil, errs.Detail(ErrCorrupt,
+					"log term decreases at index %d: %d after %d", entries[i].Index, entries[i].Term, prevTerm)
+			}
+			prevTerm = entries[i].Term
 			if entries[i].Index > maxCounter {
 				return nil, errs.Detail(ErrCorrupt, "index %d exceeds bound %d", entries[i].Index, maxCounter)
 			}

@@ -231,6 +231,16 @@ func (n *Node) serveRead(req *readRequest) {
 		return
 	}
 	req.pos = pos
+	if n.pendingReadLimit > 0 && len(n.readRound.reads) >= n.pendingReadLimit {
+		// A round can stay open while the quorum is unreachable. Without this
+		// bound, timed-out callers that keep retrying would grow an unbounded
+		// slice and make every acknowledgement walk it. | 法定人数不可达时轮次会
+		// 保持打开。若没有该上限，超时后不断重试的调用方会让切片无限增长，并使每次
+		// 确认都要遍历它。
+		sendIndex(req.done, 0, errs.Detail(ErrBusy,
+			"too many reads in the current round | 当前轮次中的读过多"))
+		return
+	}
 	n.readRound.reads = append(n.readRound.reads, req)
 	if pos > n.readRound.pendingPos {
 		n.readRound.pendingPos = pos

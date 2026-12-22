@@ -69,6 +69,104 @@ func TestWALReplaySinglePassAsyncMarkerOrdering(t *testing.T) {
 	}
 }
 
+// TestCompactKeepsNewestHardStateWithEntries verifies compaction retains a
+// hard state that shares a record with entries. Dropping it would let recovery
+// fall back to an older term or a zero vote. | TestCompactKeepsNewestHardStateWithEntries
+// 验证压缩保留与日志项同记录的硬状态；丢弃它会让恢复退回更旧任期或零选票。
+func TestCompactKeepsNewestHardStateWithEntries(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStorage(FileStorageOptions{Dir: dir, NoSync: true, SegmentSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := HardState{Term: 3, Vote: 2, Commit: 5}
+	if err := store.Persist(PersistBatch{HardState: &hs, Entries: entriesRange(1, 5, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Persist(PersistBatch{Entries: entriesRange(6, 10, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	snap := &Snapshot{Index: 10, Term: 3, ConfState: ConfState{Voters: []NodeID{1}}}
+	if err := store.Persist(PersistBatch{Snapshot: snap}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Compact(10); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewFileStorage(FileStorageOptions{Dir: dir, NoSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	rec, err := reopened.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.HardState.Term != 3 || rec.HardState.Vote != 2 {
+		t.Fatalf("hard state = %+v, want term 3 vote 2", rec.HardState)
+	}
+	if rec.Snapshot == nil || rec.Snapshot.Index != 10 {
+		t.Fatalf("snapshot = %+v", rec.Snapshot)
+	}
+	if len(rec.Entries) != 0 {
+		t.Fatalf("entries = %d, want 0", len(rec.Entries))
+	}
+}
+
+// TestCompactAdvancesPastOldStateOnlyRecord verifies an early state-only record
+// no longer pins the whole log once a newer hard state exists. Before the fix
+// the first state-only record forced cut=0 and Compact was a permanent no-op. |
+// TestCompactAdvancesPastOldStateOnlyRecord 验证一旦存在更新的硬状态，早期仅含
+// 硬状态的记录不再钉住整段日志。修复前首条此类记录会把 cut 固定为 0，使 Compact
+// 永久失效。
+func TestCompactAdvancesPastOldStateOnlyRecord(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFileStorage(FileStorageOptions{Dir: dir, NoSync: true, SegmentSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := HardState{Term: 1, Commit: 0}
+	if err := store.Persist(PersistBatch{HardState: &first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Persist(PersistBatch{Entries: entriesRange(1, 10, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	latest := HardState{Term: 2, Commit: 10}
+	snap := &Snapshot{Index: 10, Term: 2, ConfState: ConfState{Voters: []NodeID{1}}}
+	if err := store.Persist(PersistBatch{HardState: &latest, Snapshot: snap}); err != nil {
+		t.Fatal(err)
+	}
+	before := len(store.wlog.recs)
+	if err := store.Compact(10); err != nil {
+		t.Fatal(err)
+	}
+	if after := len(store.wlog.recs); after >= before {
+		t.Fatalf("compaction did not advance: records %d -> %d", before, after)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewFileStorage(FileStorageOptions{Dir: dir, NoSync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	rec, err := reopened.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.HardState.Term != 2 || rec.HardState.Commit != 10 {
+		t.Fatalf("hard state = %+v, want term 2 commit 10", rec.HardState)
+	}
+	if rec.Snapshot == nil || rec.Snapshot.Index != 10 {
+		t.Fatalf("snapshot = %+v", rec.Snapshot)
+	}
+}
+
 // TestDecodeWALBatchOwnedCopiesEntryData verifies owned decoding no longer
 // aliases the WAL reader buffer. | TestDecodeWALBatchOwnedCopiesEntryData 验证自有
 // 解码不再别名 WAL 读取器缓冲。

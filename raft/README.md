@@ -29,7 +29,7 @@
 | 可观测性 | ✅ | `Stats` 无锁计数器、`Status` 事件循环快照 |
 | 多组 Raft | ✅ | `NodeHost` 共享传输/节点身份，每组独立 WAL/FSM/选举/快照 |
 | 并发/并行 | ✅ | 控制面优先级队列、组提交窗口、流水线提案、多组并行 |
-| 观测与调优 | ✅ | `Stats`/`Status`、`PersistBatchDelay`、批量/inflight/队列参数 |
+| 观测与调优 | ✅ | `Stats`/`Status`、`ProposalBatchDelay`、`PersistBatchDelay`、批量/inflight/队列参数 |
 
 与主流实现的定位对比：
 
@@ -37,7 +37,7 @@
 |---|---|---|---|---|---|---|
 | **ydx/raft** | 完整单组实现 + 运维设施 | ✅ | ✅（含跟随者转发） | ✅ | TCP / HTTP / 可选 RDMA | ✅（可选构建） |
 | etcd raft v3.7 | 共识核心库 | ✅ | ✅ | ❌ | ❌ | ❌ |
-| hashicorp/raft v1.8 | FSM 单组框架 | ❌ | ❌ | ✅（Bolt/MDB/WAL） | TCP | ❌ |
+| hashicorp/raft v1.8 | FSM 单组框架 | ❌ | ❌（VerifyLeader/Barrier 确认领导权） | Bolt/Inmem 内置；MDB/raft-wal 外挂 | TCP | ❌ |
 | Dragonboat v4 | 多组框架 | ❌ | ✅ | ✅ | 内置 + 自定义 | ❌ |
 
 > etcd raft 与 hashicorp/raft 的详细特性来源见各自官方仓库；本表只列与本模块选型
@@ -179,9 +179,10 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
   快照无法发送，领导者会记录 `snapshot exceeds transport frame limit` 错误而不是
   静默重试。RDMA 的 `MaxFrameBytes` 同理（分块不改变重组后的上限）。
 - 设置 `Config.SnapshotChunkBytes > 0` 后，超过该值或传输帧上限的快照改用
-  `MsgSnapChunk`/`MsgSnapChunkResp` 逐块传输。分块不受传输帧上限约束，但接收端
-  仍会一次性重组完整镜像，因此总大小仍受协议上限 `256 MiB` 约束。分块要求所有
-  对端都已升级到支持该消息的版本；默认 `0` 关闭，保持旧线格式兼容。
+  `MsgSnapChunk`/`MsgSnapChunkResp` 逐块传输。分块不受传输帧上限约束，但总大小仍受
+  协议上限 `256 MiB` 约束。接收端按存储实现选择路径：`FileStorage` 把原始负载暂存到
+  磁盘并交给 `StreamingRestoreFSM`，加密安装直接写成最终镜像；内存存储才整体重组。
+  分块要求所有对端都已升级到支持该消息的版本；默认 `0` 关闭，保持旧线格式兼容。
 - 流式传输限制并发连接数（默认 256，`MaxConns` 可调，负值表示不限制）并对空闲/
   停滞读设置 60 秒截止时间；这避免半开连接按声明长度长期占用大缓冲区。每个对端
   通常占用一进一出两条连接，默认上限约容纳 128 个对端，更大集群应提高 `MaxConns`。
@@ -338,7 +339,7 @@ raw, err := ydxjson.Marshal(status)
 rawStats, err := ydxjson.Marshal(node.Stats())
 ```
 
-`Status` 由事件循环组装，最多等待 1 秒；不要在 Raft 事件循环回调中调用。
+`Status` 由事件循环组装：入队与回复各最多等待 1 秒，因此最坏约 2 秒；不要在 Raft 事件循环回调中调用。
 
 ## 选主算法与故障转移
 
@@ -362,6 +363,15 @@ node.TransferLeader(ctx, 2)
 ```
 
 - 投票成员变更走联合共识：旧配置多数 + 新配置多数同时满足才提交。
+- **两投票成员组移除对端走简单变更**：联合条目在旧集合中需要两票，对端故障后永远
+  无法提交，集群会永久无 leader。当前配置恰有两个投票成员且领导者移除另一个成员
+  时，改用 `ConfChangeRemoveNodeSimple`，由新的一节点配置提交。被移除节点自身无法
+  组成旧配置的多数，因此安全性不受影响。该日志项类型要求所有存活副本理解它；两节点
+  场景下唯一的存活者就是领导者本身，仍建议先升级两端再执行移除。
+- **永久失去法定人数的恢复**：若两节点组已无 leader（例如移除前领导者已退位），用
+  `Config.ForceNewCluster: true` 重启存活的投票成员。它会把配置改写为仅含本节点并
+  发起竞选。只有确认其它成员已永久消失或将被清空时才能使用，否则它们可能持有本节点
+  没有的已提交日志项。
 - 同一时间只允许一个成员变更；变更过程中新变更返回 `ErrConfChangeInProgress`。
 - `UpdateNodeAddress` 只修改传输地址，不改变成员集合或法定人数；地址随配置日志项
   复制到所有副本，传输层在下一次发送时重连（不再等待旧连接失败）。该日志项类型
@@ -528,6 +538,24 @@ _, err = io.Copy(dst, r)
   IPsec/MACsec（RDMA）提供。
 
 ## 性能
+
+### 写密集集群的批量窗口
+
+单条 fsync 成本主导时，逐提案立即追加会让每次 fsync 只覆盖一条记录。设置
+`Config.ProposalBatchDelay = 100–300µs` 后，并发的提案会先累积，再共享一次追加、
+一次复制批次与一次 fsync；`Config.PersistBatchDelay = 100–200µs` 进一步合并相邻的
+持久化请求。
+
+2026-12-22 在 3 台 32 核 AMD 主机（192.168.2.x、TCP、`FileStorage` 默认
+`SyncAlways`、NVMe）上的实测，16 个并发写协程、4 个读协程/节点：
+
+| 配置 | 写吞吐 | 写 p50 | 写 p99 | 读 p50（领导者租约） |
+|---|---:|---:|---:|---:|
+| 默认（两个窗口均为 0） | 1,015/s | 14.8 ms | 29.1 ms | 90 ns |
+| `ProposalBatchDelay=200µs` | **4,084/s** | **3.6 ms** | **5.2 ms** | 90 ns |
+
+窗口在 Raft 事件循环上等待，必须远小于选举超时（默认 1 s）；单写者追求最低延迟时
+保持 0。两节点的简单移除与 `ForceNewCluster` 恢复见“成员变更”一节。
 
 以下为 2026-11-05 的单机 32 核 Linux 实测（AMD AI Max 395，30 GiB，Go 1.27.3，
 `GOMAXPROCS=32`），64 B 提案、100 ms 选举节奏、等待 apply；跨主机结果使用 3 台

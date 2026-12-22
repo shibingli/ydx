@@ -803,7 +803,7 @@ func parseFrameMeta(frame []byte) (frameMeta, error) {
 			headerLen: httpFrameGroupHeaderLen,
 		}, nil
 	default:
-		return frameMeta{}, errs.Detail(ErrCorrupt, "http frame version %d", version)
+		return frameMeta{}, errs.Detail(ErrUnsupported, "http frame version %d | http 帧版本 %d", version, version)
 	}
 }
 

@@ -254,6 +254,15 @@ type Config struct {
 	// 它不阻塞 Raft 事件循环，只延迟提交确认。零值关闭额外等待，仅合并已排队的请求。
 	// 在 fsync 延迟占主导的存储上，50-200us 很有用。
 	PersistBatchDelay time.Duration
+	// ProposalBatchDelay waits this long for concurrent proposals before
+	// appending them, so one append and one fsync can cover a batch. The wait runs
+	// on the Raft event loop and therefore also delays ticks and reads; keep it
+	// well below the election timeout. Zero appends immediately. 100-300us is
+	// useful for write-heavy multi-node clusters whose fsync latency dominates.
+	// | ProposalBatchDelay 在追加前等待该时长以收集并发提案，使一次追加与一次
+	// fsync 覆盖一批。该等待运行在 Raft 事件循环上，也会延迟 tick 与读请求；应远低于
+	// 选举超时。零值立即追加。对 fsync 延迟占主导的写密集多节点集群，100-300us 很有用。
+	ProposalBatchDelay time.Duration
 	// ProposalQueue is the bounded proposal intake size. The intake is striped
 	// across 64 locks; the limit is divided across stripes. A full stripe makes
 	// Propose return ErrBusy so callers can apply backpressure. Default 4096;
@@ -285,6 +294,20 @@ type Config struct {
 	// 领导者将其加入集群。启动时应把 Peers 设为当前成员及其地址，使传输层在首份
 	// 配置到达前就能投递其回复。
 	Join bool
+	// ForceNewCluster recovers this voter as a new single-node cluster. It is the
+	// explicit escape hatch for a group that permanently lost its quorum, such as
+	// one of two voters failing before it could be removed. Recovery appends and
+	// persists a bootstrap entry that replaces the configuration with this node
+	// alone, then campaigns. It must only be set when the other members are known
+	// to be gone or will be wiped: if they are still running, they may have
+	// committed entries this node does not have, and those entries are lost.
+	// Join and ForceNewCluster are mutually exclusive. | ForceNewCluster 把该投票
+	// 成员恢复为新的单节点集群。它用于永久失去法定人数（例如两投票成员中对端故障且
+	// 尚未移除）时的显式逃生通道。恢复会追加并持久化一条引导日志项，把配置替换为仅含
+	// 本节点，然后发起竞选。只有在确认其它成员已消失或将被清除时才能设置：若它们仍在
+	// 运行，可能已提交本节点没有的日志项，这些日志项将丢失。Join 与 ForceNewCluster
+	// 互斥。
+	ForceNewCluster bool
 	// RDMA enables the built-in RDMA transport when Transport is nil. It requires
 	// a Linux/amd64 or Linux/arm64 build with -tags rdma; other builds return
 	// ErrUnsupported. ydx/rdma is pure Go (no cgo). An explicit Transport always
@@ -337,14 +360,11 @@ func (c *Config) defaults() {
 	if c.ElectionTicks <= 0 {
 		c.ElectionTicks = 10
 	}
-	if c.ElectionStagger < 0 {
-		c.ElectionStagger = 0
-	}
-	if c.PreVoteSubsetThreshold <= 0 {
+	// Negative values are caller errors, not "unset": only the zero value selects
+	// a default. validate rejects them after defaults have run. | 负值是调用方
+	// 错误而非“未设置”：只有零值选择默认值，validate 会在填充默认值后拒绝负数。
+	if c.PreVoteSubsetThreshold == 0 {
 		c.PreVoteSubsetThreshold = 16
-	}
-	if c.PreVoteSubsetExtra < 0 {
-		c.PreVoteSubsetExtra = 0
 	}
 	if c.PreVoteSubsetExtra == 0 {
 		c.PreVoteSubsetExtra = 4
@@ -369,9 +389,6 @@ func (c *Config) defaults() {
 	}
 	if c.SnapshotCatchUpEntries == 0 {
 		c.SnapshotCatchUpEntries = 256
-	}
-	if c.SnapshotChunkBytes < 0 {
-		c.SnapshotChunkBytes = 0
 	}
 	if c.ProposalQueue <= 0 {
 		c.ProposalQueue = 4096
@@ -417,6 +434,14 @@ func (c *Config) validate() error {
 		return errs.Detail(ErrInvalidConfig, "ElectionStagger %s outside [0, %s]",
 			c.ElectionStagger, maxElectionStagger)
 	}
+	if c.PreVoteSubsetThreshold < 0 {
+		return errs.Detail(ErrInvalidConfig, "PreVoteSubsetThreshold %d must not be negative",
+			c.PreVoteSubsetThreshold)
+	}
+	if c.PreVoteSubsetExtra < 0 {
+		return errs.Detail(ErrInvalidConfig, "PreVoteSubsetExtra %d must not be negative",
+			c.PreVoteSubsetExtra)
+	}
 	// The full election window must fit time.Duration: a leader may add the
 	// deterministic stagger on top of 2*ElectionTicks*TickInterval. Both factors
 	// are bounded above, so the multiplication itself cannot overflow here. |
@@ -430,6 +455,14 @@ func (c *Config) validate() error {
 	if c.MaxPendingReads < 0 || c.MaxPendingReads > maxPendingReadsLimit {
 		return errs.Detail(ErrInvalidConfig, "MaxPendingReads %d outside [0, %d]",
 			c.MaxPendingReads, maxPendingReadsLimit)
+	}
+	if c.ProposalBatchDelay < 0 || c.ProposalBatchDelay > 5*time.Millisecond {
+		return errs.Detail(ErrInvalidConfig, "ProposalBatchDelay %s outside [0, 5ms]",
+			c.ProposalBatchDelay)
+	}
+	if c.PersistBatchDelay < 0 {
+		return errs.Detail(ErrInvalidConfig, "PersistBatchDelay %s must not be negative",
+			c.PersistBatchDelay)
 	}
 	if c.ProposalQueue < 1 || c.ProposalQueue > maxQueueSize {
 		return errs.Detail(ErrInvalidConfig, "ProposalQueue %d outside [1, %d]",
@@ -466,12 +499,16 @@ func (c *Config) validate() error {
 		return errs.Detail(ErrInvalidConfig, "MaxBatchBytes %d exceeds wire entry limit %d",
 			c.MaxBatchBytes, maxEntryBytes)
 	}
+	if c.SnapshotChunkBytes < 0 {
+		return errs.Detail(ErrInvalidConfig, "SnapshotChunkBytes %d must not be negative",
+			c.SnapshotChunkBytes)
+	}
 	if c.SnapshotChunkBytes > maxSnapshotBytes {
 		return errs.Detail(ErrInvalidConfig, "SnapshotChunkBytes %d exceeds wire snapshot limit %d",
 			c.SnapshotChunkBytes, maxSnapshotBytes)
 	}
 	if c.MaxSnapshotReceiveBytes < 0 || c.MaxSnapshotReceiveBytes > maxSnapshotBytes {
-		return errs.Detail(ErrInvalidConfig, "MaxSnapshotReceiveBytes %d outside (0, %d]",
+		return errs.Detail(ErrInvalidConfig, "MaxSnapshotReceiveBytes %d outside [0, %d]",
 			c.MaxSnapshotReceiveBytes, maxSnapshotBytes)
 	}
 	if c.SnapshotAutoChunkBytes < 0 {
@@ -479,6 +516,9 @@ func (c *Config) validate() error {
 	}
 	if c.SnapshotJitter < 0 || c.SnapshotJitter > 50 {
 		return errs.Detail(ErrInvalidConfig, "SnapshotJitter %d outside [0, 50]", c.SnapshotJitter)
+	}
+	if c.Join && c.ForceNewCluster {
+		return errs.Detail(ErrInvalidConfig, "Join and ForceNewCluster are mutually exclusive")
 	}
 	seenID := make(map[NodeID]struct{}, len(c.Peers)+1)
 	seenAddr := make(map[string]struct{}, len(c.Peers))

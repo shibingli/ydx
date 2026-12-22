@@ -5,11 +5,36 @@ import (
 	"io"
 	"math"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
 	ydlog "github.com/shibingli/ydx/log"
 )
+
+// confStateEqual reports whether two configurations are identical. Chunked
+// transfers repeat the first chunk's configuration; comparing it on every later
+// chunk is cheap and detects a leader that silently changes membership mid-image
+// without re-encoding the configuration each time. | confStateEqual 报告两份配置
+// 是否完全相同。分块传输会重复首块的配置；在后续每块上比较它开销很小，并且能在不
+// 重新编码配置的情况下发现领导者在镜像中途静默改变成员。
+func confStateEqual(a, b ConfState) bool {
+	if !slices.Equal(a.Voters, b.Voters) ||
+		!slices.Equal(a.Learners, b.Learners) ||
+		!slices.Equal(a.VotersOutgoing, b.VotersOutgoing) ||
+		!slices.Equal(a.LearnersOutgoing, b.LearnersOutgoing) {
+		return false
+	}
+	if len(a.Addresses) != len(b.Addresses) {
+		return false
+	}
+	for i := range a.Addresses {
+		if a.Addresses[i] != b.Addresses[i] {
+			return false
+		}
+	}
+	return true
+}
 
 // handleSnapshot installs a leader snapshot. The image is persisted before the
 // success response; the state machine restore is queued behind the durability
@@ -484,6 +509,83 @@ func (s *Snapshot) Bytes() ([]byte, error) {
 func validateConfState(cs ConfState) error {
 	if len(cs.Voters) == 0 && len(cs.VotersOutgoing) == 0 {
 		return errs.Detail(ErrCorrupt, "snapshot has no voters")
+	}
+	// Outgoing sets describe the old half of a joint configuration. A learners
+	// set without an outgoing voters set is not a reachable state and would give
+	// the new configuration no quorum relationship to the old one. | outgoing
+	// 集合描述联合配置的旧半部分。只有 learnersOutgoing 而没有 votersOutgoing
+	// 不是可达状态，会使新配置与旧配置失去法定人数关系。
+	if len(cs.VotersOutgoing) == 0 && len(cs.LearnersOutgoing) > 0 {
+		return errs.Detail(ErrCorrupt, "snapshot has outgoing learners without outgoing voters")
+	}
+	// Reject duplicate or zero identifiers and a node that is both voter and
+	// learner in the same half. Duplicates would otherwise collapse silently in
+	// the membership map and could produce a configuration with no real quorum. |
+	// 拒绝重复或零标识，以及同一半配置中同时为投票成员与学习者的节点。重复项会在成员
+	// 映射中静默合并，可能产生没有真实法定人数的配置。
+	check := func(name string, ids []NodeID, other map[NodeID]struct{}) error {
+		if len(ids) > maxConfNodes {
+			return errs.Detail(ErrTooLarge, "snapshot %s has %d nodes | 快照 %s 有 %d 个节点", name, len(ids), name, len(ids))
+		}
+		seen := make(map[NodeID]struct{}, len(ids))
+		for _, id := range ids {
+			if id == 0 {
+				return errs.Detail(ErrCorrupt, "snapshot %s contains node zero | 快照 %s 含零节点", name, name)
+			}
+			if _, ok := seen[id]; ok {
+				return errs.Detail(ErrCorrupt, "snapshot %s repeats node %d | 快照 %s 重复节点 %d", name, id, name, id)
+			}
+			seen[id] = struct{}{}
+			if other != nil {
+				if _, ok := other[id]; ok {
+					return errs.Detail(ErrCorrupt,
+						"snapshot node %d is both voter and learner | 快照节点 %d 同时是投票成员与学习者", id, id)
+				}
+			}
+		}
+		return nil
+	}
+	learnerSet := make(map[NodeID]struct{}, len(cs.Learners))
+	for _, id := range cs.Learners {
+		learnerSet[id] = struct{}{}
+	}
+	outLearnerSet := make(map[NodeID]struct{}, len(cs.LearnersOutgoing))
+	for _, id := range cs.LearnersOutgoing {
+		outLearnerSet[id] = struct{}{}
+	}
+	if err := check("voters", cs.Voters, learnerSet); err != nil {
+		return err
+	}
+	if err := check("learners", cs.Learners, nil); err != nil {
+		return err
+	}
+	if err := check("outgoing voters", cs.VotersOutgoing, outLearnerSet); err != nil {
+		return err
+	}
+	if err := check("outgoing learners", cs.LearnersOutgoing, nil); err != nil {
+		return err
+	}
+	members := make(map[NodeID]struct{}, len(cs.Voters)+len(cs.Learners)+len(cs.VotersOutgoing)+len(cs.LearnersOutgoing))
+	for _, list := range [][]NodeID{cs.Voters, cs.Learners, cs.VotersOutgoing, cs.LearnersOutgoing} {
+		for _, id := range list {
+			members[id] = struct{}{}
+		}
+	}
+	addrSeen := make(map[NodeID]struct{}, len(cs.Addresses))
+	for _, p := range cs.Addresses {
+		if p.ID == 0 {
+			return errs.Detail(ErrCorrupt, "snapshot address has node zero | 快照地址含零节点")
+		}
+		if _, ok := members[p.ID]; !ok {
+			return errs.Detail(ErrCorrupt, "snapshot address for non-member %d | 快照地址指向非成员 %d", p.ID, p.ID)
+		}
+		if _, ok := addrSeen[p.ID]; ok {
+			return errs.Detail(ErrCorrupt, "snapshot repeats address for node %d | 快照重复节点 %d 的地址", p.ID, p.ID)
+		}
+		if len(p.Addr) > maxAddressBytes {
+			return errs.Detail(ErrCorrupt, "snapshot address for node %d is too long | 快照节点 %d 的地址过长", p.ID, p.ID)
+		}
+		addrSeen[p.ID] = struct{}{}
 	}
 	// The snapshot writer has a 4 MiB configuration budget. Reject an oversized
 	// peer-supplied configuration here instead of letting the persist path raise

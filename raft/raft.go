@@ -45,6 +45,7 @@ type Node struct {
 	persistAckCh    chan persistAck
 	snapshotReadyCh chan snapshotReady
 	snapshotFileCh  chan snapshotFileResult
+	snapshotStageCh chan snapshotStageRequest
 	snapshotConfCh  chan *snapshotConfRequest
 	snapshotLoadCh  chan snapshotLoadRequest
 	snapshotCh      chan *snapshotRequest
@@ -170,6 +171,7 @@ type Node struct {
 	maxBatchEntries        int
 	maxBatchBytes          int
 	maxProposalBytes       int
+	proposalBatchDelay     time.Duration
 	maxInflightMsgs        int
 	maxInflightBytes       int
 	snapshotEntries        uint64
@@ -367,6 +369,17 @@ func New(cfg Config) (*Node, error) {
 				"MaxBatchBytes %d exceeds transport frame limit %d | MaxBatchBytes %d 超过传输帧上限 %d",
 				cfg.MaxBatchBytes, limit, cfg.MaxBatchBytes, limit)
 		}
+		if limit := limiter.FrameLimit(); limit > 0 &&
+			int64(cfg.MaxProposalBytes)+proposalFrameOverhead > limit {
+			// A single accepted proposal must also fit one frame. Otherwise the
+			// proposal enters the log, every send drops the oversized batch, and its
+			// Future never completes while the entry pins log memory. | 单条已接受提案
+			// 也必须能放入一帧；否则提案进入日志后每次发送都会丢弃超大批次，其 Future
+			// 永远无法完成，日志项还会长期占用内存。
+			return nil, errs.Detail(ErrInvalidConfig,
+				"MaxProposalBytes %d plus framing exceeds transport frame limit %d | MaxProposalBytes %d 加帧开销超过传输帧上限 %d",
+				cfg.MaxProposalBytes, limit, cfg.MaxProposalBytes, limit)
+		}
 	}
 	// Build the RDMA transport before Load/recover. Invalid RDMA options must not
 	// leave a freshly bootstrapped log behind. | 在 Load/recover 前构建 RDMA 传输。
@@ -413,6 +426,7 @@ func New(cfg Config) (*Node, error) {
 		persistAckCh:           make(chan persistAck, 256),
 		snapshotReadyCh:        make(chan snapshotReady, 16),
 		snapshotFileCh:         make(chan snapshotFileResult, 16),
+		snapshotStageCh:        make(chan snapshotStageRequest, 1),
 		snapshotLoadCh:         make(chan snapshotLoadRequest, 16),
 		snapshotConfCh:         make(chan *snapshotConfRequest, 16),
 		snapshotCh:             make(chan *snapshotRequest, 16),
@@ -437,6 +451,7 @@ func New(cfg Config) (*Node, error) {
 		maxBatchEntries:        cfg.MaxBatchEntries,
 		maxBatchBytes:          cfg.MaxBatchBytes,
 		maxProposalBytes:       cfg.MaxProposalBytes,
+		proposalBatchDelay:     cfg.ProposalBatchDelay,
 		maxInflightMsgs:        cfg.MaxInflightMsgs,
 		maxInflightBytes:       cfg.MaxInflightBytes,
 		snapshotEntries:        cfg.SnapshotEntries,
@@ -467,6 +482,14 @@ func New(cfg Config) (*Node, error) {
 			_ = builtTransport.Close()
 		}
 		return nil, err
+	}
+	if cfg.ForceNewCluster {
+		if err := n.forceNewCluster(); err != nil {
+			if builtTransport != nil {
+				_ = builtTransport.Close()
+			}
+			return nil, err
+		}
 	}
 	if n.cfg.Transport == nil {
 		if !n.singleVoter() {
@@ -506,12 +529,13 @@ func New(cfg Config) (*Node, error) {
 		return nil, errs.Wrap(startErr, ErrInvalidConfig)
 	}
 	n.autoCampaign = n.singleVoter() && !cfg.Join
-	n.wg.Add(6)
+	n.wg.Add(7)
 	go n.applyLoop()
 	go n.persistLoop()
 	go n.senderLoop()
 	go n.tickerLoop()
 	go n.snapshotLoaderLoop()
+	go n.snapshotStageLoop()
 	success = true
 	go n.run()
 	return n, nil
@@ -648,6 +672,68 @@ func (n *Node) bootstrap() error {
 	n.state = StateFollower
 	n.stateAtomic.Store(uint32(StateFollower))
 	n.resetElection()
+	return nil
+}
+
+// forceNewCluster rewrites the recovered configuration to this node alone. It is
+// the explicit recovery path for a group that permanently lost quorum. The new
+// bootstrap entry is persisted together with its hard state before the node
+// starts campaigning, so a crash during recovery either keeps the old
+// configuration or observes the new one, never a torn mix. | forceNewCluster 把
+// 恢复出的配置改写为仅含本节点。它是永久失去法定人数的组的显式恢复路径。新的引导
+// 日志项与其硬状态一起持久化后节点才开始竞选，因此恢复期间崩溃要么保留旧配置，要么
+// 看到新配置，绝不会出现撕裂混合。
+func (n *Node) forceNewCluster() error {
+	if n.conf == nil || n.conf.empty() {
+		// The normal bootstrap path already creates a single-voter cluster. |
+		// 常规引导路径已经创建单投票成员集群。
+		return nil
+	}
+	if !n.conf.isVoter(n.id) {
+		return errs.Detail(ErrInvalidConfig,
+			"ForceNewCluster requires local node %d to be a voter | ForceNewCluster 要求本地节点 %d 是投票成员", n.id, n.id)
+	}
+	if n.singleVoter() {
+		return nil
+	}
+	if n.term >= maxCounter || n.log.lastIndex >= maxCounter {
+		return errs.Detail(ErrTooLarge, "ForceNewCluster term or index exceeds bound | ForceNewCluster 任期或索引超过上限")
+	}
+	addr := n.conf.addrs[n.id]
+	conf := newMembership([]NodeID{n.id}, nil, nil)
+	if addr != "" {
+		conf.addrs[n.id] = addr
+	}
+	entry := Entry{
+		Index: n.log.lastIndex + 1,
+		Term:  n.term + 1,
+		Type:  EntryBootstrap,
+		Data:  appendConfState(nil, conf.confState()),
+	}
+	hs := HardState{Term: entry.Term, Vote: n.id, Commit: entry.Index}
+	if err := n.storage.Persist(PersistBatch{HardState: &hs, Entries: []Entry{entry}}); err != nil {
+		return errs.Wrap(err, ErrStorage)
+	}
+	if err := n.log.append([]Entry{entry}); err != nil {
+		return errs.Wrap(err, ErrStorage)
+	}
+	n.term = entry.Term
+	n.vote = n.id
+	n.termAtomic.Store(entry.Term)
+	n.committed = entry.Index
+	n.commitAtomic.Store(entry.Index)
+	n.persistedIndex = entry.Index
+	n.persistPendingIndex = entry.Index
+	n.conf = conf
+	n.confHistory = append(n.confHistory, confVersion{index: entry.Index, conf: conf})
+	n.jointIndex = 0
+	n.leaveIndex = 0
+	n.pendingRemoval = nil
+	n.removalIndex = 0
+	n.logf("warn", "raft forced a new single-node cluster | raft 强制恢复为新的单节点集群",
+		ydlog.Uint64("node", uint64(n.id)),
+		ydlog.Uint64("term", entry.Term),
+		ydlog.Uint64("index", entry.Index))
 	return nil
 }
 
@@ -1065,6 +1151,10 @@ func (n *Node) Close() error {
 		n.discardIncomingSnapshot()
 		_ = n.transport.Close()
 		n.wg.Wait()
+		// The staging worker has stopped; no writer can still own the stage. |
+		// 暂存协程已停止，不再有写入者持有 stage。
+		n.discardIncoming(true)
+		n.drainSnapshotStageResults()
 		n.closeErr = n.storage.Close()
 		n.futures.failAll(ErrStopped)
 		close(n.closeDoneCh)

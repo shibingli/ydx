@@ -81,6 +81,7 @@ type GroupConfig struct {
 	DisableCheckQuorum      bool
 	DisableLeaseRead        bool
 	PersistBatchDelay       time.Duration
+	ProposalBatchDelay      time.Duration
 	ProposalQueue           int
 	MessageQueue            int
 	OutboundQueue           int
@@ -111,6 +112,7 @@ func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, tr
 		DisableCheckQuorum:      g.DisableCheckQuorum,
 		DisableLeaseRead:        g.DisableLeaseRead,
 		PersistBatchDelay:       g.PersistBatchDelay,
+		ProposalBatchDelay:      g.ProposalBatchDelay,
 		ProposalQueue:           g.ProposalQueue, MessageQueue: g.MessageQueue,
 		OutboundQueue: g.OutboundQueue,
 	}

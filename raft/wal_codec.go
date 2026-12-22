@@ -177,8 +177,15 @@ func decodeWALBatch(data []byte) (walBatch, error) {
 	if d.err != nil {
 		return walBatch{}, d.err
 	}
-	if flags == 0 || flags&^walKnownFlags != 0 {
+	if flags == 0 {
 		return walBatch{}, errs.Detail(ErrCorrupt, "WAL flags %d", flags)
+	}
+	if flags&^walKnownFlags != 0 {
+		// Flags from a newer writer are not corruption. Refuse them explicitly so
+		// an older binary cannot treat forward-compatible records as a torn tail
+		// and truncate them. | 更新写入方的标志位不是损坏。显式拒绝，避免旧二进制把
+		// 向前兼容记录当作撕裂尾并截断。
+		return walBatch{}, errs.Detail(ErrUnsupported, "WAL flags %d | WAL flags %d", flags, flags)
 	}
 	var out walBatch
 	if flags&walFlagState != 0 {

@@ -52,6 +52,9 @@ type snapshotFileResult struct {
 	// load marks an asynchronous whole-image read rather than a deferred marker
 	// write. | load 标记异步整镜像读取，而不是延迟标记写入。
 	load bool
+	// stage reports an asynchronous inbound chunk write. | stage 报告异步入站
+	// 分块写入。
+	stage *snapshotStageResult
 }
 
 // persistAck releases deferred protocol work after a durable write. maxSeq is
@@ -284,6 +287,13 @@ func (n *Node) deferAction(seq uint64, fn func(error)) {
 	}
 	if seq == 0 {
 		fn(n.Err())
+		// Immediate storage runs the callback inline instead of through
+		// handlePersistAck, so the coalesced commit check must run here too. |
+		// 立即存储以内联方式运行回调，而不是经过 handlePersistAck，因此这里也必须
+		// 执行合并后的提交检查。
+		if n.Err() == nil && n.state == StateLeader {
+			n.maybeCommit()
+		}
 		return
 	}
 	n.pending = append(n.pending, deferredAction{seq: seq, fn: fn})
@@ -702,7 +712,14 @@ func (n *Node) handlePersistAck(ack persistAck) {
 		n.pending = nil
 	}
 	// Deferred actions may have advanced persistedIndex without advancing the
-	// commit index; release any committed entries that are now durable. | 延迟动作
-	// 可能推进了 persistedIndex 而未推进提交索引；释放现在已持久化的已提交日志项。
+	// commit index; release any committed entries that are now durable. The
+	// commit check runs once per acknowledgement batch instead of once per
+	// deferred action, so one merged fsync does not sort the same progress set
+	// dozens of times. | 延迟动作可能推进了 persistedIndex 而未推进提交索引；释放
+	// 现在已持久化的已提交日志项。每次确认批次只做一次提交检查，而不是每个延迟动作
+	// 一次，避免同一次合并 fsync 重复排序进度集合数十次。
 	n.advanceApply()
+	if n.state == StateLeader {
+		n.maybeCommit()
+	}
 }

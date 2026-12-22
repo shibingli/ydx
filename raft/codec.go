@@ -18,6 +18,11 @@ const (
 	maxAddressBytes   = 1 << 20
 	maxMessageEntries = 1 << 20
 	maxConfNodes      = 1 << 16
+	// proposalFrameOverhead is a conservative budget for the frame length prefix,
+	// frame flags/CRC/HMAC, message header and entry header around one proposal.
+	// | proposalFrameOverhead 是单条提案周围帧长度前缀、帧标志/CRC/HMAC、消息头与
+	// 日志项头的保守预算。
+	proposalFrameOverhead = 512
 	// minEntryWireBytes is the smallest possible encoding of one entry: index,
 	// term, type and data length. It bounds a claimed count before allocation.
 	// | minEntryWireBytes 是单条日志项的最小可能编码：索引、任期、类型与数据长度。
@@ -227,7 +232,7 @@ func appendConfState(dst []byte, cs ConfState) []byte {
 
 // encodeConfChange serializes a membership command. | encodeConfChange 序列化成员命令。
 func encodeConfChange(cc ConfChange) ([]byte, error) {
-	if cc.Type < ConfChangeAddNode || cc.Type > ConfChangeUpdateNode {
+	if cc.Type < ConfChangeAddNode || cc.Type > ConfChangeRemoveNodeSimple {
 		return nil, errs.Detail(ErrInvalidConfig, "change type %d", cc.Type)
 	}
 	if cc.Type != ConfChangeLeaveJoint && cc.NodeID == 0 {
@@ -250,11 +255,11 @@ func encodeConfChange(cc ConfChange) ([]byte, error) {
 func decodeConfChange(data []byte) (ConfChange, error) {
 	d := decoder{src: data}
 	typ := ConfChangeType(d.byte())
-	if d.err != nil || typ < ConfChangeAddNode || typ > ConfChangeUpdateNode {
+	if d.err != nil || typ < ConfChangeAddNode || typ > ConfChangeRemoveNodeSimple {
 		if d.err != nil {
 			return ConfChange{}, d.err
 		}
-		if typ > ConfChangeUpdateNode {
+		if typ > ConfChangeRemoveNodeSimple {
 			return ConfChange{}, errs.Detail(ErrUnsupported, "change type %d | 变更类型 %d", typ, typ)
 		}
 		return ConfChange{}, errs.Detail(ErrCorrupt, "change type %d | 变更类型 %d", typ, typ)

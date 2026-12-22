@@ -373,7 +373,7 @@ Clone，供解码后的 `Entry.Data` 安全持有。
 | `GroupConfig.SnapshotChunkBytes` | 0 | NodeHost 组的对应配置 |
 | `Config.PersistBatchDelay` | 0 | 组提交基础窗口；零关闭，实际窗口自适应 |
 | `FileStorageOptions.SnapshotDir` | 空 | 快照镜像独立目录，空为 `Dir/snapshots` |
-| `FileStorageOptions.SnapshotChecksum` | CRC32C+SHA256 | 选择仅 CRC32C 的 v2 镜像 |
+| `FileStorageOptions.SnapshotChecksum` | CRC32C+SHA256 | 选择新镜像的校验组合（CRC32C 仅校验或 CRC32C+SHA256） |
 | `FileStorageOptions.Encryption` | 关闭 | 快照/WAL/HARDSTATE 静态加密与密钥轮换 |
 | `FileStorageOptions.SnapshotKeep` | 2 | 保留的快照文件数量 |
 | `Config.SnapshotCatchUpEntries` | 256 | 内存中保留的追赶日志条数 |
