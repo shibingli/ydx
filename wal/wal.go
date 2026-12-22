@@ -89,12 +89,16 @@ type WAL struct {
 	txnCtrlBuf    []byte
 	preparedArena []preparedRecord
 	planArena     []reqPlan
-	planPtrs      []*reqPlan
-	itemBuf       []*preparedRecord
-	userItemBuf   []*preparedRecord
-	partBuf       [][]byte
-	batchBuf      []*appendRequest
-	cleanerQ      []*segment
+	// writeCtx is reused by the single writer goroutine so a one-record append
+	// does not allocate a batch encoding context. | writeCtx 由单写协程复用，使
+	// 单条追加也不会分配批次编码上下文。
+	writeCtx    batchWriteCtx
+	planPtrs    []*reqPlan
+	itemBuf     []*preparedRecord
+	userItemBuf []*preparedRecord
+	partBuf     [][]byte
+	batchBuf    []*appendRequest
+	cleanerQ    []*segment
 	// unsyncedSealed records sealed segment files whose data was not synced
 	// because SyncOnRotate is disabled. A later Sync/Close must flush them before
 	// reporting durability. Writer/control goroutine only. | unsyncedSealed 记录因

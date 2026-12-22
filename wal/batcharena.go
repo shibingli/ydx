@@ -176,7 +176,8 @@ func (w *WAL) newBatchWriteCtx(plans []*reqPlan, totalRecords, totalControls int
 			outBytes += markerPayloadSize + tag
 		}
 	}
-	ctx := &batchWriteCtx{
+	ctx := &w.writeCtx
+	*ctx = batchWriteCtx{
 		staged: totalRecords >= batchStageMinRecords && stageBytes <= batchStageMaxBytes,
 	}
 	if w.encrypted {
