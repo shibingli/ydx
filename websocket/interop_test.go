@@ -138,47 +138,6 @@ func TestInteropServerOurImplClientCoder(t *testing.T) {
 	defer func() { _ = c.CloseNow() }()
 	c.SetReadLimit(4 << 20)
 
-	t.Run("ping 由我方服务端自动应答", func(t *testing.T) {
-		// coder/websocket's Ping does not read the connection itself, so another goroutine must read for the pong to be handled; | coder/websocket 的 Ping 自身不读连接，必须由另一个协程读取才能处理 pong；
-		// our server answers the pong automatically on its read path, so round trips of write + read drive the client's read loop. | 我方服务端在读路径上自动回送 pong，这里用「写入 + 读取回显」的往返驱动客户端读循环。
-		type pingResult struct{ err error }
-		ping := make(chan pingResult, 1)
-		go func() { ping <- pingResult{err: c.Ping(ctx)} }()
-
-		var (
-			pr    pingResult
-			done  bool
-			wrote int
-		)
-		for i := 0; i < 20 && !done; i++ {
-			if err := c.Write(ctx, websocket.MessageText, []byte("ping driver")); err != nil {
-				t.Fatalf("写入驱动消息失败: %v", err)
-			}
-			wrote++
-			if _, _, err := c.Read(ctx); err != nil {
-				t.Fatalf("读取驱动回显失败: %v", err)
-			}
-			select {
-			case pr = <-ping:
-				done = true
-			default:
-			}
-		}
-		if !done {
-			t.Fatal("no pong arrived for the ping (our server must answer on the read path) | ping 未收到 pong（我方服务端必须在读路径自动应答）")
-		}
-		if pr.err != nil {
-			t.Fatalf("ping 未收到 pong: %v", pr.err)
-		}
-		// drain the driver events so later sub-tests observe an event stream starting at zero | 排空驱动消息的读取事件，保持后续子用例看到的事件序列从零开始
-		for i := 0; i < wrote; i++ {
-			ev := recvOrTimeout(t, events, 5*time.Second, "我方服务端读取结果")
-			if ev.err != nil || ev.op != TextMessage || ev.n != len("ping driver") {
-				t.Fatalf("驱动消息读取 = (%v, %d, %v)", ev.op, ev.n, ev.err)
-			}
-		}
-	})
-
 	t.Run("文本消息", func(t *testing.T) {
 		payloads := []string{"hello", "双语消息 | bilingual", strings.Repeat("汉", 300)}
 		for _, want := range payloads {
@@ -333,6 +292,71 @@ func TestInteropServerOurImplClientCoder(t *testing.T) {
 		}
 		if err := <-writeErr; err != nil {
 			t.Fatalf("并发写入失败: %v", err)
+		}
+	})
+
+	// The ping driver writes several messages and relies on the server's read
+	// path to answer the control frame. Run it last: on a slow CI runner the
+	// driver echoes can still be in flight when the sub-test returns, and a
+	// later sub-test would then read an 11-byte "ping driver" echo instead of
+	// its own payload. Keeping it last preserves the coverage without sharing
+	// a contaminated event/message stream with the ordered payload cases. |
+	// ping 驱动会写入多条消息并依赖服务端读路径回应控制帧。将其放在最后：慢速 CI
+	// 上子用例返回时驱动回显可能仍在途，后续子用例会把 11 字节的 "ping driver"
+	// 回显当成自己的负载。放在最后既保留覆盖，又不让有序负载用例共享被污染的事件流。
+	t.Run("ping 由我方服务端自动应答", func(t *testing.T) {
+		// Use a dedicated server and connection: the driver writes several
+		// messages and its echoes can still be in flight when the sub-test
+		// returns. Sharing the ordered payload connection would let a later
+		// sub-test observe an 11-byte "ping driver" echo, and sharing the event
+		// channel would let this test observe earlier sub-tests' events. |
+		// 使用独立 server 与连接：驱动会写入多条消息，子用例返回时回显可能仍在途。
+		// 复用有序负载连接会让后续子用例读到 11 字节 "ping driver" 回显；复用事件
+		// 通道则会让本用例读到前面子用例的事件。
+		pingSrv, pingEvents := startOurEchoServer(t)
+		pc, _, err := websocket.Dial(ctx, wsURL(t, pingSrv, "/"), &websocket.DialOptions{})
+		if err != nil {
+			t.Fatalf("对端客户端 Dial ping 服务端失败: %v", err)
+		}
+		defer func() { _ = pc.CloseNow() }()
+		pc.SetReadLimit(4 << 20)
+
+		// coder/websocket's Ping does not read the connection itself, so another goroutine must read for the pong to be handled; | coder/websocket 的 Ping 自身不读连接，必须由另一个协程读取才能处理 pong；
+		// our server answers the pong automatically on its read path, so round trips of write + read drive the client's read loop. | 我方服务端在读路径上自动回送 pong，这里用「写入 + 读取回显」的往返驱动客户端读循环。
+		type pingResult struct{ err error }
+		ping := make(chan pingResult, 1)
+		go func() { ping <- pingResult{err: pc.Ping(ctx)} }()
+
+		var (
+			pr    pingResult
+			done  bool
+			wrote int
+		)
+		for i := 0; i < 20 && !done; i++ {
+			if err := pc.Write(ctx, websocket.MessageText, []byte("ping driver")); err != nil {
+				t.Fatalf("写入驱动消息失败: %v", err)
+			}
+			wrote++
+			if _, _, err := pc.Read(ctx); err != nil {
+				t.Fatalf("读取驱动回显失败: %v", err)
+			}
+			select {
+			case pr = <-ping:
+				done = true
+			default:
+			}
+		}
+		if !done {
+			t.Fatal("no pong arrived for the ping (our server must answer on the read path) | ping 未收到 pong（我方服务端必须在读路径自动应答）")
+		}
+		if pr.err != nil {
+			t.Fatalf("ping 未收到 pong: %v", pr.err)
+		}
+		for i := 0; i < wrote; i++ {
+			ev := recvOrTimeout(t, pingEvents, 5*time.Second, "我方服务端读取结果")
+			if ev.err != nil || ev.op != TextMessage || ev.n != len("ping driver") {
+				t.Fatalf("驱动消息读取 = (%v, %d, %v)", ev.op, ev.n, ev.err)
+			}
 		}
 	})
 }
