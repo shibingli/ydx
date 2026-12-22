@@ -538,7 +538,20 @@ func hasValidManifestAfter(data []byte, off int) bool {
 // append writes and synchronizes one record, applying it to memory. | append
 // 写入并同步一条记录，然后应用到内存。
 func (m *manifest) append(r manifestRecord) error {
-	if !m.enabled {
+	return m.appendBatch([]manifestRecord{r})
+}
+
+// appendBatch writes and synchronizes consecutive records with one write and
+// one sync per shard, applying them to memory in order. Rotation uses it to
+// commit the sealed and created records together instead of paying two fsyncs.
+// A batch that crosses the configured shard boundary is split, and each shard is
+// made durable before the next one is opened, so a crash can never leave a
+// synced later shard behind an unsynced earlier one. | appendBatch 按分片用一次
+// 写、一次同步提交连续记录，并按顺序应用到内存。轮转用它把封段与 created 记录一起
+// 提交，避免两次 fsync。跨分片边界的批次会被拆分，且每个分片在打开下一个之前先
+// 持久化，因此崩溃绝不会留下“后一个分片已同步、前一个分片未同步”的状态。
+func (m *manifest) appendBatch(records []manifestRecord) error {
+	if !m.enabled || len(records) == 0 {
 		return nil
 	}
 	m.appendMu.Lock()
@@ -546,49 +559,73 @@ func (m *manifest) append(r manifestRecord) error {
 	if m.poisoned != nil {
 		return m.poisoned
 	}
-	if m.file == nil {
-		if err := m.openCurrentLocked(); err != nil {
-			return err
+	for i := 0; i < len(records); {
+		if m.file == nil {
+			if err := m.openCurrentLocked(); err != nil {
+				return err
+			}
 		}
-	}
-	if m.count >= m.shardRecords {
-		_ = m.closeCurrentLocked()
-		m.current++
-		if err := m.openCurrentLocked(); err != nil {
-			return err
+		if m.count >= m.shardRecords {
+			_ = m.closeCurrentLocked()
+			m.current++
+			if err := m.openCurrentLocked(); err != nil {
+				return err
+			}
 		}
-	}
-	var rec [manifestHeaderSize]byte
-	encodeManifestRecord(rec[:], r)
-	good := m.offset
-	if err := writeFullAt(m.file, rec[:], good); err != nil {
-		werr := wrapStorage("manifest write", err)
-		if terr := m.file.Truncate(good); terr != nil {
-			m.poisoned = werr
+		n := len(records) - i
+		room := m.shardRecords - m.count
+		if room < 1 {
+			// A shard can already exceed the configured count after an older run.
+			// Write at least one record instead of spinning on a zero-sized batch. |
+			// 旧版本运行后分片可能已超过配置记录数；至少写入一条记录，避免零大小
+			// 批次空转。
+			room = 1
+		}
+		if n > room {
+			n = room
+		}
+		buf := make([]byte, 0, n*int(manifestHeaderSize))
+		for _, r := range records[i : i+n] {
+			var rec [manifestHeaderSize]byte
+			encodeManifestRecord(rec[:], r)
+			buf = append(buf, rec[:]...)
+		}
+		good := m.offset
+		if err := writeFullAt(m.file, buf, good); err != nil {
+			werr := wrapStorage("manifest batch write", err)
+			if terr := m.file.Truncate(good); terr != nil {
+				m.poisoned = werr
+				return werr
+			}
+			if serr := m.file.Sync(); serr != nil {
+				m.poisoned = werr
+				return werr
+			}
 			return werr
 		}
-		if serr := m.file.Sync(); serr != nil {
-			m.poisoned = werr
-			return werr
+		if err := syncMetaFile(m.file); err != nil {
+			// An fsync failure is unrecoverable: the on-disk state is unknown, so
+			// stop appending instead of rolling back and continuing. | fsync 失败
+			// 不可恢复：磁盘状态未知，停止追加，不能回退后继续。
+			m.poisoned = wrapStorage("manifest batch sync", err)
+			return m.poisoned
 		}
-		return werr
+		m.offset += int64(len(buf))
+		m.count += n
+		m.summaryMu.Lock()
+		for _, r := range records[i : i+n] {
+			if err := m.data.apply(r, filepath.Dir(m.dir)); err != nil {
+				m.summaryMu.Unlock()
+				return err
+			}
+			if r.kind == manifestKindRetire || r.kind == manifestKindCheckpoint || r.kind == manifestKindTruncate {
+				m.stale = true
+			}
+		}
+		m.summaryMu.Unlock()
+		i += n
 	}
-	if err := syncMetaFile(m.file); err != nil {
-		// An fsync failure is unrecoverable: the on-disk state is unknown, so
-		// stop appending instead of rolling back and continuing. | fsync 失败
-		// 不可恢复：磁盘状态未知，停止追加，不能回退后继续。
-		m.poisoned = wrapStorage("manifest sync", err)
-		return m.poisoned
-	}
-	m.offset += int64(manifestHeaderSize)
-	m.count++
-	if r.kind == manifestKindRetire || r.kind == manifestKindCheckpoint || r.kind == manifestKindTruncate {
-		m.stale = true
-	}
-	m.summaryMu.Lock()
-	err := m.data.apply(r, filepath.Dir(m.dir))
-	m.summaryMu.Unlock()
-	return err
+	return nil
 }
 
 // openCurrentLocked opens or creates the current shard. | openCurrentLocked 打开或创建当前 shard。

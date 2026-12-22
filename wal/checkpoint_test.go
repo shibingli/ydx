@@ -100,7 +100,10 @@ func walFileSizeForTest(t *testing.T, dir string) int64 {
 
 func waitCheckpointAtEnd(t *testing.T, dir string, size int64) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	// Race builds and loaded CI machines can take several seconds to encode a
+	// 10k-key dense-offset sidecar. | -race 与繁忙的 CI 机器可能需要数秒编码
+	// 万键稠密偏移侧车。
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		if sc, err := loadSidecar(sidecarPath(dir, 1)); err == nil && sc.checkpoint && sc.segmentBytes == uint64(size) {
 			return

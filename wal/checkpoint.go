@@ -2,11 +2,15 @@ package wal
 
 import "github.com/shibingli/ydx/errs"
 
-// checkpointJob is an immutable synced-prefix watermark. The sparse, Key, and
+// checkpointJob is an immutable synced-prefix watermark. The sparse and
 // dense-offset index copy is made lazily on the checkpoint goroutine, under the
-// segment lock, so the writer never pays for it. | checkpointJob 是不可变的
-// 已同步前缀水位；稀疏、Key 与稠密偏移索引由检查点协程在分段锁下惰性复制，写入方
-// 无需承担该成本。
+// segment lock, so the writer never pays for it. The Key index is deliberately
+// not part of a checkpoint: copying the writer's whole map stalled commit
+// batches for 10-20ms on segments with many unique keys, and the resulting
+// sidecar was frequently larger than the segment itself. | checkpointJob 是不可
+// 变的已同步前缀水位；稀疏与稠密偏移索引由检查点协程在分段锁下惰性复制，写入方
+// 无需承担该成本。Key 索引刻意不属于检查点：复制写入方的整个映射会让唯一键很多的
+// 分段提交批次停顿 10–20ms，且生成的侧车常比分段本身还大。
 type checkpointJob struct {
 	seg          *segment
 	segmentBytes int64
@@ -48,8 +52,15 @@ func (w *WAL) checkpointLoop() {
 	}
 }
 
-// writeCheckpoint writes one checkpoint while excluding the sealer. | writeCheckpoint
-// 在排除封段者的前提下写入一个检查点。
+// writeCheckpoint writes one checkpoint while excluding the sealer. The sidecar
+// is advisory: it carries the sparse and dense-offset index only, omits the Key
+// index, and is written without an fsync. A crash can therefore leave it
+// missing, stale or torn; recovery validates its CRC and treats it as a prefix
+// only after rescanning that prefix, while a sealed query without a Key index
+// rebuilds one on demand. | writeCheckpoint 在排除封段者的前提下写入一个检查点。
+// 侧车是建议性的：只携带稀疏与稠密偏移索引、省略 Key 索引，且写入不做 fsync。
+// 因此崩溃可能留下缺失、陈旧或撕裂的侧车；恢复会校验其 CRC，并在重扫前缀后才把它
+// 当作前缀证据，而缺少 Key 索引的封段查询会按需重建。
 func (w *WAL) writeCheckpoint(job *checkpointJob) error {
 	seg := job.seg
 	seg.checkpointMu.Lock()
@@ -57,7 +68,7 @@ func (w *WAL) writeCheckpoint(job *checkpointJob) error {
 	if seg.currentState() != segmentActive {
 		return nil
 	}
-	sparse, keyIndex, offsets, hasKeyIndex := w.snapshotCheckpointIndex(seg, job)
+	sparse, offsets := w.snapshotCheckpointIndex(seg, job)
 	s := &sidecar{
 		seq:          seg.seq,
 		baseLSN:      seg.baseLSN,
@@ -70,14 +81,13 @@ func (w *WAL) writeCheckpoint(job *checkpointJob) error {
 		walID:        job.walID,
 		commitSeq:    job.commitSeq,
 		checkpoint:   true,
-		hasKeyIndex:  hasKeyIndex,
+		hasKeyIndex:  false,
 		sparse:       sparse,
-		keyIndex:     keyIndex,
 		offsets:      offsets,
 		dataSynced:   true,
 	}
 	data := encodeSidecar(s)
-	if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err != nil {
+	if err := writeFileAtomicNoSync(seg.idxPath, data, w.opts.fileMode); err != nil {
 		return err
 	}
 	seg.metaMu.Lock()
@@ -95,12 +105,16 @@ func (w *WAL) writeCheckpoint(job *checkpointJob) error {
 	})
 }
 
-// snapshotCheckpointIndex copies the indexes that cover the synced watermark.
-// It runs on the checkpoint goroutine while checkpointMu excludes the sealer;
-// only metaMu is taken against the writer. | snapshotCheckpointIndex 复制覆盖
-// 已同步水位的索引。它在检查点协程运行，checkpointMu 已排除封段者；只与写入方向
-// metaMu 竞争。
-func (w *WAL) snapshotCheckpointIndex(seg *segment, job *checkpointJob) (sparse []sparseEntry, keyIndex map[string][]uint64, offsets []uint64, hasKeyIndex bool) {
+// snapshotCheckpointIndex copies the sparse and dense-offset indexes that cover
+// the synced watermark. It runs on the checkpoint goroutine while checkpointMu
+// excludes the sealer; only metaMu is taken against the writer. The Key index is
+// intentionally not copied: readers that need it rebuild it from the segment
+// (ensureKeyIndex), so a checkpoint can never make a sealed query silently
+// return a partial result. | snapshotCheckpointIndex 复制覆盖已同步水位的稀疏与
+// 稠密偏移索引。它在检查点协程运行，checkpointMu 已排除封段者；只与写入方竞争
+// metaMu。这里刻意不复制 Key 索引：需要它的读取方会从分段重建（ensureKeyIndex），
+// 因此检查点绝不可能让封段查询静默返回部分结果。
+func (w *WAL) snapshotCheckpointIndex(seg *segment, job *checkpointJob) (sparse []sparseEntry, offsets []uint64) {
 	seg.metaMu.RLock()
 	defer seg.metaMu.RUnlock()
 	if seg.sparseComplete || (len(seg.sparse) > 0 && seg.sparse[0].lsn == seg.baseLSN) {
@@ -110,24 +124,10 @@ func (w *WAL) snapshotCheckpointIndex(seg *segment, job *checkpointJob) (sparse 
 			}
 		}
 	}
-	hasKeyIndex = w.opts.keyIndex && seg.keyIndexComplete && !seg.keyIndexOverflow
-	if hasKeyIndex && seg.keyIndex != nil {
-		keyIndex = make(map[string][]uint64, len(seg.keyIndex))
-		for k, lsns := range seg.keyIndex {
-			for _, lsn := range lsns {
-				if lsn <= job.lastLSN {
-					keyIndex[k] = append(keyIndex[k], lsn)
-				}
-			}
-			if len(keyIndex[k]) == 0 {
-				delete(keyIndex, k)
-			}
-		}
-	}
 	if int(job.recordCount) <= len(seg.offsets) {
 		offsets = append([]uint64(nil), seg.offsets[:job.recordCount]...)
 	}
-	return sparse, keyIndex, offsets, hasKeyIndex
+	return sparse, offsets
 }
 
 // checkpointError annotates a checkpoint failure. | checkpointError 注解检查点失败。

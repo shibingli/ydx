@@ -213,13 +213,19 @@
 // (dense per-record offsets plus the synced-at-seal flag). Exact-key queries use
 // the dense table when present so a hit is one positional read; a missing or
 // unusable sidecar is negatively cached per segment so random reads do not
-// repeat open/stat/decode. Pinned Scan/Query readers keep the segment view and
-// FirstLSN captured at creation, so a concurrent Truncate cannot omit records
-// that existed when the read started. | 侧车带版本：读取方接受 v1（仅稀疏/Key
-// 索引）与 v2（每条记录的稠密偏移加“封印已同步”标志）。精确 Key 查询在稠密表可用时
-// 每次命中只需一次位置读；缺失或不可用的侧车按分段负缓存，随机读不会重复
-// open/stat/decode。固定范围的 Scan/Query 读者保留创建时捕获的分段视图与
-// FirstLSN，并发 Truncate 不会跳过读取开始时仍存在的记录。
+// repeat open/stat/decode. Checkpoint sidecars deliberately omit the Key index
+// (they carry only the sparse index and dense offsets), so a checkpoint never
+// copies the writer's whole map; a sealed segment recovered from such a sidecar
+// rebuilds its Key index on demand instead of returning partial results. Pinned
+// Scan/Query readers keep the segment view and FirstLSN captured at creation, so
+// a concurrent Truncate cannot omit records that existed when the read started. |
+// 侧车带版本：读取方接受 v1（仅稀疏/Key 索引）与 v2（每条记录的稠密偏移加
+// “封印已同步”标志）。精确 Key 查询在稠密表可用时每次命中只需一次位置读；缺失或
+// 不可用的侧车按分段负缓存，随机读不会重复 open/stat/decode。检查点侧车刻意省略
+// Key 索引（只携带稀疏索引与稠密偏移），因此检查点永不复制写入方的整个映射；从
+// 这类侧车恢复的封段会按需重建 Key 索引，而不是返回部分结果。固定范围的
+// Scan/Query 读者保留创建时捕获的分段视图与 FirstLSN，并发 Truncate 不会跳过读取
+// 开始时仍存在的记录。
 //
 // Append returns ErrTooLarge before the LSN or segment-sequence counter can
 // wrap to zero. | Append 在 LSN 或分段序号计数器回绕为零之前返回 ErrTooLarge。

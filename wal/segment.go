@@ -236,9 +236,32 @@ func backupPath(dir string, seq uint64) string {
 	return joinPathName(dir, zeroPad20(seq)) + ".bak"
 }
 
-// createSegmentFile creates an O_EXCL segment and writes its header. | createSegmentFile
-// 以 O_EXCL 创建分段并写入段头。
+// createSegmentFile creates an O_EXCL segment, writes its header, synchronizes
+// the file, and synchronizes the directory. | createSegmentFile 以 O_EXCL 创建
+// 分段、写入段头、同步文件并同步目录。
 func createSegmentFile(dir string, seq, baseLSN uint64, walID [16]byte, mode os.FileMode, preallocate int64) (*segment, error) {
+	s, err := createSegmentFileWithoutDirSync(dir, seq, baseLSN, walID, mode, preallocate)
+	if err != nil {
+		return nil, err
+	}
+	if err := syncDir(dir); err != nil {
+		s.closeWriter()
+		_ = os.Remove(s.path)
+		return nil, errs.WrapDetail(err, ErrStorage, "sync segment directory %s | 同步分段目录 %s 失败", dir, dir)
+	}
+	return s, nil
+}
+
+// createSegmentFileWithoutDirSync creates a segment and makes its header durable
+// but leaves the directory entry to the caller's later syncDir. Rotation uses it
+// so that one directory sync covers both the new segment and the sealed sidecar
+// rename; the caller must sync the directory before any durable metadata names
+// the new sequence (META.nextSeq or a MANIFEST kind=5 record), or recovery could
+// probe a missing head. | createSegmentFileWithoutDirSync 创建分段并使其段头持久，
+// 但把目录项交给调用方稍后的 syncDir。轮转用它让一次目录同步同时覆盖新段与封段
+// 侧车 rename；调用方必须在任何持久元数据（META.nextSeq 或 MANIFEST kind=5）
+// 引用新序号前同步目录，否则恢复可能探测到缺失的头部。
+func createSegmentFileWithoutDirSync(dir string, seq, baseLSN uint64, walID [16]byte, mode os.FileMode, preallocate int64) (*segment, error) {
 	s := newSegmentSummary(seq, baseLSN, baseLSN-1, int64(segmentHeaderSize), walID, dir)
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_EXCL|os.O_RDWR, mode)
 	if err != nil {
@@ -256,11 +279,6 @@ func createSegmentFile(dir string, seq, baseLSN uint64, walID [16]byte, mode os.
 		_ = f.Close()
 		_ = os.Remove(s.path)
 		return nil, errs.WrapDetail(err, ErrStorage, "sync segment header %s | 同步分段头 %s 失败", s.path, s.path)
-	}
-	if err := syncDir(dir); err != nil {
-		_ = f.Close()
-		_ = os.Remove(s.path)
-		return nil, errs.WrapDetail(err, ErrStorage, "sync segment directory %s | 同步分段目录 %s 失败", dir, dir)
 	}
 	if preallocate > 0 {
 		_ = preallocateFile(f, int64(segmentHeaderSize), preallocate)

@@ -8,9 +8,9 @@ import (
 )
 
 // TestCheckpointSnapshotIsTrimmedToWatermark verifies that the checkpoint
-// goroutine's index copy covers only the synced watermark, independent of the
-// writer's later appends. | 验证检查点协程的索引复制只覆盖已同步水位，不受写入方
-// 后续追加影响。
+// snapshot covers only the synced watermark, independent of the writer's later
+// appends, and that it never copies the Key index. | 验证检查点快照只覆盖已同步
+// 水位、不受写入方后续追加影响，并且绝不复制 Key 索引。
 func TestCheckpointSnapshotIsTrimmedToWatermark(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -34,33 +34,30 @@ func TestCheckpointSnapshotIsTrimmedToWatermark(t *testing.T) {
 		maxTime:      seg.maxTime,
 		walID:        seg.walID,
 	}
-	sparse, keyIndex, offsets, hasKey := w.snapshotCheckpointIndex(seg, job)
-	if !hasKey {
-		t.Fatal("checkpoint snapshot dropped a complete key index")
-	}
+	sparse, offsets := w.snapshotCheckpointIndex(seg, job)
 	if len(offsets) != 5 {
 		t.Fatalf("dense offsets = %d, want 5", len(offsets))
-	}
-	for _, key := range []string{"f", "g", "h", "i", "j"} {
-		if _, ok := keyIndex[key]; ok {
-			t.Fatalf("checkpoint snapshot leaked post-watermark key %q", key)
-		}
-	}
-	for _, key := range []string{"a", "b", "c", "d", "e"} {
-		if _, ok := keyIndex[key]; !ok {
-			t.Fatalf("checkpoint snapshot lost key %q", key)
-		}
 	}
 	for _, sp := range sparse {
 		if sp.offset >= job.segmentBytes {
 			t.Fatalf("sparse point %+v exceeds the synced watermark", sp)
 		}
 	}
+	// The active segment keeps serving queries from its in-memory Key index; a
+	// checkpoint must not require or produce a key-index copy. | 活动段继续用内存
+	// Key 索引服务查询；检查点不得要求或产生 Key 索引副本。
+	if count, err := w.Query(ctx, Query{Key: []byte("c")}, nil); err != nil || count != 1 {
+		t.Fatalf("active Query = %d/%v, want 1", count, err)
+	}
+	if got := w.Stats().KeyIndexScans; got != 0 {
+		t.Fatalf("active query scanned the segment %d times", got)
+	}
 }
 
 // TestCheckpointCopyRunsWithKeyIndex verifies the real checkpoint worker path
-// with a key index and many checkpoints (run with -race). |
-// 验证真实检查点 worker 在 Key 索引与多次检查点下的路径（-race 下运行）。
+// with a key index configured, many checkpoints, and sidecars that deliberately
+// omit the Key index (run with -race). | 验证配置 Key 索引时真实检查点 worker 的
+// 路径、多次检查点以及刻意省略 Key 索引的侧车（-race 下运行）。
 func TestCheckpointCopyRunsWithKeyIndex(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -80,10 +77,14 @@ func TestCheckpointCopyRunsWithKeyIndex(t *testing.T) {
 	for {
 		sc, err := loadSidecar(sidecarPath(dir, 1))
 		if err == nil && sc.checkpoint && sc.segmentBytes > 0 && sc.segmentBytes <= uint64(size) {
+			if sc.hasKeyIndex || sc.keyIndex != nil || sc.keyIndexComplete {
+				t.Fatalf("checkpoint sidecar carries a Key index (has=%v complete=%v keys=%d)",
+					sc.hasKeyIndex, sc.keyIndexComplete, len(sc.keyIndex))
+			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("checkpoint with key index was not written")
+			t.Fatal("checkpoint sidecar was not written")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

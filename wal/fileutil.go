@@ -67,6 +67,26 @@ func sameDirectory(a, b string) (bool, error) {
 // it over path, and synchronizes the directory. | writeFileAtomic 把数据写入同目录
 // 临时文件，同步后 rename 覆盖目标，再同步目录。
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return writeFileAtomicMode(path, data, mode, true)
+}
+
+// writeFileAtomicNoSync writes data to a temporary sibling and renames it over
+// path without synchronizing the file or the directory. The result is visible
+// immediately and the rename is atomic, but neither the bytes nor the directory
+// entry is guaranteed across a crash. Callers must only use it for rebuildable
+// content: a rotation covers the rename with its trailing directory sync, and a
+// missing or torn file is detected by the sidecar CRC and rebuilt from the
+// segment. | writeFileAtomicNoSync 把数据写入同目录临时文件并 rename 覆盖目标，
+// 但不同步文件或目录。结果立即可见且 rename 原子，但崩溃后字节与目录项都不保证
+// 持久。调用方只能用于可重建内容：轮转由末尾一次目录同步覆盖 rename，缺失或撕裂
+// 的文件会被侧车 CRC 发现并从分段重建。
+func writeFileAtomicNoSync(path string, data []byte, mode os.FileMode) error {
+	return writeFileAtomicMode(path, data, mode, false)
+}
+
+// writeFileAtomicMode implements both atomic-write variants. | writeFileAtomicMode
+// 实现两种原子写变体。
+func writeFileAtomicMode(path string, data []byte, mode os.FileMode, sync bool) error {
 	tmp := path + tempSuffix
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
@@ -82,8 +102,10 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := writeAll(f, data); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "write %s | 写入 %s 失败", tmp, tmp)
 	}
-	if err := f.Sync(); err != nil {
-		return errs.WrapDetail(err, ErrStorage, "sync %s | 同步 %s 失败", tmp, tmp)
+	if sync {
+		if err := f.Sync(); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "sync %s | 同步 %s 失败", tmp, tmp)
+		}
 	}
 	if err := f.Close(); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "close %s | 关闭 %s 失败", tmp, tmp)
@@ -91,8 +113,10 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "rename %s to %s | 把 %s 重命名为 %s 失败", tmp, path, tmp, path)
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
-		return errs.WrapDetail(err, ErrStorage, "sync directory of %s | 同步 %s 所在目录失败", path, path)
+	if sync {
+		if err := syncDir(filepath.Dir(path)); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "sync directory of %s | 同步 %s 所在目录失败", path, path)
+		}
 	}
 	ok = true
 	return nil

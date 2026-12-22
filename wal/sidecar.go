@@ -65,7 +65,12 @@ const (
 	idxOffCommitSeq    = 112
 )
 
-// sidecar is the decoded .idx file. | sidecar 是解码后的 .idx 文件。
+// sidecar is the decoded .idx file. A checkpoint sidecar (checkpoint=true)
+// carries only the sparse index and dense offsets: its Key index is omitted so a
+// checkpoint never copies the writer's whole map, and readers rebuild it from the
+// segment when needed. | sidecar 是解码后的 .idx 文件。检查点侧车（checkpoint=true）
+// 只携带稀疏索引与稠密偏移：省略 Key 索引，使检查点永不复制写入方的整个映射，读取
+// 方需要时从分段重建。
 type sidecar struct {
 	keyIndex         map[string][]uint64
 	sparse           []sparseEntry
