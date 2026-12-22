@@ -15,7 +15,7 @@ import (
 // 元数据文件，损坏或恶意超大文件无法在格式校验前触发数 GB 分配。打开错误原样返回
 // 以支持 os.IsNotExist；超大文件返回 ErrCorrupt。
 func readFileLimited(path string, max int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openMetadataRead(path)
 	if err != nil {
 		return nil, err
 	}
@@ -24,16 +24,19 @@ func readFileLimited(path string, max int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !info.Mode().IsRegular() {
+		return nil, errs.Detail(ErrCorrupt, "%s is not a regular file | %s 不是普通文件", path, path)
+	}
 	if info.Size() > max {
 		return nil, errs.Detail(ErrCorrupt, "%s is %d bytes, limit %d | %s 为 %d 字节，超过上限 %d",
 			path, info.Size(), max, path, info.Size(), max)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, max+1))
-	if err != nil {
+	// Allocate the exact file length instead of letting io.ReadAll grow a buffer.
+	// Metadata files are at most a few MiB and their size is already checked. |
+	// 按文件精确长度分配，避免 io.ReadAll 反复扩容。元数据文件至多数 MiB，且大小已校验。
+	data := make([]byte, info.Size())
+	if _, err := io.ReadFull(f, data); err != nil {
 		return nil, err
-	}
-	if int64(len(data)) > max {
-		return nil, errs.Detail(ErrCorrupt, "%s exceeds %d bytes | %s 超过 %d 字节", path, max, path, max)
 	}
 	return data, nil
 }
@@ -87,11 +90,18 @@ func writeFileAtomicNoSync(path string, data []byte, mode os.FileMode) error {
 // writeFileAtomicMode implements both atomic-write variants. | writeFileAtomicMode
 // 实现两种原子写变体。
 func writeFileAtomicMode(path string, data []byte, mode os.FileMode, sync bool) error {
-	tmp := path + tempSuffix
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	// A random, exclusively created temporary name prevents a pre-planted
+	// symlink such as META.tmp from redirecting the write outside the WAL
+	// directory. O_EXCL also guarantees that an existing file is never
+	// truncated, and the regular-file check rejects devices and FIFOs. |
+	// 随机且独占创建的临时名阻止预置的符号链接（如 META.tmp）把写入重定向到 WAL
+	// 目录之外。O_EXCL 同时保证绝不截断既有文件，regular-file 检查拒绝设备与 FIFO。
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return errs.WrapDetail(err, ErrStorage, "create %s | 创建 %s 失败", tmp, tmp)
+		return errs.WrapDetail(err, ErrStorage, "create temporary file for %s | 为 %s 创建临时文件失败", path, path)
 	}
+	tmp := f.Name()
 	ok := false
 	defer func() {
 		_ = f.Close()
@@ -99,6 +109,17 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode, sync bool) 
 			_ = os.Remove(tmp)
 		}
 	}()
+	if info, statErr := f.Stat(); statErr != nil || !info.Mode().IsRegular() {
+		if statErr == nil {
+			statErr = errs.Detail(ErrStorage, "temporary path is not a regular file | 临时路径不是普通文件")
+		}
+		return errs.WrapDetail(statErr, ErrStorage, "stat temporary file for %s | 检查 %s 的临时文件失败", path, path)
+	}
+	if mode != 0 {
+		if err := f.Chmod(mode); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "chmod temporary file for %s | 设置 %s 临时文件权限失败", path, path)
+		}
+	}
 	if err := writeAll(f, data); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "write %s | 写入 %s 失败", tmp, tmp)
 	}
@@ -114,7 +135,7 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode, sync bool) 
 		return errs.WrapDetail(err, ErrStorage, "rename %s to %s | 把 %s 重命名为 %s 失败", tmp, path, tmp, path)
 	}
 	if sync {
-		if err := syncDir(filepath.Dir(path)); err != nil {
+		if err := syncDir(dir); err != nil {
 			return errs.WrapDetail(err, ErrStorage, "sync directory of %s | 同步 %s 所在目录失败", path, path)
 		}
 	}

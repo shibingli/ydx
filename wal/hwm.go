@@ -100,19 +100,22 @@ func decodeHWMState(slot []byte, mac *metadataMAC) (hwmState, bool, bool, error)
 	if string(slot[0:8]) != hwmMagic {
 		return st, false, false, nil
 	}
-	version := binary.LittleEndian.Uint16(slot[8:])
-	if version != hwmVersion {
-		return st, false, false, errs.Detail(ErrUnsupported, "durable high-water version %[1]d | 持久高水位版本 %[1]d", version)
-	}
-	if binary.LittleEndian.Uint32(slot[12:]) != hwmHeaderSize {
+	if got, want := binary.LittleEndian.Uint32(slot[hwmCRCOffset:]), checksum(slot[:hwmCRCOffset]); got != want {
 		return st, false, false, nil
 	}
-	if got, want := binary.LittleEndian.Uint32(slot[hwmCRCOffset:]), checksum(slot[:hwmCRCOffset]); got != want {
+	version := binary.LittleEndian.Uint16(slot[8:])
+	if version > hwmVersion {
+		return st, false, false, errs.Detail(ErrUnsupported, "durable high-water version %[1]d is newer than %[2]d | 持久高水位版本 %[1]d 高于 %[2]d",
+			version, hwmVersion)
+	}
+	if version != hwmVersion || binary.LittleEndian.Uint32(slot[12:]) != hwmHeaderSize {
+		// CRC-valid but not this layout: a torn or reused slot, not a future one. |
+		// CRC 有效但不是本布局：撕裂或复用的槽，而非未来版本。
 		return st, false, false, nil
 	}
 	flags := binary.LittleEndian.Uint16(slot[10:])
 	if flags&^(hwmFlagMAC) != 0 {
-		return st, false, false, errs.Detail(ErrUnsupported, "unknown durable high-water flags 0x%[1]04x | 未知持久高水位 flags 0x%[1]04x", flags)
+		return st, false, false, errs.Detail(ErrUnsupported, "unknown durable high-water flags 0x%04x | 未知持久高水位 flags 0x%04x", flags, flags)
 	}
 	hasMAC := flags&hwmFlagMAC != 0
 	if hasMAC {
@@ -204,7 +207,7 @@ func openHWMStore(path string, mode os.FileMode, mac *metadataMAC) (*hwmStore, e
 	// attempt, never a legitimate write. | 比已认证槽更新的未认证槽是降级尝试，
 	// 绝不是合法写入。
 	if anyMAC && !s.hasMAC {
-		return nil, errs.Detail(ErrCorrupt, "durable high-water generation %[1]d is newer than an authenticated slot but lacks a MAC | 持久高水位代次 %[1]d 比已认证槽更新却缺少 MAC",
+		return nil, errs.Detail(ErrAuth, "durable high-water generation %[1]d is newer than an authenticated slot but lacks a MAC | 持久高水位代次 %[1]d 比已认证槽更新却缺少 MAC",
 			s.state.generation)
 	}
 	return s, nil
@@ -282,6 +285,48 @@ func (s *hwmStore) write(st hwmState, activeKeyID uint32) error {
 	return nil
 }
 
+// rewrite writes both TAIL slots with one generation and one synchronized key,
+// so a metadata-key rotation leaves no slot signed by a retired key. |
+// rewrite 用同一代次与同一签名密钥写两个 TAIL 槽，使元数据密钥轮换后不留下由退役
+// 密钥签名的槽。
+func (s *hwmStore) rewrite(st hwmState, activeKeyID uint32) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f == nil {
+		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_RDWR, s.mode)
+		if err != nil {
+			return errs.WrapDetail(err, ErrStorage, "open durable high water for rewrite | 打开持久高水位重写失败")
+		}
+		s.f = f
+	}
+	if s.has && st.generation <= s.state.generation {
+		st.generation = s.state.generation + 1
+	}
+	if st.generation == 0 {
+		st.generation = 1
+	}
+	var slot [hwmSlotSize]byte
+	if err := encodeHWMState(slot[:], st, s.mac, activeKeyID); err != nil {
+		return err
+	}
+	if err := s.f.Truncate(hwmFileSize); err != nil {
+		return errs.WrapDetail(err, ErrStorage, "size durable high water | 调整持久高水位大小失败")
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := s.f.WriteAt(slot[:], int64(i*hwmSlotSize)); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "write durable high water | 写入持久高水位失败")
+		}
+	}
+	if err := syncMetaFile(s.f); err != nil {
+		return errs.WrapDetail(err, ErrStorage, "sync durable high water | 同步持久高水位失败")
+	}
+	s.slot = 1
+	s.state = st
+	s.has = true
+	s.hasMAC = s.mac != nil && s.mac.enabled
+	return nil
+}
+
 // close releases the TAIL handle. | close 释放 TAIL 句柄。
 func (s *hwmStore) close() error {
 	if s == nil {
@@ -303,19 +348,39 @@ func (s *hwmStore) close() error {
 // opens. | initDurableHighWater 用恢复状态校验 TAIL。它在恢复末尾运行，此时
 // WAL ID、LSN 区间与提交序号已知。回滚绝不复用 LSN：Open 失败，只读打开同样失败。
 func (w *WAL) initDurableHighWater(stateFlags uint16, metaValid bool) error {
-	w.hwmEnabled = w.opts.durableHighWater || stateFlags&metaFlagDurableHWM != 0
-	if !w.hwmEnabled {
-		return nil
-	}
+	metaEnabled := w.opts.durableHighWater || stateFlags&metaFlagDurableHWM != 0
 	mode := w.opts.fileMode
 	if w.opts.readOnly {
 		mode = 0
 	}
 	st, err := openHWMStore(hwmPath(w.dir), mode, w.metaMAC)
 	if err != nil {
+		if !metaEnabled {
+			// A stray or damaged TAIL in a directory that never enabled the
+			// feature must not brick Open; ignore it and leave rollback detection
+			// off. | 从未启用该特性的目录中的孤立或损坏 TAIL 不能让 Open 失败；忽略
+			// 它并保持回滚检测关闭。
+			w.queueRecoveryReport(err)
+			return nil
+		}
 		return err
 	}
 	w.hwm = st
+	if !metaEnabled {
+		// A structurally valid TAIL whose walID matches the recovered WAL proves
+		// the directory once had the feature enabled. Losing META, the anchor,
+		// and MANIFEST must not silently turn rollback detection off. |
+		// 结构有效且 walID 与恢复 WAL 匹配的 TAIL 证明目录曾启用该特性。丢失 META、
+		// 锚点与 MANIFEST 不得静默关闭回滚检测。
+		if !st.has || st.state.walID != w.walID {
+			return nil
+		}
+		w.hwmEnabled = true
+		w.queueRecoveryReport(errs.Detail(ErrCorrupt,
+			"durable high water survived metadata loss; keeping rollback detection enabled | 持久高水位在元数据丢失后仍存在；保持回滚检测启用"))
+	} else {
+		w.hwmEnabled = true
+	}
 	w.hwmReady = true
 	if !st.has {
 		if stateFlags&metaFlagDurableHWM != 0 {
@@ -334,18 +399,27 @@ func (w *WAL) initDurableHighWater(stateFlags uint16, metaValid bool) error {
 		return nil
 	}
 	if st.state.walID != w.walID {
-		// A reused empty directory may carry a stale TAIL from an earlier WAL.
-		// Anything else is a copy from another WAL and must not be trusted. |
-		// 复用的空目录可能带有更早 WAL 的陈旧 TAIL；其余情况属于其它 WAL 的副本，
-		// 绝不能信任。
+		// A stale TAIL on a truly reused empty directory is indistinguishable
+		// from an attack or an accidental cleanup that deleted every data file,
+		// META copy, anchor, and MANIFEST while leaving the witness behind.
+		// Reusing LSN 1 after a durable nextLSN would silently break downstream
+		// cursors, so fail closed unless the caller explicitly resets it. |
+		// 真正复用的空目录上的陈旧 TAIL，与删除全部数据文件、META 副本、锚点和
+		// MANIFEST 却留下见证的攻击或误清理无法区分。在持久 nextLSN 之后复用 LSN 1
+		// 会静默破坏下游游标，因此默认失败关闭，除非调用方显式重置。
 		empty := w.firstLSN == 1 && w.nextLSN == 1 && w.commitSeq == 0 && len(w.segments) == 0
-		if empty && !metaValid {
+		if empty && !metaValid && w.opts.resetStaleHighWater {
 			w.queueRecoveryReport(errs.Detail(ErrCorrupt,
-				"discarding a stale high-water file from another WAL on an empty directory | 在空目录上丢弃来自其它 WAL 的陈旧高水位文件"))
+				"discarding a stale high-water file from another WAL on an empty directory (WithResetStaleHighWater) | 在空目录上丢弃来自其它 WAL 的陈旧高水位文件（WithResetStaleHighWater）"))
 			st.has = false
 			st.state = hwmState{}
 			st.hasMAC = false
 			return nil
+		}
+		if empty && !metaValid {
+			return errs.Detail(ErrLSNRollback,
+				"durable high water records nextLSN %[1]d commitSeq %[2]d but every data and metadata file is missing; refusing to reuse LSNs (use WithResetStaleHighWater only to recycle an empty directory) | 持久高水位记录 nextLSN %[1]d commitSeq %[2]d，但全部数据与元数据文件缺失；拒绝复用 LSN（仅在回收空目录时使用 WithResetStaleHighWater）",
+				st.state.nextLSN, st.state.commitSeq)
 		}
 		return errs.Detail(ErrCorrupt, "durable high water belongs to another WAL | 持久高水位属于另一个 WAL")
 	}

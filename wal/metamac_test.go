@@ -171,7 +171,10 @@ func TestMetadataMACUpgradesLegacyMeta(t *testing.T) {
 	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != metaVersion {
 		t.Fatalf("legacy META version = %d, want %d", got, metaVersion)
 	}
-	w2, err := Open(dir, WithMetadataKey(key))
+	if _, err := Open(dir, WithMetadataKey(key)); !errors.Is(err, ErrAuth) {
+		t.Fatalf("legacy upgrade without opt-in err = %v, want ErrAuth", err)
+	}
+	w2, err := Open(dir, WithMetadataKey(key), WithAllowUnauthenticatedMetadata(true))
 	if err != nil {
 		t.Fatalf("upgrade open: %v", err)
 	}
@@ -475,7 +478,8 @@ func TestMetadataMACFormatCompatibility(t *testing.T) {
 }
 
 // TestMetadataMACLegacyBackupReadable verifies that a v1 CRC-only snapshot is
-// still readable without a key. | 验证 v1 仅 CRC 快照在没有密钥时仍可读。
+// readable only without a key; supplying a key demands authentication. |
+// 验证 v1 仅 CRC 快照只能在没有密钥时读取；提供密钥即要求认证。
 func TestMetadataMACLegacyBackupReadable(t *testing.T) {
 	data, err := EncodeBackupSet(backupSetCodecBaseForTest())
 	if err != nil {
@@ -487,7 +491,7 @@ func TestMetadataMACLegacyBackupReadable(t *testing.T) {
 	if _, err := DecodeBackupSet(data); err != nil {
 		t.Fatalf("DecodeBackupSet legacy: %v", err)
 	}
-	if _, err := DecodeBackupSetWithMetadataKey(data, metadataTestKey(0x22)); err != nil {
-		t.Fatalf("legacy snapshot with key: %v", err)
+	if _, err := DecodeBackupSetWithMetadataKey(data, metadataTestKey(0x22)); !errors.Is(err, ErrAuth) {
+		t.Fatalf("legacy snapshot with key err = %v, want ErrAuth", err)
 	}
 }

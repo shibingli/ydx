@@ -20,11 +20,18 @@ const (
 	// CRC. Readers that predate it return ErrUnsupported. | backupSnapshotVersionMAC
 	// 在 CRC 之后追加截断的 HMAC-SHA256 标签；早于它的读者返回 ErrUnsupported。
 	backupSnapshotVersionMAC = uint16(2)
-	backupSnapshotHeaderSize = uint32(104)
-	backupSegmentEntrySize   = 80
-	backupGapEntrySize       = 16
-	backupSnapshotTrailer    = 4
-	backupSnapshotMACSize    = metadataMACSize
+	// backupSnapshotVersionHWM and backupSnapshotVersionHWMMAC add the sticky
+	// durable-high-water marker. The version bump makes older readers reject the
+	// snapshot instead of silently restoring a WAL without rollback detection. |
+	// backupSnapshotVersionHWM 与 backupSnapshotVersionHWMMAC 增加粘性持久高水位
+	// 标记。版本提升让旧读者拒绝快照，而不是静默恢复一个失去回滚检测的 WAL。
+	backupSnapshotVersionHWM    = uint16(3)
+	backupSnapshotVersionHWMMAC = uint16(4)
+	backupSnapshotHeaderSize    = uint32(104)
+	backupSegmentEntrySize      = 80
+	backupGapEntrySize          = 16
+	backupSnapshotTrailer       = 4
+	backupSnapshotMACSize       = metadataMACSize
 )
 
 // Backup snapshot header offsets. | 备份快照头字段偏移。
@@ -194,7 +201,13 @@ func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
 	mac := len(macKey) > 0
 	trailer := backupSnapshotTrailer
 	version := backupSnapshotVersion
-	if mac {
+	switch {
+	case set.DurableHighWater && mac:
+		trailer += backupSnapshotMACSize
+		version = backupSnapshotVersionHWMMAC
+	case set.DurableHighWater:
+		version = backupSnapshotVersionHWM
+	case mac:
 		trailer += backupSnapshotMACSize
 		version = backupSnapshotVersionMAC
 	}
@@ -210,6 +223,9 @@ func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
 	if set.Serializable {
 		flags |= metaFlagSerializable
 		flags |= (uint16(set.HashAlgorithm) & metaFlagHashMask) << metaFlagHashShift
+	}
+	if set.DurableHighWater {
+		flags |= metaFlagDurableHWM
 	}
 	binary.LittleEndian.PutUint16(buf[bsOffFlags:], flags)
 	binary.LittleEndian.PutUint32(buf[bsOffHeaderSize:], backupSnapshotHeaderSize)
@@ -286,9 +302,16 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 	version := binary.LittleEndian.Uint16(data[bsOffVersion:])
 	trailer := backupSnapshotTrailer
 	authenticated := false
+	durableHWM := false
 	switch version {
 	case backupSnapshotVersion:
 	case backupSnapshotVersionMAC:
+		authenticated = true
+		trailer += backupSnapshotMACSize
+	case backupSnapshotVersionHWM:
+		durableHWM = true
+	case backupSnapshotVersionHWMMAC:
+		durableHWM = true
 		authenticated = true
 		trailer += backupSnapshotMACSize
 	default:
@@ -313,6 +336,16 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 		if !backupMACVerify(keys, data[:tagStart], data[tagStart:]) {
 			return BackupSet{}, errs.Detail(ErrAuth, "backup snapshot authentication tag mismatch | 备份快照认证标签不匹配")
 		}
+	} else if len(keys) > 0 {
+		// A caller that supplied a metadata key asked for authentication. A
+		// CRC-only v1 snapshot is forgeable by anyone with write access to the
+		// backup store, so accepting it would silently defeat the key. Use
+		// DecodeBackupSet / RestoreDir explicitly for unauthenticated legacy
+		// restores. | 提供元数据密钥的调用方要求认证。仅 CRC 的 v1 快照可被任何有备份
+		// 存储写权限的人伪造，接受它会静默使密钥失效。需要未认证旧式恢复时请显式使用
+		// DecodeBackupSet / RestoreDir。
+		return BackupSet{}, errs.Detail(ErrAuth,
+			"backup snapshot is not authenticated but a metadata key was supplied | 备份快照未认证但调用方提供了元数据密钥")
 	}
 	segCount := int(binary.LittleEndian.Uint32(data[bsOffSegmentCount:]))
 	gapCount := int(binary.LittleEndian.Uint32(data[bsOffGapCount:]))
@@ -328,20 +361,25 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 	}
 	flags := binary.LittleEndian.Uint16(data[bsOffFlags:])
 	if flags&^metaKnownFlags != 0 {
-		return BackupSet{}, errs.Detail(ErrUnsupported, "unknown backup snapshot flags 0x%[1]04x | 未知备份快照 flags 0x%[1]04x", flags)
+		return BackupSet{}, errs.Detail(ErrUnsupported, "unknown backup snapshot flags 0x%04x | 未知备份快照 flags 0x%04x", flags, flags)
 	}
 	set := BackupSet{
-		CreatedNano:   int64(binary.LittleEndian.Uint64(data[bsOffCreatedNano:])),
-		FirstLSN:      binary.LittleEndian.Uint64(data[bsOffFirstLSN:]),
-		LastLSN:       binary.LittleEndian.Uint64(data[bsOffLastLSN:]),
-		NextLSN:       binary.LittleEndian.Uint64(data[bsOffNextLSN:]),
-		NextSeq:       binary.LittleEndian.Uint64(data[bsOffNextSeq:]),
-		CommitSeq:     binary.LittleEndian.Uint64(data[bsOffCommitSeq:]),
-		Encrypted:     flags&metaFlagEncrypted != 0,
-		Serializable:  flags&metaFlagSerializable != 0,
-		HashAlgorithm: HashAlgorithm((flags >> metaFlagHashShift) & metaFlagHashMask),
-		ActiveKeyID:   binary.LittleEndian.Uint32(data[bsOffActiveKeyID:]),
-		ActiveKeyKCV:  binary.LittleEndian.Uint64(data[bsOffActiveKCV:]),
+		CreatedNano:      int64(binary.LittleEndian.Uint64(data[bsOffCreatedNano:])),
+		FirstLSN:         binary.LittleEndian.Uint64(data[bsOffFirstLSN:]),
+		LastLSN:          binary.LittleEndian.Uint64(data[bsOffLastLSN:]),
+		NextLSN:          binary.LittleEndian.Uint64(data[bsOffNextLSN:]),
+		NextSeq:          binary.LittleEndian.Uint64(data[bsOffNextSeq:]),
+		CommitSeq:        binary.LittleEndian.Uint64(data[bsOffCommitSeq:]),
+		Encrypted:        flags&metaFlagEncrypted != 0,
+		Serializable:     flags&metaFlagSerializable != 0,
+		DurableHighWater: durableHWM,
+		HashAlgorithm:    HashAlgorithm((flags >> metaFlagHashShift) & metaFlagHashMask),
+		ActiveKeyID:      binary.LittleEndian.Uint32(data[bsOffActiveKeyID:]),
+		ActiveKeyKCV:     binary.LittleEndian.Uint64(data[bsOffActiveKCV:]),
+	}
+	if (flags&metaFlagDurableHWM != 0) != durableHWM {
+		return BackupSet{}, errs.Detail(ErrCorrupt,
+			"backup snapshot HWM flag and version disagree | 备份快照高水位标志与版本不一致")
 	}
 	copy(set.WalID[:], data[bsOffWalID:])
 	off := int(backupSnapshotHeaderSize)
@@ -410,7 +448,8 @@ func (w *WAL) captureBackupSet() *BackupSet {
 	set := &BackupSet{
 		WalID: w.walID, CreatedNano: w.createdNano, FirstLSN: w.firstLSN,
 		Encrypted: w.encrypted, Serializable: w.serializableDurable,
-		HashAlgorithm: hash, ActiveKeyID: w.activeKeyID, ActiveKeyKCV: w.activeKCV,
+		DurableHighWater: w.hwmEnabled,
+		HashAlgorithm:    hash, ActiveKeyID: w.activeKeyID, ActiveKeyKCV: w.activeKCV,
 	}
 	if w.metaMAC != nil && w.metaMAC.enabled {
 		key, err := w.currentMetadataKey()

@@ -12,9 +12,17 @@ import (
 const (
 	defaultSegmentMaxBytes = int64(64 << 20)
 	defaultMaxRecordBytes  = 16 << 20
-	defaultQueueSize       = 4096
-	defaultMaxBatchRecords = 512
-	defaultMaxBatchBytes   = 4 << 20
+	// defaultMaxSegmentReadBytes bounds recovery and read-side scans of one
+	// segment file. The write path never needs more than SegmentMaxBytes plus one
+	// maximum record, so a much larger file can only be a corrupt, sparse, or
+	// hostile directory entry that would otherwise force an unbounded scan. |
+	// defaultMaxSegmentReadBytes 限制恢复与读取时对单个分段文件的扫描。写入路径
+	// 最多只需 SegmentMaxBytes 加一条最大记录，远超该值的文件只能是损坏、稀疏或
+	// 恶意的目录项，否则会强制无界扫描。
+	defaultMaxSegmentReadBytes = int64(1 << 30)
+	defaultQueueSize           = 4096
+	defaultMaxBatchRecords     = 512
+	defaultMaxBatchBytes       = 4 << 20
 	// A single AppendBatch request buffers its own arena before the writer can
 	// group it. Bound that request independently of the grouping limits so a
 	// caller handing over a network-sized batch cannot allocate unbounded memory. |
@@ -60,74 +68,77 @@ const (
 
 // options is the normalized, private Open configuration. | options 是归一化后的私有 Open 配置。
 type options struct {
-	backup                 Backup
-	indexer                Indexer
-	ioEngine               IOEngine
-	keyRing                *KeyRing
-	errorHandler           func(error)
-	compression            Compression
-	syncPolicy             SyncPolicy
-	dedup                  DedupOptions
-	idempotency            IdempotencyOptions
-	retention              Retention
-	metadataKey            []byte
-	segmentMaxBytes        int64
-	segmentMaxAge          time.Duration
-	segmentMaxRecords      uint64
-	maxRecordBytes         int
-	queueSize              int
-	maxBatchRecords        int
-	maxBatchBytes          int
-	appendBatchMaxRecords  int
-	appendBatchMaxBytes    int64
-	maxWritevParts         int
-	writeBufferBytes       int
-	sizePolicy             SizePolicy
-	indexIntervalBytes     int
-	checkpointBytes        int64
-	indexCacheBytes        int64
-	readFDCacheSize        int
-	manifestShardRecords   int
-	manifestCompactRatio   float64
-	manifestGapProbeMax    int
-	streamChunkSize        int
-	txnMaxBytes            int64
-	txnMaxRecords          uint64
-	txnConflictWindow      uint64
-	txnMaxKeys             int
-	txnConflictMaxEntries  int
-	txnConflictScanBytes   int64
-	keyIndexMaxEntries     int
-	keyIndexMaxKeyBytes    int
-	backupWorkers          int
-	backupMaxPending       int
-	backupVerifyTimeout    time.Duration
-	backupVerifyCacheTTL   time.Duration
-	retentionVerifyTimeout time.Duration
-	fileMode               os.FileMode
-	dirMode                os.FileMode
-	fastPath               FastPathOptions
-	manifestEnabled        bool
-	defaultIsolation       IsolationLevel
-	serializableDurability bool
-	keyIndex               bool
-	plaintextKeyIndex      bool
-	allowPlaintext         bool
-	skipKeyCheck           bool
-	hashAlgorithm          HashAlgorithm
-	hashAlgorithmSet       bool
-	dedupEnabled           bool
-	idempotencyEnabled     bool
-	retentionEnabled       bool
-	monotonicTimestamps    bool
-	macFullFsync           bool
-	syncOnRotate           bool
-	readOnly               bool
-	noLock                 bool
-	allowLSNGaps           bool
-	autoRepair             bool
-	metadataMAC            bool
-	durableHighWater       bool
+	backup                       Backup
+	indexer                      Indexer
+	ioEngine                     IOEngine
+	keyRing                      *KeyRing
+	errorHandler                 func(error)
+	compression                  Compression
+	syncPolicy                   SyncPolicy
+	dedup                        DedupOptions
+	idempotency                  IdempotencyOptions
+	retention                    Retention
+	metadataKey                  []byte
+	segmentMaxBytes              int64
+	segmentMaxAge                time.Duration
+	segmentMaxRecords            uint64
+	maxRecordBytes               int
+	maxSegmentReadBytes          int64
+	queueSize                    int
+	maxBatchRecords              int
+	maxBatchBytes                int
+	appendBatchMaxRecords        int
+	appendBatchMaxBytes          int64
+	maxWritevParts               int
+	writeBufferBytes             int
+	sizePolicy                   SizePolicy
+	indexIntervalBytes           int
+	checkpointBytes              int64
+	indexCacheBytes              int64
+	readFDCacheSize              int
+	manifestShardRecords         int
+	manifestCompactRatio         float64
+	manifestGapProbeMax          int
+	streamChunkSize              int
+	txnMaxBytes                  int64
+	txnMaxRecords                uint64
+	txnConflictWindow            uint64
+	txnMaxKeys                   int
+	txnConflictMaxEntries        int
+	txnConflictScanBytes         int64
+	keyIndexMaxEntries           int
+	keyIndexMaxKeyBytes          int
+	backupWorkers                int
+	backupMaxPending             int
+	backupVerifyTimeout          time.Duration
+	backupVerifyCacheTTL         time.Duration
+	retentionVerifyTimeout       time.Duration
+	fileMode                     os.FileMode
+	dirMode                      os.FileMode
+	fastPath                     FastPathOptions
+	manifestEnabled              bool
+	defaultIsolation             IsolationLevel
+	serializableDurability       bool
+	keyIndex                     bool
+	plaintextKeyIndex            bool
+	allowPlaintext               bool
+	skipKeyCheck                 bool
+	hashAlgorithm                HashAlgorithm
+	hashAlgorithmSet             bool
+	dedupEnabled                 bool
+	idempotencyEnabled           bool
+	retentionEnabled             bool
+	monotonicTimestamps          bool
+	macFullFsync                 bool
+	syncOnRotate                 bool
+	readOnly                     bool
+	noLock                       bool
+	allowLSNGaps                 bool
+	autoRepair                   bool
+	metadataMAC                  bool
+	durableHighWater             bool
+	allowUnauthenticatedMetadata bool
+	resetStaleHighWater          bool
 }
 
 // Option customizes Open. | Option 定制 Open 行为。
@@ -507,6 +518,46 @@ func WithDurableHighWater(enabled bool) Option {
 	return func(o *options) { o.durableHighWater = enabled }
 }
 
+// WithAllowUnauthenticatedMetadata permits opening a non-empty WAL that has no
+// authenticated metadata witness while a metadata key is configured. It exists
+// only for a one-time upgrade of directories written before WithMetadataKey or
+// WithMetadataMAC was introduced; the Open rewrites META, the anchor, and TAIL
+// with v3/v2 authentication. Leaving it off fails closed with ErrAuth, because
+// otherwise replacing every META slot with a self-consistent CRC-only v2 slot
+// would let an attacker rewrite firstLSN and trigger recovery-time segment
+// deletion. | WithAllowUnauthenticatedMetadata 允许在配置元数据密钥时打开没有
+// 已认证元数据见证的非空 WAL。它仅用于一次性升级启用 WithMetadataKey 或
+// WithMetadataMAC 之前写入的目录；打开后会用 v3/v2 认证重写 META、锚点与 TAIL。
+// 默认关闭并以 ErrAuth 失败关闭，否则攻击者可用自洽的仅 CRC v2 槽替换全部 META，
+// 改写 firstLSN 并触发恢复期删段。
+func WithAllowUnauthenticatedMetadata(enabled bool) Option {
+	return func(o *options) { o.allowUnauthenticatedMetadata = enabled }
+}
+
+// WithResetStaleHighWater permits discarding a structurally valid TAIL that
+// belongs to a different WAL when the recovered directory is completely empty
+// and has no valid META. Without it Open fails with ErrLSNRollback, because an
+// attacker or an accidental cleanup that deletes every data file and metadata
+// copy but leaves TAIL would otherwise restart at LSN 1 and reuse acknowledged
+// LSNs. Enable it only when deliberately recycling an old empty directory. |
+// WithResetStaleHighWater 允许在恢复目录完全为空且没有有效 META 时丢弃属于另一个
+// WAL 的结构有效 TAIL。默认返回 ErrLSNRollback，否则删除全部数据文件与元数据副本
+// 却保留 TAIL 的攻击或误清理会让 WAL 从 LSN 1 重新开始并复用已确认 LSN。仅在明确
+// 回收旧空目录时启用。
+func WithResetStaleHighWater(enabled bool) Option {
+	return func(o *options) { o.resetStaleHighWater = enabled }
+}
+
+// WithMaxSegmentReadBytes bounds recovery and read-side scans of one segment
+// file. Zero derives a limit from SegmentMaxBytes (at least 1 GiB); an explicit
+// value below SegmentMaxBytes plus one maximum record is rejected. |
+// WithMaxSegmentReadBytes 限制恢复与读取时对单个分段文件的扫描。零值由
+// SegmentMaxBytes 推导（至少 1 GiB）；显式值小于 SegmentMaxBytes 加一条最大记录
+// 时会被拒绝。
+func WithMaxSegmentReadBytes(n int64) Option {
+	return func(o *options) { o.maxSegmentReadBytes = n }
+}
+
 // WithNoLock skips the directory lock; the caller must guarantee a single
 // writer. | WithNoLock 跳过目录锁；调用方必须自行保证单写者。
 func WithNoLock(enabled bool) Option { return func(o *options) { o.noLock = enabled } }
@@ -562,6 +613,21 @@ func (o *options) normalize() error {
 	if o.maxRecordBytes < recordHeaderSizeEncrypted+aeadTagSize+1 || o.maxRecordBytes > formatHardLimit {
 		return errs.Detail(ErrInvalidOptions, "MaxRecordBytes must be in [%[1]d, %[2]d] | MaxRecordBytes 必须在 [%[1]d, %[2]d] 内",
 			recordHeaderSizeEncrypted+aeadTagSize+1, formatHardLimit)
+	}
+	if o.segmentMaxBytes > int64(1)<<60 {
+		return errs.Detail(ErrInvalidOptions, "SegmentMaxBytes %[1]d is too large | SegmentMaxBytes %[1]d 过大", o.segmentMaxBytes)
+	}
+	minRead := o.segmentMaxBytes + int64(o.maxRecordBytes) + int64(segmentHeaderSize)
+	if o.maxSegmentReadBytes == 0 {
+		o.maxSegmentReadBytes = 4 * o.segmentMaxBytes
+		if o.maxSegmentReadBytes < defaultMaxSegmentReadBytes {
+			o.maxSegmentReadBytes = defaultMaxSegmentReadBytes
+		}
+	}
+	if o.maxSegmentReadBytes < minRead {
+		return errs.Detail(ErrInvalidOptions,
+			"MaxSegmentReadBytes %[1]d is below SegmentMaxBytes plus one record (%[2]d) | MaxSegmentReadBytes %[1]d 小于 SegmentMaxBytes 加一条记录（%[2]d）",
+			o.maxSegmentReadBytes, minRead)
 	}
 	if o.queueSize <= 0 {
 		o.queueSize = defaultQueueSize

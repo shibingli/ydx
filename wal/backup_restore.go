@@ -102,7 +102,7 @@ func restoreDir(ctx context.Context, backupDir, walDir string, metadataKeys [][]
 			return err
 		}
 	}
-	if err := writeRestoredMetadata(tmp, set); err != nil {
+	if err := writeRestoredMetadata(tmp, set, metadataKeys); err != nil {
 		return err
 	}
 	if err := syncDir(tmp); err != nil {
@@ -269,7 +269,18 @@ func copyBackupIndex(ctx context.Context, src, dst string, wantCRC uint32) error
 // writeRestoredMetadata writes META, META.mirror, and the recovery anchor
 // reconstructed from the backup set. | writeRestoredMetadata 根据备份集重建并
 // 写入 META、META.mirror 与恢复锚点。
-func writeRestoredMetadata(dir string, set BackupSet) error {
+func writeRestoredMetadata(dir string, set BackupSet, metadataKeys [][]byte) error {
+	var mac *metadataMAC
+	if len(metadataKeys) > 0 {
+		// Verification accepts every derived key; signing uses the first so a
+		// restored directory is immediately authenticated. |
+		// 校验接受每个派生密钥；签名使用第一个，使恢复目录立即处于已认证状态。
+		mac = &metadataMAC{
+			explicit:   append([]byte(nil), metadataKeys[0]...),
+			candidates: metadataKeys,
+			enabled:    true,
+		}
+	}
 	var flags uint16
 	if set.Encrypted {
 		flags |= metaFlagEncrypted
@@ -277,6 +288,9 @@ func writeRestoredMetadata(dir string, set BackupSet) error {
 	if set.Serializable {
 		flags |= metaFlagSerializable
 		flags |= (uint16(set.HashAlgorithm) & metaFlagHashMask) << metaFlagHashShift
+	}
+	if set.DurableHighWater {
+		flags |= metaFlagDurableHWM
 	}
 	created := set.CreatedNano
 	if created == 0 {
@@ -295,7 +309,13 @@ func writeRestoredMetadata(dir string, set BackupSet) error {
 		flags: flags,
 	}
 	var slot [metaSlotSize]byte
-	encodeMetaSlot(slot[:], st)
+	if mac != nil {
+		if err := encodeMetaSlotMAC(slot[:], st, mac); err != nil {
+			return err
+		}
+	} else {
+		encodeMetaSlot(slot[:], st)
+	}
 	buf := make([]byte, metaFileSize)
 	copy(buf[:metaSlotSize], slot[:])
 	if err := writeFileAtomic(filepath.Join(dir, metaFileName), buf, 0o600); err != nil {
@@ -317,5 +337,37 @@ func writeRestoredMetadata(dir string, set BackupSet) error {
 		commitSeq: set.CommitSeq, activeKeyID: set.ActiveKeyID, activeKeyKCV: set.ActiveKeyKCV,
 		gaps: gaps,
 	}
-	return writeAnchorFile(anchorPath(dir), anchor, 0o600)
+	if mac != nil {
+		encoded, err := encodeAnchorMAC(anchor, mac)
+		if err != nil {
+			return err
+		}
+		data := make([]byte, anchorFileSize)
+		copy(data[:anchorSlotMaxSize], encoded)
+		if err := writeFileAtomic(anchorPath(dir), data, 0o600); err != nil {
+			return err
+		}
+	} else if err := writeAnchorFile(anchorPath(dir), anchor, 0o600); err != nil {
+		return err
+	}
+	if set.DurableHighWater {
+		// Publish the witness with the restored directory so the first Open can
+		// verify it instead of treating a missing TAIL as a crash window. |
+		// 随恢复目录一起发布见证，使首次 Open 能校验它，而不是把缺失的 TAIL 当作
+		// 崩溃窗口。
+		hs := hwmState{
+			generation: 1, firstLSN: set.FirstLSN, nextLSN: set.NextLSN,
+			commitSeq: set.CommitSeq, walID: set.WalID,
+		}
+		var hbuf [hwmSlotSize]byte
+		if err := encodeHWMState(hbuf[:], hs, mac, set.ActiveKeyID); err != nil {
+			return err
+		}
+		data := make([]byte, hwmFileSize)
+		copy(data[:hwmSlotSize], hbuf[:])
+		if err := writeFileAtomic(hwmPath(dir), data, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
 }

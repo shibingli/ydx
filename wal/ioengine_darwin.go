@@ -70,8 +70,13 @@ func syncDataFile(f *os.File, fullFsync bool) error {
 	return unix.Fsync(int(f.Fd()))
 }
 
-// syncMetaFile synchronizes file data and metadata. | syncMetaFile 同步文件数据与元数据。
-func syncMetaFile(f *os.File) error { return f.Sync() }
+// syncMetaFile synchronizes file data and metadata with F_FULLFSYNC. Metadata
+// (META, the anchor, TAIL, MANIFEST) carries durability evidence, so a plain
+// fsync that may leave it in the drive cache would let data survive while its
+// witness is lost. | syncMetaFile 使用 F_FULLFSYNC 同步文件数据与元数据。元数据
+// （META、锚点、TAIL、MANIFEST）承载持久性证据，普通 fsync 若把其留在盘缓存，会
+// 出现数据存活而见证丢失。
+func syncMetaFile(f *os.File) error { return syncDataFile(f, true) }
 
 // preallocateFile is not supported on Darwin. | preallocateFile 在 Darwin 上不支持。
 func preallocateFile(*os.File, int64, int64) error { return nil }

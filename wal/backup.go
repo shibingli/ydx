@@ -999,9 +999,15 @@ func segmentFileCRC(ctx context.Context, path string) (uint32, error) {
 // copyBackupFile copies src to dst atomically, preferring reflink. | copyBackupFile
 // 原子复制 src 到 dst，优先使用 reflink。
 func copyBackupFile(ctx context.Context, dst string, src io.Reader) error {
-	tmp := dst + tempSuffix
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	dir := filepath.Dir(dst)
+	f, err := os.CreateTemp(dir, filepath.Base(dst)+".tmp-*")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	ok := false

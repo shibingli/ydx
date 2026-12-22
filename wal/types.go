@@ -290,20 +290,26 @@ type BackupGap struct {
 // 可完整恢复的备份快照：包含重建 META、MANIFEST 与恢复锚点所需的元数据，以及
 // 覆盖 [FirstLSN,LastLSN] 的封段清单。
 type BackupSet struct {
-	Segments      []SegmentMeta
-	Gaps          []BackupGap
-	CreatedNano   int64
-	FirstLSN      uint64
-	LastLSN       uint64
-	NextLSN       uint64
-	NextSeq       uint64
-	CommitSeq     uint64
-	ActiveKeyKCV  uint64
-	ActiveKeyID   uint32
-	WalID         [16]byte
-	Encrypted     bool
-	Serializable  bool
-	HashAlgorithm HashAlgorithm
+	Segments     []SegmentMeta
+	Gaps         []BackupGap
+	CreatedNano  int64
+	FirstLSN     uint64
+	LastLSN      uint64
+	NextLSN      uint64
+	NextSeq      uint64
+	CommitSeq    uint64
+	ActiveKeyKCV uint64
+	ActiveKeyID  uint32
+	WalID        [16]byte
+	Encrypted    bool
+	Serializable bool
+	// DurableHighWater records that the source WAL maintained the TAIL
+	// high-water witness. Restore writes the sticky META flag and a matching
+	// TAIL so rollback detection survives the backup/restore boundary. |
+	// DurableHighWater 记录源 WAL 维护 TAIL 高水位见证。恢复时写入粘性 META 位与
+	// 匹配的 TAIL，使回滚检测跨越备份/恢复边界。
+	DurableHighWater bool
+	HashAlgorithm    HashAlgorithm
 
 	// macKey is the metadata authentication key captured by the owning WAL. It
 	// is intentionally unexported: EncodeBackupSet writes a v2 snapshot when it

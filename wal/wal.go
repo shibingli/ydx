@@ -365,6 +365,15 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 				return nil, err
 			}
 		}
+		// Establish the TAIL baseline before META records the sticky flag. If
+		// this fails, Open aborts without publishing a flag that a later Open
+		// would interpret as a missing witness (the first-enable crash window). |
+		// 在 META 记录粘性位之前建立 TAIL 基线。若失败，Open 中止且不发布该标志，
+		// 避免后续 Open 把“首次启用”的崩溃窗口误判为见证缺失。
+		if err := w.persistDurableHWM(); err != nil {
+			w.abortOpen()
+			return nil, err
+		}
 		w.relaxNoSyncMetaBaseline()
 		if err := w.persistMetaIfChanged(); err != nil {
 			w.abortOpen()
@@ -382,15 +391,6 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		// 前启动；其它 worker 在第一次准入时惰性启动。
 		if o.backup != nil {
 			w.startWorkers()
-		}
-		// Establish or advance the TAIL baseline after the recovered META and
-		// anchor are durable. A clean open with no writes still records the
-		// recovered high water so later truncation is detectable. | 在恢复的 META
-		// 与锚点持久化后建立或推进 TAIL 基线。无写入的干净打开同样记录恢复高水位，
-		// 使之后的截断可被检测。
-		if err := w.persistDurableHWM(); err != nil {
-			w.abortOpen()
-			return nil, err
 		}
 	}
 	w.flushRecoveryReports()
@@ -597,6 +597,12 @@ func (w *WAL) publishSnapshot(commit, last uint64) {
 	w.snapVersion.Store(v + 2)
 	if w.hwmReady && !w.opts.readOnly && w.opts.syncPolicy.Mode == SyncModeAlways && !w.pendingSync {
 		if err := w.persistDurableHWM(); err != nil {
+			// The data batch is already durable, so the current append still
+			// succeeds; the missing witness must still be visible immediately
+			// through ErrorHandler instead of only on the next operation. |
+			// 数据批次已持久化，因此当前追加仍成功；缺失的见证必须立即通过
+			// ErrorHandler 可见，而不是等到下一次操作。
+			w.reportAsync(err)
 			w.setPoison(err)
 			w.setWriterErr(err)
 		}
@@ -898,7 +904,7 @@ func (w *WAL) AppendAsync(rec Record) (*AppendFuture, error) {
 // 校验调用方标志与大小限制。
 func (w *WAL) validateUserRecord(rec Record, allowStream bool) error {
 	if rec.Flags&^RecordFlagsMask != 0 {
-		return errs.Detail(ErrInvalidRecord, "record flags 0x%[1]04x exceed the mask | 记录 flags 0x%[1]04x 超出掩码", rec.Flags)
+		return errs.Detail(ErrInvalidRecord, "record flags 0x%04x exceed the mask | 记录 flags 0x%04x 超出掩码", rec.Flags, rec.Flags)
 	}
 	if !allowStream && rec.Flags&(FlagStreamChunk|FlagStreamEnd) != 0 {
 		return errs.Detail(ErrInvalidRecord, "stream flags are reserved for AppendStream | 流标志仅供 AppendStream 使用")

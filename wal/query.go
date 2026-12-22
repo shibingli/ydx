@@ -72,8 +72,9 @@ func (w *WAL) readRecordView(seg *segment, f *os.File, lsn uint64, buf, scratch 
 	seg.metaMu.RLock()
 	end := seg.size
 	seg.metaMu.RUnlock()
+	window := w.randomReadWindow(seg)
 	for off < end {
-		hdr, payload, next, nscratch, err := w.decodeRecordWindow(seg, f, off, buf, scratch, header, 4096)
+		hdr, payload, next, nscratch, err := w.decodeRecordWindow(seg, f, off, buf, scratch, header, window)
 		if err != nil {
 			return Record{}, buf, scratch, err
 		}
@@ -96,6 +97,32 @@ func (w *WAL) readRecordView(seg *segment, f *os.File, lsn uint64, buf, scratch 
 		return rec, buf, scratch, nil
 	}
 	return Record{}, buf, scratch, ErrNotFound
+}
+
+// randomReadWindow picks a positional-read window from the segment's average
+// record size. A fixed 4 KiB window over-reads small records and wastes a full
+// page per random read; sizing down to 512 B–2 KiB cuts cache and copy work
+// while larger records keep the 4 KiB window. | randomReadWindow 按分段的平均记录
+// 大小选择位置读窗口。固定 4 KiB 窗口对短记录会多读并浪费一整页；缩小到
+// 512 B–2 KiB 可减少缓存与拷贝，长记录仍保留 4 KiB 窗口。
+func (w *WAL) randomReadWindow(seg *segment) int {
+	seg.metaMu.RLock()
+	size, count := seg.size, seg.recordCount
+	seg.metaMu.RUnlock()
+	if count <= 0 || size <= int64(segmentHeaderSize) {
+		return 512
+	}
+	avg := (size - int64(segmentHeaderSize)) / int64(count)
+	switch {
+	case avg <= 256:
+		return 512
+	case avg <= 1024:
+		return 1024
+	case avg <= 2048:
+		return 2048
+	default:
+		return 4096
+	}
 }
 
 // getReadBuf returns a pooled random-read buffer. | getReadBuf 返回池化的随机读缓冲。
@@ -658,7 +685,7 @@ func (w *WAL) readKeyHit(seg *segment, f *os.File, hit keyHit, buf, scratch []by
 	if hit.offset < int64(segmentHeaderSize) {
 		return w.readRecordView(seg, f, hit.lsn, buf, scratch, header)
 	}
-	hdr, payload, nbuf, nscratch, err := w.decodeRecordWindow(seg, f, hit.offset, buf, scratch, header, 4096)
+	hdr, payload, nbuf, nscratch, err := w.decodeRecordWindow(seg, f, hit.offset, buf, scratch, header, w.randomReadWindow(seg))
 	if err != nil {
 		return Record{}, nbuf, nscratch, err
 	}
@@ -890,40 +917,42 @@ func (w *WAL) ensureKeyIndex(ctx context.Context, seg *segment) (bool, func(), e
 		// 侧车写入不会与下一个取得目录锁的进程竞争。
 		w.idxWriteMu.Lock()
 		if !w.closedFlag.Load() {
-			data, idxCRC := w.buildFullSidecar(seg)
-			if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err == nil {
-				seg.metaMu.Lock()
-				seg.idxCRC = idxCRC
-				seg.missSidecar = false
-				synced := seg.syncedSeal
-				seg.metaMu.Unlock()
-				// The MANIFEST still advertises the previous sidecar checksum.
-				// Appending the rebuilt checksum keeps a later restart and every
-				// backup verification from comparing new bytes with old metadata. |
-				// MANIFEST 仍公布旧侧车校验和。追加重建后的校验和，避免后续重启与
-				// 备份校验用新字节对照旧元数据。
-				if w.manifest.enabled {
-					lastLSN, recordCount, size, minTime, maxTime, crc, _, commitSeq := seg.summarySnapshot()
-					var flags byte
-					if synced {
-						flags = manifestFlagDataSynced
+			data, idxCRC, buildErr := w.buildFullSidecar(seg)
+			if buildErr == nil {
+				if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err == nil {
+					seg.metaMu.Lock()
+					seg.idxCRC = idxCRC
+					seg.missSidecar = false
+					synced := seg.syncedSeal
+					seg.metaMu.Unlock()
+					// The MANIFEST still advertises the previous sidecar checksum.
+					// Appending the rebuilt checksum keeps a later restart and every
+					// backup verification from comparing new bytes with old metadata. |
+					// MANIFEST 仍公布旧侧车校验和。追加重建后的校验和，避免后续重启与
+					// 备份校验用新字节对照旧元数据。
+					if w.manifest.enabled {
+						lastLSN, recordCount, size, minTime, maxTime, crc, _, commitSeq := seg.summarySnapshot()
+						var flags byte
+						if synced {
+							flags = manifestFlagDataSynced
+						}
+						if err := w.manifest.append(manifestRecord{
+							kind: manifestKindCheckpoint, flags: flags, seq: seg.seq, baseLSN: seg.baseLSN,
+							lastLSN: lastLSN, segmentBytes: uint64(size), recordCount: recordCount,
+							minTime: minTime, maxTime: maxTime, segmentCRC: crc, idxCRC: idxCRC,
+							walID: w.walID, createdNano: seg.createdNano, commitSeq: commitSeq,
+						}); err != nil {
+							w.idxWriteMu.Unlock()
+							w.setPoison(err)
+							return false, release, err
+						}
 					}
-					if err := w.manifest.append(manifestRecord{
-						kind: manifestKindCheckpoint, flags: flags, seq: seg.seq, baseLSN: seg.baseLSN,
-						lastLSN: lastLSN, segmentBytes: uint64(size), recordCount: recordCount,
-						minTime: minTime, maxTime: maxTime, segmentCRC: crc, idxCRC: idxCRC,
-						walID: w.walID, createdNano: seg.createdNano, commitSeq: commitSeq,
-					}); err != nil {
-						w.idxWriteMu.Unlock()
-						w.setPoison(err)
-						return false, release, err
-					}
+					// A previous backup copied the old sidecar. Its marker is no longer
+					// valid for these bytes, so force a fresh upload. | 之前的备份复制了
+					// 旧侧车，其标记对这些字节已不再有效，因此强制重新上传。
+					_ = removeIfExists(seg.bakPath)
+					_ = syncDir(w.dir)
 				}
-				// A previous backup copied the old sidecar. Its marker is no longer
-				// valid for these bytes, so force a fresh upload. | 之前的备份复制了
-				// 旧侧车，其标记对这些字节已不再有效，因此强制重新上传。
-				_ = removeIfExists(seg.bakPath)
-				_ = syncDir(w.dir)
 			}
 		}
 		w.idxWriteMu.Unlock()

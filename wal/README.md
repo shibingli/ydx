@@ -238,7 +238,12 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   更新。
 - `Open` 把恢复出的 `nextLSN`/`commitSeq`/`firstLSN` 与 TAIL 比较，低于持久高水位
   时返回新的 `ErrLSNRollback`，可写与只读打开都会拒绝，绝不复用已确认 LSN。这覆盖
-  “目录被外部截断到提交标记边界”和“整目录用旧副本回滚”。
+  “目录被外部截断到提交标记边界”以及“除 TAIL 外的目录用旧副本回滚”。**TAIL 本身
+  也随旧副本一起回退时，本地见证无法区分**，必须结合远端 `BACKUP.snap` 的
+  `NextLSN`、审计日志或共识存储。
+- 删除全部数据与元数据文件但保留 TAIL 时，Open 以 `ErrLSNRollback` 失败关闭，绝不
+  从 LSN 1 重新开始；确实要回收旧空目录时必须显式传入
+  `WithResetStaleHighWater(true)`。
 - META 新增粘性 `DurableHWM` 标志：启用过的 WAL 即使后续 `Open` 省略该选项仍继续
   强制；旧 v0.3.13 读者看到新标志返回 `ErrUnsupported`，不会忽略 TAIL 后复用 LSN。
 - 没有 TAIL 的旧目录（升级路径）允许打开，通过 `ErrorHandler` 告警并在当前恢复
@@ -254,9 +259,10 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 - `WithMetadataKey([]byte)` 提供至少 16 字节显式密钥，经 HKDF-SHA256（info
   `ydx/wal/metadata`）扩展后启用认证；`WithMetadataMAC(true)` 为加密 WAL 从每个
   主密钥经同一 HKDF 派生元数据密钥。密钥绝不持久化。
-- 认证对象：META 槽（v3）、恢复锚点（v2）、TAIL（存在密钥时）与 `BACKUP.snap`
-  （v2）。标签为截断到 24 字节的 HMAC-SHA256：META 标签放在原保留区
-  100..124，锚点与快照标签追加在 CRC 之后；**既有字段偏移与 META 槽大小不变**。
+- 认证对象：META 槽（v3）、恢复锚点（v2）、TAIL（存在密钥时）、`BACKUP.snap`
+  （v2/v4）与 `.idx` 侧车（v3）。标签为截断到 24 字节的 HMAC-SHA256：META 标签
+  放在原保留区 100..124，锚点、快照与侧车标签追加在 CRC 之后；**既有字段偏移与
+  META 槽大小不变**。
 - 覆盖字段：`walID`、`firstLSN`、`nextLSN`、`commitSeq`、`gapFloor`、
   `generation`、`activeKeyID`、KCV、加密/可串行化/哈希标志、TAIL 的全部字段，
   以及备份集的 LSN/seq/walID/分段摘要。锚点标签覆盖头部、缺口列表与 CRC。
@@ -265,8 +271,19 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   `ErrUnsupported`，不会误读。v3 META 缺少密钥、标签错误，或已认证槽之上出现更新
   却未认证的槽，均以 `ErrAuth` 失败关闭，绝不回退到仅 CRC。
 - 提供密钥时，META 与锚点同时校验；锚点缺失不降低 META 的认证要求；删除全部已认证
-  元数据副本会拒绝自动修复（`ErrAuth`）。MAC 本身不提供单调性，检测“旧但合法的
-  元数据重放”需要同时启用 `WithDurableHighWater(true)`。
+  元数据副本会拒绝自动修复（`ErrAuth`）。**把全部 META 槽替换为自洽的仅 CRC v2
+  槽同样失败关闭**，不会进入恢复删段或把伪造状态重签为 v3。需要一次性升级 MAC
+  之前的非空目录时，必须显式传入 `WithAllowUnauthenticatedMetadata(true)`。
+- 提供密钥时，`DecodeBackupSetWithMetadataKey`、`RestoreDirWithMetadataKey` 与
+  `RestoreBackup` 拒绝 v1（仅 CRC）`BACKUP.snap`，返回 `ErrAuth`；未认证旧式恢复
+  必须显式使用不带密钥的 `DecodeBackupSet`/`RestoreDir`。启用 MAC 的备份快照
+  会携带 `DurableHighWater` 与已认证元数据，恢复后直接写 v3 META/v2 锚点/TAIL。
+- 启用 MAC 后，v1/v2 `.idx` 侧车视为不可信并从分段重建，v3 侧车标签错误同样拒绝，
+  避免合法 CRC 的侧车静默隐藏 `Query` 结果。
+- MAC 本身不提供单调性，检测“旧但合法的元数据重放”需要同时启用
+  `WithDurableHighWater(true)`。密钥轮换会重写两个 META 槽、两个锚点槽与两个
+  TAIL 槽；在同时加载新旧密钥打开后，用 `SetActiveKey(当前 ID)` 可强制完成重写，
+  之后才能退役旧密钥。
 - `BackupNow` 在启用 MAC 时写出 v2 `BACKUP.snap`。`DecodeBackupSet` 对此类快照
   失败关闭；使用 `DecodeBackupSetWithMetadataKey`、`RestoreDirWithMetadataKey`，
   或给 `RestoreBackup` 传入相同密钥选项（`WithMetadataKey`，或
@@ -300,6 +317,10 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 | `WithMetadataKey` | nil | 显式元数据认证密钥（≥16 字节）；提供即启用 MAC |
 | `WithMetadataMAC` | false | 加密 WAL 经 HKDF 派生元数据密钥并启用 MAC |
 | `WithDurableHighWater` | false | 独立双槽 `TAIL` 持久高水位，检测外部截断/旧副本回滚 |
+| `WithAllowUnauthenticatedMetadata` | false | 仅用于一次性升级无 MAC 的旧目录；默认失败关闭 |
+| `WithResetStaleHighWater` | false | 允许回收带陈旧 TAIL 的空目录；默认 `ErrLSNRollback` |
+| `WithMaxSegmentReadBytes` | 0（≥1 GiB） | 读取/恢复单段大小上限，防超大稀疏文件扫描 |
+| `WithWriteBuffer` | 0（关闭） | 用户态写缓冲；`-1` 启用自适应缓冲，适用于非 SyncAlways |
 | `WithCompression` | 关闭 | 记录级压缩 |
 | `WithContentDedup` | 关闭 | 段内内容去重 |
 | `WithIdempotency` | 关闭 | `AppendOnce` 幂等窗口 |
@@ -359,7 +380,8 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
    每段用户记录的稠密偏移表（受 `maxDenseRecords` 限制），精确 Key 命中优先按
    精确偏移一次位置读取；查询按有界窗口复制 LSN，不会整表复制。缺失或不可用的
    侧车按分段负缓存，随机读不会重复 `open/stat/decode`；索引重建或侧车重写会清除
-   该缓存。新读取方接受 v1（无稠密偏移/无同步标志）与 v2 侧车。
+   该缓存。新读取方接受 v1（无稠密偏移/无同步标志）、v2 与 v3（带元数据 MAC）
+  侧车；启用 MAC 时只信任通过 v3 标签校验的侧车。
    **检查点侧车只携带稀疏索引与稠密偏移，不复制 Key 索引**：检查点不再为复制整个
    键映射而阻塞写入方，侧车也不再随唯一键数量放大；活动段查询仍直接使用内存索引，
    从检查点侧车恢复的封段查询按需重建该分段索引，绝不静默少返回。

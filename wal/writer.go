@@ -705,8 +705,10 @@ func (w *WAL) sealSegmentRecord(seg *segment, synced, durableIndex bool) (manife
 	seg.syncedSeal = synced
 	seg.metaMu.Unlock()
 
-	data, idxCRC := w.buildFullSidecar(seg)
-	var err error
+	data, idxCRC, err := w.buildFullSidecar(seg)
+	if err != nil {
+		return manifestRecord{}, false, err
+	}
 	if durableIndex {
 		err = writeFileAtomic(seg.idxPath, data, w.opts.fileMode)
 	} else {
@@ -771,7 +773,7 @@ func (w *WAL) maybeFadvise(seg *segment) {
 }
 
 // buildFullSidecar encodes a complete .idx. | buildFullSidecar 编码完整 .idx。
-func (w *WAL) buildFullSidecar(seg *segment) ([]byte, uint32) {
+func (w *WAL) buildFullSidecar(seg *segment) ([]byte, uint32, error) {
 	seg.metaMu.RLock()
 	s := &sidecar{
 		seq:          seg.seq,
@@ -806,8 +808,15 @@ func (w *WAL) buildFullSidecar(seg *segment) ([]byte, uint32) {
 		}
 	}
 	seg.metaMu.RUnlock()
+	if w.metaMAC != nil && w.metaMAC.enabled {
+		data, err := encodeSidecarMAC(s, w.metaMAC, w.activeKeyID)
+		if err != nil {
+			return nil, 0, err
+		}
+		return data, checksum(data), nil
+	}
 	data := encodeSidecar(s)
-	return data, checksum(data)
+	return data, checksum(data), nil
 }
 
 // setActiveKey rotates and persists a new active key. | setActiveKey 轮换并持久化新的活动密钥。
@@ -825,20 +834,53 @@ func (w *WAL) setActiveKey(id uint32) error {
 	if err != nil {
 		return err
 	}
-	if id == w.activeKeyID {
-		return nil
+	if id != w.activeKeyID {
+		if w.active != nil && w.active.size > int64(segmentHeaderSize) {
+			if err := w.rotate(); err != nil {
+				return err
+			}
+		}
+		w.activeKeyID = id
+		w.activeKCV = key.kcv
 	}
-	if w.active != nil && w.active.size > int64(segmentHeaderSize) {
-		if err := w.rotate(); err != nil {
+	// Rewrite both META slots, both anchor slots, and both TAIL slots with the
+	// active key. Rotating only the alternating slot leaves the other slot
+	// signed by the old key, so opening with just the new key would fail. Calling
+	// SetActiveKey with the current ID deliberately performs the same rewrite,
+	// which is the supported way to retire a key after opening with both old and
+	// new keys. | 用活动密钥重写两个 META 槽、两个锚点槽与两个 TAIL 槽。仅轮换交替槽
+	// 会让另一个槽仍由旧密钥签名，导致只用新密钥打开失败。以当前 ID 调用
+	// SetActiveKey 会故意执行同样的重写，这是在同时加载新旧密钥打开后退役旧密钥的
+	// 受支持方式。
+	w.meta.forceRewrite = true
+	if err := w.persistMetaIfChanged(); err != nil {
+		w.setPoison(err)
+		return err
+	}
+	if w.anchorFile != nil {
+		if err := w.anchorFile.rewrite(w.anchorSnapshot()); err != nil {
+			w.setPoison(err)
 			return err
 		}
 	}
-	w.activeKeyID = id
-	w.activeKCV = key.kcv
-	if err := w.meta.write(w.metaSnapshot()); err != nil {
-		return err
+	if w.hwmEnabled && w.hwm != nil {
+		first := w.firstLSNAtomic.Load()
+		if first == 0 {
+			first = w.firstLSN
+		}
+		st := hwmState{firstLSN: first, nextLSN: w.nextLSN, commitSeq: w.commitSeq, walID: w.walID}
+		if st.nextLSN < st.firstLSN {
+			st.nextLSN = st.firstLSN
+		}
+		w.hwmMu.Lock()
+		err := w.hwm.rewrite(st, w.activeKeyID)
+		w.hwmMu.Unlock()
+		if err != nil {
+			w.setPoison(err)
+			return err
+		}
 	}
-	return w.persistAnchorIfChanged()
+	return nil
 }
 
 // truncate implements the logical truncation sequence. | truncate 实现逻辑截断序列。

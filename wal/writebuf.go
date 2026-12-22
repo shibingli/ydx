@@ -58,10 +58,15 @@ func (w *WAL) writeParts(f *os.File, parts [][]byte, off int64, total int, syncN
 	if err := w.flushWriteBufLocked(); err != nil {
 		return err
 	}
-	start := time.Now()
+	var start time.Time
+	if !syncNow && w.policy != nil {
+		start = time.Now()
+	}
 	err := w.engine.WriteAt(f, parts, off, syncNow)
-	if d := time.Since(start); !syncNow && w.policy != nil && d >= 4*clockTick() {
-		w.policy.observeWriteLatency(d, len(parts))
+	if !syncNow && w.policy != nil {
+		if d := time.Since(start); d >= 4*clockTick() {
+			w.policy.observeWriteLatency(d, len(parts))
+		}
 	}
 	return err
 }
@@ -82,10 +87,15 @@ func (w *WAL) flushWriteBufLocked() error {
 	}
 	f := w.writeBufFile
 	buf := w.writeBuf
-	start := time.Now()
+	var start time.Time
+	if w.policy != nil {
+		start = time.Now()
+	}
 	err := w.engine.WriteAt(f, [][]byte{buf}, w.writeBufOff, false)
-	if d := time.Since(start); err == nil && w.policy != nil && d >= 4*clockTick() {
-		w.policy.observeWriteLatency(d, 1)
+	if err == nil && w.policy != nil {
+		if d := time.Since(start); d >= 4*clockTick() {
+			w.policy.observeWriteLatency(d, 1)
+		}
 	}
 	if err != nil {
 		w.writeBuf = w.writeBuf[:0]

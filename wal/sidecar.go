@@ -11,11 +11,18 @@ import (
 
 // Sidecar (.idx) layout constants. | 侧车 (.idx) 布局常量。
 const (
-	sidecarMagic      = "YDXIDX01"
-	sidecarVersion    = uint16(2)
-	sidecarVersionV1  = uint16(1)
+	sidecarMagic     = "YDXIDX01"
+	sidecarVersion   = uint16(2)
+	sidecarVersionV1 = uint16(1)
+	// sidecarVersionMAC appends a truncated HMAC-SHA256 tag after the CRC. It
+	// authenticates the sparse/key index when the WAL uses metadata MACs, so a
+	// CRC-valid but tampered sidecar cannot silently hide Query results. |
+	// sidecarVersionMAC 在 CRC 后追加截断的 HMAC-SHA256 标签。WAL 启用元数据 MAC
+	// 时它认证稀疏/Key 索引，使 CRC 有效但被篡改的侧车无法静默隐藏 Query 结果。
+	sidecarVersionMAC = uint16(3)
 	sidecarHeaderSize = uint32(120)
 	sidecarTrailer    = 4
+	sidecarMACSize    = metadataMACSize
 	sidecarEntrySize  = 24
 
 	sidecarFlagKeyIndex         = uint16(1 << 0)
@@ -94,8 +101,34 @@ type sidecar struct {
 	dataSynced       bool
 }
 
-// encodeSidecar encodes one .idx file. | encodeSidecar 编码一个 .idx 文件。
+// encodeSidecar encodes one unauthenticated .idx file. | encodeSidecar 编码一个未认证 .idx 文件。
 func encodeSidecar(s *sidecar) []byte {
+	return encodeSidecarVersion(s, sidecarVersion)
+}
+
+// encodeSidecarMAC encodes an authenticated v3 .idx file. The tag covers the
+// complete file including its CRC, so neither the sparse table nor the key
+// index can be altered without the metadata key. | encodeSidecarMAC 编码已认证
+// v3 .idx 文件。标签覆盖含 CRC 的完整文件，因此没有元数据密钥无法修改稀疏表或 Key
+// 索引。
+func encodeSidecarMAC(s *sidecar, mac *metadataMAC, activeKeyID uint32) ([]byte, error) {
+	if mac == nil || !mac.enabled {
+		return nil, errs.Detail(ErrAuth, "sidecar MAC requires a metadata key | 侧车 MAC 需要元数据密钥")
+	}
+	data := encodeSidecarVersion(s, sidecarVersionMAC)
+	tag, err := mac.sign(metadataMACDomainSidecar, data, activeKeyID)
+	if err != nil {
+		return nil, err
+	}
+	if len(tag) < sidecarMACSize {
+		return nil, errs.Detail(ErrInvalidKey, "metadata MAC is enabled but no signing key is available | 元数据 MAC 已启用但没有可用签名密钥")
+	}
+	return append(data, tag[:sidecarMACSize]...), nil
+}
+
+// encodeSidecarVersion encodes one .idx file in the requested version. |
+// encodeSidecarVersion 按指定版本编码一个 .idx 文件。
+func encodeSidecarVersion(s *sidecar, version uint16) []byte {
 	if s.hasKeyIndex {
 		s.keyOrder = s.sortedKeys()
 	} else {
@@ -137,7 +170,7 @@ func encodeSidecar(s *sidecar) []byte {
 	}
 	buf := make([]byte, int(sidecarHeaderSize), int(size))
 	copy(buf[idxOffMagic:], sidecarMagic)
-	binary.LittleEndian.PutUint16(buf[idxOffVersion:], sidecarVersion)
+	binary.LittleEndian.PutUint16(buf[idxOffVersion:], version)
 	var flags uint16
 	if s.hasKeyIndex {
 		flags |= sidecarFlagKeyIndex
@@ -211,6 +244,17 @@ func encodeSidecar(s *sidecar) []byte {
 // before any allocation or map construction. | decodeSidecar 解码并校验一个 .idx
 // 文件；在任何分配或 map 构建之前校验各段长度。
 func decodeSidecar(data []byte) (*sidecar, error) {
+	return decodeSidecarWithMAC(data, nil)
+}
+
+// decodeSidecarWithMAC decodes one .idx file and verifies a v3 tag when the WAL
+// uses metadata MACs. A v3 sidecar without a key or with a bad tag fails closed;
+// a v1/v2 sidecar is rejected when a key is configured, because a CRC-only
+// index could otherwise hide records from Query. | decodeSidecarWithMAC 解码
+// 一个 .idx 文件，并在 WAL 使用元数据 MAC 时校验 v3 标签。v3 侧车缺少密钥或标签
+// 错误会失败关闭；配置密钥时拒绝 v1/v2 侧车，否则仅 CRC 的索引可能从 Query 中隐藏
+// 记录。
+func decodeSidecarWithMAC(data []byte, mac *metadataMAC) (*sidecar, error) {
 	if len(data) < int(sidecarHeaderSize)+sidecarTrailer {
 		return nil, errs.Detail(ErrCorrupt, "sidecar is only %[1]d bytes | 侧车仅 %[1]d 字节", len(data))
 	}
@@ -218,13 +262,38 @@ func decodeSidecar(data []byte) (*sidecar, error) {
 		return nil, errs.Detail(ErrCorrupt, "bad sidecar magic | 侧车 magic 非法")
 	}
 	version := binary.LittleEndian.Uint16(data[idxOffVersion:])
-	if (version != sidecarVersion && version != sidecarVersionV1) ||
+	if version > sidecarVersionMAC {
+		return nil, errs.Detail(ErrUnsupported, "sidecar version %[1]d is newer than %[2]d | 侧车版本 %[1]d 高于 %[2]d",
+			version, sidecarVersionMAC)
+	}
+	trailer := sidecarTrailer
+	authenticated := version == sidecarVersionMAC
+	if authenticated {
+		trailer += sidecarMACSize
+	}
+	if len(data) < int(sidecarHeaderSize)+trailer {
+		return nil, errs.Detail(ErrCorrupt, "sidecar is only %[1]d bytes | 侧车仅 %[1]d 字节", len(data))
+	}
+	if mac != nil && mac.enabled && !authenticated {
+		return nil, errs.Detail(ErrAuth,
+			"sidecar is not authenticated but the WAL uses metadata MACs | 侧车未认证但 WAL 使用元数据 MAC")
+	}
+	if authenticated {
+		if mac == nil || !mac.enabled {
+			return nil, errs.Detail(ErrAuth, "authenticated sidecar requires a metadata key | 已认证侧车需要元数据密钥")
+		}
+		tagStart := len(data) - sidecarMACSize
+		if !mac.verify(metadataMACDomainSidecar, data[:tagStart], data[tagStart:]) {
+			return nil, errs.Detail(ErrAuth, "sidecar authentication tag mismatch | 侧车认证标签不匹配")
+		}
+	}
+	if (version != sidecarVersion && version != sidecarVersionV1 && version != sidecarVersionMAC) ||
 		binary.LittleEndian.Uint32(data[idxOffHeaderSize:]) != sidecarHeaderSize {
 		return nil, errs.Detail(ErrUnsupported, "unsupported sidecar version/layout | 不支持的侧车版本/布局")
 	}
 	flags := binary.LittleEndian.Uint16(data[idxOffFlags:])
 	if flags&^sidecarKnownFlags != 0 {
-		return nil, errs.Detail(ErrUnsupported, "unknown sidecar flags 0x%[1]04x | 未知侧车 flags 0x%[1]04x", flags)
+		return nil, errs.Detail(ErrUnsupported, "unknown sidecar flags 0x%04x | 未知侧车 flags 0x%04x", flags, flags)
 	}
 	if version == sidecarVersionV1 && flags&(sidecarFlagDenseOffsets|sidecarFlagDataSynced) != 0 {
 		return nil, errs.Detail(ErrCorrupt, "v1 sidecar carries v2-only flags | v1 侧车携带仅 v2 支持的 flags")
@@ -232,8 +301,8 @@ func decodeSidecar(data []byte) (*sidecar, error) {
 	if flags&sidecarFlagKeyIndexComplete != 0 && flags&sidecarFlagKeyIndex == 0 {
 		return nil, errs.Detail(ErrCorrupt, "sidecar marks a complete key index without a key index | 侧车标记完整 Key 索引但未标记存在 Key 索引")
 	}
-	body := data[:len(data)-sidecarTrailer]
-	if got, want := binary.LittleEndian.Uint32(data[len(data)-sidecarTrailer:]), checksum(body); got != want {
+	body := data[:len(data)-trailer]
+	if got, want := binary.LittleEndian.Uint32(data[len(data)-trailer:]), checksum(body); got != want {
 		return nil, errs.Detail(ErrCorrupt, "sidecar CRC mismatch | 侧车 CRC 不匹配")
 	}
 	s := &sidecar{
@@ -373,6 +442,12 @@ func loadSidecar(path string) (*sidecar, error) {
 // loadSidecarCtx reads and decodes one .idx file, honoring ctx between chunks.
 // | loadSidecarCtx 读取并解码一个 .idx 文件，并在分块之间响应 ctx。
 func loadSidecarCtx(ctx context.Context, path string) (*sidecar, error) {
+	return loadSidecarCtxMAC(ctx, path, nil)
+}
+
+// loadSidecarCtxMAC reads and authenticates one .idx file when mac is enabled.
+// | loadSidecarCtxMAC 在 mac 启用时读取并认证一个 .idx 文件。
+func loadSidecarCtxMAC(ctx context.Context, path string, mac *metadataMAC) (*sidecar, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -401,7 +476,7 @@ func loadSidecarCtx(ctx context.Context, path string) (*sidecar, error) {
 			return nil, err
 		}
 	}
-	return decodeSidecar(data)
+	return decodeSidecarWithMAC(data, mac)
 }
 
 // sortedKeys returns the key order used by encodeSidecar. | sortedKeys 返回 encodeSidecar 使用的键顺序。

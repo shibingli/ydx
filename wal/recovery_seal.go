@@ -308,7 +308,10 @@ func (w *WAL) rescanSealedSegment(seg *segment, fileSize int64, state *metaState
 	seg.syncedSeal = true
 	seg.missSidecar = false
 	seg.metaMu.Unlock()
-	data, idxCRC := w.buildFullSidecar(seg)
+	data, idxCRC, buildErr := w.buildFullSidecar(seg)
+	if buildErr != nil {
+		return protected, buildErr
+	}
 	if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err != nil {
 		return protected, err
 	}

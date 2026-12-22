@@ -86,7 +86,16 @@ func (w *WAL) writeCheckpoint(job *checkpointJob) error {
 		offsets:      offsets,
 		dataSynced:   true,
 	}
-	data := encodeSidecar(s)
+	var data []byte
+	var err error
+	if w.metaMAC != nil && w.metaMAC.enabled {
+		data, err = encodeSidecarMAC(s, w.metaMAC, w.activeKeyID)
+		if err != nil {
+			return err
+		}
+	} else {
+		data = encodeSidecar(s)
+	}
 	if err := writeFileAtomicNoSync(seg.idxPath, data, w.opts.fileMode); err != nil {
 		return err
 	}

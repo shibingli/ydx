@@ -374,6 +374,7 @@ func writeAnchorFields(buf []byte, a anchorState) {
 // header, gaps, and CRC; the slot layout is unchanged. | encodeAnchorMAC 编码一个
 // 已认证 v2 锚点。标签覆盖头部、缺口与 CRC；槽布局不变。
 func encodeAnchorMAC(a anchorState, mac *metadataMAC) ([]byte, error) {
+	a.flags |= metaFlagAuthenticated
 	// Authenticated anchors reserve tag space inside the fixed slot, so an
 	// extreme gap list collapses to one conservative interval first. | 已认证
 	// 锚点在固定槽内预留标签空间，因此极端缺口列表先坍缩为一个保守区间。
@@ -464,13 +465,22 @@ func decodeAnchorWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, erro
 		activeKeyKCV: binary.LittleEndian.Uint64(data[ancOffActiveKCV:]),
 	}
 	copy(a.walID[:], data[ancOffWalID:])
+	if version == anchorVersionMAC {
+		// Anchors written before the sticky bit existed remain authentic
+		// witnesses; normalize them so the next persist records it. |
+		// 在粘性位存在之前写入的锚点仍是可信见证；归一化使下一次持久化记录该位。
+		a.flags |= metaFlagAuthenticated
+	} else if a.flags&metaFlagAuthenticated != 0 {
+		return anchorState{}, false, errs.Detail(ErrAuth,
+			"unauthenticated recovery anchor claims the authenticated flag | 未认证恢复锚点声称已认证")
+	}
 	if a.flags&^metaKnownFlags != 0 {
 		// Unknown flag bits mean the anchor was written by a newer binary. Fail
 		// closed instead of silently discarding the only surviving copy when META
 		// and MANIFEST are later lost. | 未知标志位表示锚点由更新版本写入。失败关闭，
 		// 而不是在 META 与 MANIFEST 之后丢失时静默丢弃唯一存活的副本。
 		return anchorState{}, false, errs.Detail(ErrUnsupported,
-			"recovery anchor flags 0x%[1]04x | 恢复锚点 flags 0x%[1]04x", a.flags)
+			"recovery anchor flags 0x%04x | 恢复锚点 flags 0x%04x", a.flags, a.flags)
 	}
 	if a.generation == 0 || a.nextSeq == 0 ||
 		a.firstLSN == 0 || a.nextLSN < a.firstLSN || a.walID == ([16]byte{}) {
@@ -639,7 +649,7 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 	// downgrade attempt; legitimate writes never move back to v1. |
 	// 比已认证槽更新的未认证槽只可能是降级尝试；合法写入绝不退回 v1。
 	if anyMAC && s.has && !s.macSeen {
-		return nil, errs.Detail(ErrCorrupt, "recovery anchor generation %[1]d is newer than an authenticated slot but lacks a MAC | 恢复锚点代次 %[1]d 比已认证槽更新却缺少 MAC",
+		return nil, errs.Detail(ErrAuth, "recovery anchor generation %[1]d is newer than an authenticated slot but lacks a MAC | 恢复锚点代次 %[1]d 比已认证槽更新却缺少 MAC",
 			s.state.generation)
 	}
 	return s, nil
@@ -704,6 +714,57 @@ func (s *anchorStore) write(st anchorState) error {
 		}
 	}
 	s.slot = slot
+	s.state = st
+	s.has = true
+	s.macSeen = s.mac != nil && s.mac.enabled
+	return nil
+}
+
+// rewrite writes both slots with one generation and one synchronized key, so a
+// metadata-key rotation leaves no slot signed by a retired key. |
+// rewrite 用同一代次与同一签名密钥写两个槽，使元数据密钥轮换后不留下由退役密钥
+// 签名的槽。
+func (s *anchorStore) rewrite(st anchorState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f == nil {
+		f, err := os.OpenFile(s.path, os.O_CREATE|os.O_RDWR, s.mode)
+		if err != nil {
+			return errs.WrapDetail(err, ErrStorage, "open recovery anchor for rewrite | 打开恢复锚点重写失败")
+		}
+		s.f = f
+	}
+	if s.has && st.generation <= s.state.generation {
+		st.generation = s.state.generation + 1
+	}
+	if st.generation == 0 {
+		st.generation = 1
+	}
+	var data []byte
+	var err error
+	if s.mac != nil && s.mac.enabled {
+		data, err = encodeAnchorMAC(st, s.mac)
+		if err != nil {
+			return err
+		}
+	} else {
+		data = encodeAnchor(st)
+	}
+	if err := s.f.Truncate(int64(anchorFileSize)); err != nil {
+		return errs.WrapDetail(err, ErrStorage, "size recovery anchor | 调整恢复锚点大小失败")
+	}
+	for slot := 0; slot < 2; slot++ {
+		if _, err := s.f.WriteAt(data, int64(slot*anchorSlotMaxSize)); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "write recovery anchor | 写入恢复锚点失败")
+		}
+	}
+	if err := syncMetaFile(s.f); err != nil {
+		return errs.WrapDetail(err, ErrStorage, "sync recovery anchor | 同步恢复锚点失败")
+	}
+	if err := syncDir(filepath.Dir(s.path)); err != nil {
+		return errs.WrapDetail(err, ErrStorage, "sync recovery anchor directory | 同步恢复锚点目录失败")
+	}
+	s.slot = 1
 	s.state = st
 	s.has = true
 	s.macSeen = s.mac != nil && s.mac.enabled

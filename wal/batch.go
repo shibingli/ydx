@@ -12,7 +12,7 @@ import (
 // records. Larger batches release their arena instead of pinning the peak. |
 // preparedArenaKeep 是批次之间保留写入复用区的最大记录数；更大的批次直接丢弃
 // 复用区，避免长期占用峰值内存。
-const preparedArenaKeep = 4096
+const preparedArenaKeep = 8192
 
 // Pooled batch slices are retained only up to these sizes. A single huge batch
 // must not make every later batch clear a peak-sized backing array; beyond the

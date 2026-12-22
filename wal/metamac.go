@@ -30,10 +30,11 @@ const (
 // as a tag for another artifact. | 域分离字符串。为一种产物计算的标签绝不能作为
 // 另一种产物的标签通过校验。
 const (
-	metadataMACDomainMeta   = "ydx/wal/meta/v3"
-	metadataMACDomainAnchor = "ydx/wal/anchor/v2"
-	metadataMACDomainTail   = "ydx/wal/tail/v1"
-	metadataMACDomainBackup = "ydx/wal/backup/v2"
+	metadataMACDomainMeta    = "ydx/wal/meta/v3"
+	metadataMACDomainAnchor  = "ydx/wal/anchor/v2"
+	metadataMACDomainTail    = "ydx/wal/tail/v1"
+	metadataMACDomainBackup  = "ydx/wal/backup/v2"
+	metadataMACDomainSidecar = "ydx/wal/sidecar/v3"
 )
 
 // metadataMAC owns the keys used to authenticate WAL metadata. An explicit key

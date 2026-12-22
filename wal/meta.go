@@ -55,7 +55,15 @@ const (
 	// 绝不清除，避免后续 Open 静默放弃回滚检测。bit5 保持未知，使历史迁移规则测试
 	// 仍覆盖未知位。
 	metaFlagDurableHWM = uint16(1 << 6)
-	metaKnownFlags     = uint16(0x5F)
+	// metaFlagAuthenticated is a sticky marker written with every v3 slot and
+	// every v2 anchor. It lets recovery distinguish a directory that was once
+	// protected by metadata MACs from a pre-MAC directory, so replacing all
+	// authenticated slots with CRC-only v2 slots cannot silently downgrade it. |
+	// metaFlagAuthenticated 随每个 v3 槽与 v2 锚点写入，具有粘性。它让恢复区分
+	// “曾经受元数据 MAC 保护”的目录与 MAC 之前的目录，使把全部已认证槽替换为仅 CRC
+	// 的 v2 槽无法静默降级。
+	metaFlagAuthenticated = uint16(1 << 7)
+	metaKnownFlags        = uint16(0xDF)
 )
 
 // META field offsets inside one 128-byte slot. | 单个 128 字节槽内的字段偏移。
@@ -145,6 +153,7 @@ func encodeMetaSlot(dst []byte, st metaState) {
 // 标签覆盖从 magic 到 activeKeyKCV 的全部已发布字段；尾部 CRC 随后覆盖字段与标签，
 // 使撕裂或改动的槽在认证前先失败结构校验。
 func encodeMetaSlotMAC(dst []byte, st metaState, mac *metadataMAC) error {
+	st.flags |= metaFlagAuthenticated
 	encodeMetaSlot(dst, st)
 	binary.LittleEndian.PutUint16(dst[metaOffVersion:], metaVersionMAC)
 	tag, err := mac.sign(metadataMACDomainMeta, dst[:metaMACOffset], st.activeKeyID)
@@ -183,13 +192,24 @@ func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, erro
 	if string(slot[metaOffMagic:metaOffMagic+8]) != metaMagic {
 		return metaState{}, false, nil
 	}
+	// CRC first: a torn write can persist the magic and a version byte while the
+	// rest of the slot is garbage. Treating such a slot as an unsupported future
+	// version would brick Open even when the mirror or the other slot is intact. |
+	// 先校验 CRC：撕裂写可能持久化 magic 与版本字节而槽的其余部分是垃圾。把这种槽
+	// 当作不支持的未来版本会让 Open 失败，即使镜像或另一个槽完好。
+	if got, want := binary.LittleEndian.Uint32(slot[metaCRCOffset:]), checksum(slot[:metaCRCOffset]); got != want {
+		return metaState{}, false, nil
+	}
 	version := binary.LittleEndian.Uint16(slot[metaOffVersion:])
 	headerSize := binary.LittleEndian.Uint32(slot[metaOffHeaderSize:])
-	if (version != metaVersion && version != metaVersionV1 && version != metaVersionMAC) || headerSize != metaHeaderSize {
-		return metaState{}, false, errs.Detail(ErrUnsupported, "META version %[1]d header %[2]d | META 版本 %[1]d 头长度 %[2]d",
-			version, headerSize)
+	if version > metaVersionMAC {
+		return metaState{}, false, errs.Detail(ErrUnsupported, "META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d",
+			version, metaVersionMAC)
 	}
-	if got, want := binary.LittleEndian.Uint32(slot[metaCRCOffset:]), checksum(slot[:metaCRCOffset]); got != want {
+	if (version != metaVersion && version != metaVersionV1 && version != metaVersionMAC) || headerSize != metaHeaderSize {
+		// A CRC-valid slot with an unknown low version is still not a layout this
+		// binary understands; ignore it and let a redundant copy provide state. |
+		// CRC 有效但版本低且未知的槽仍不是本二进制理解的布局；忽略它，让冗余副本提供状态。
 		return metaState{}, false, nil
 	}
 	if version == metaVersionMAC {
@@ -202,6 +222,15 @@ func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, erro
 	}
 	var st metaState
 	st.flags = binary.LittleEndian.Uint16(slot[metaOffFlags:])
+	if version == metaVersionMAC {
+		// Sidecars written before the sticky bit existed are still authentic
+		// witnesses; normalize them in memory so the next persist records it. |
+		// 在粘性位存在之前写入的 v3 槽仍是可信见证；在内存中归一化，使下一次持久化记录该位。
+		st.flags |= metaFlagAuthenticated
+	} else if st.flags&metaFlagAuthenticated != 0 {
+		return metaState{}, false, errs.Detail(ErrAuth,
+			"unauthenticated META claims the authenticated flag | 未认证 META 声称已认证")
+	}
 	st.generation = binary.LittleEndian.Uint64(slot[metaOffGeneration:])
 	st.nextSeq = binary.LittleEndian.Uint64(slot[metaOffNextSeq:])
 	st.nextLSN = binary.LittleEndian.Uint64(slot[metaOffNextLSN:])
@@ -213,7 +242,7 @@ func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, erro
 	st.gapFloor = binary.LittleEndian.Uint64(slot[metaOffGapFloor:])
 	st.activeKeyKCV = binary.LittleEndian.Uint64(slot[metaOffActiveKeyKCV:])
 	if st.flags&^metaKnownFlags != 0 {
-		return metaState{}, false, errs.Detail(ErrUnsupported, "unknown META flags 0x%[1]04x | 未知 META flags 0x%[1]04x", st.flags)
+		return metaState{}, false, errs.Detail(ErrUnsupported, "unknown META flags 0x%04x | 未知 META flags 0x%04x", st.flags, st.flags)
 	}
 	hashAlg := (st.flags >> metaFlagHashShift) & metaFlagHashMask
 	if st.flags&metaFlagSerializable == 0 && hashAlg != 0 {
@@ -310,7 +339,7 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 	anyMAC := false
 	var buf [metaFileSize + 1]byte
 	for i, mf := range s.files {
-		f, err := os.Open(mf.path)
+		f, err := openMetadataRead(mf.path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue
@@ -325,9 +354,17 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 		data := buf[:n]
 		mf.exists = true
 		if len(data) > metaFileSize {
-			// Ignore this copy and let the mirror provide the state; a single
-			// overgrown file must not defeat the redundant pair. | 忽略该副本，让镜像
-			// 提供状态；单个超长文件不得使冗余对失效。
+			// A future writer may have grown the slot layout. Fail closed instead
+			// of silently rewriting it as the current size; an overgrown file with
+			// a known version is merely a damaged or extended copy and may be
+			// ignored. | 未来写者可能扩展了槽布局。必须失败关闭，而不是静默按当前
+			// 大小重写；版本已知的超长文件只是损坏或扩展副本，可以忽略。
+			if len(data) >= metaSlotSize && string(data[metaOffMagic:metaOffMagic+8]) == metaMagic {
+				if v := binary.LittleEndian.Uint16(data[metaOffVersion:]); v > metaVersionMAC {
+					return nil, errs.Detail(ErrUnsupported,
+						"META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d", v, metaVersionMAC)
+				}
+			}
 			continue
 		}
 		haveBest := false
@@ -377,7 +414,7 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 	// can only be a downgrade attempt, never a legitimate write. |
 	// 已认证代次是单调标记：更新却仅含 CRC 的槽只可能是降级尝试，绝不是合法写入。
 	if anyMAC && records[top].version != metaVersionMAC {
-		return nil, errs.Detail(ErrCorrupt, "META generation %[1]d is newer than an authenticated slot but lacks a MAC | META 代次 %[1]d 比已认证槽更新却缺少 MAC",
+		return nil, errs.Detail(ErrAuth, "META generation %[1]d is newer than an authenticated slot but lacks a MAC | META 代次 %[1]d 比已认证槽更新却缺少 MAC",
 			records[top].state.generation)
 	}
 	for i := 0; i < nrec; i++ {
@@ -431,7 +468,7 @@ func checkMetaTransition(newer, older metaState) error {
 			return errs.Detail(ErrCorrupt, "META flags were cleared across generations | META flags 跨代被清除")
 		}
 		added := newer.flags &^ older.flags
-		allowed := metaFlagAnchor | metaFlagDurableHWM
+		allowed := metaFlagAnchor | metaFlagDurableHWM | metaFlagAuthenticated
 		enableSerializable := added&metaFlagSerializable != 0
 		if enableSerializable {
 			// SHA256 is encoded as 0, so only nonzero hash bits are additions. |
@@ -471,6 +508,9 @@ func (s *metaStore) encodeStoreSlot(dst []byte, st metaState) error {
 
 // write persists st with a new generation. | write 以新 generation 持久化 st。
 func (s *metaStore) write(st metaState) error {
+	if s.mac != nil && s.mac.enabled {
+		st.flags |= metaFlagAuthenticated
+	}
 	if s.hasState {
 		if err := checkMetaTransition(st, s.state); err != nil {
 			return err

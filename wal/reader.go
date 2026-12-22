@@ -771,7 +771,7 @@ func (w *WAL) ensureSparse(ctx context.Context, seg *segment) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		sc, err := loadSidecarCtx(ctx, seg.idxPath)
+		sc, err := loadSidecarCtxMAC(ctx, seg.idxPath, w.metaMAC)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
 				!errors.Is(err, ErrStorage) {

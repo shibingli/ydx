@@ -161,20 +161,28 @@
 // per-batch I/O. Open compares the recovered state with TAIL and returns
 // ErrLSNRollback when an external truncation to an earlier commit-marker
 // boundary or an old-copy rollback would reuse an acknowledged LSN; read-only
-// opens fail the same way. The META durable-high-water bit is sticky, so a WAL
-// that enabled the feature keeps enforcing it even if a later Open omits the
-// option. Opening a legacy directory without TAIL succeeds with a warning and
-// establishes a baseline; a TAIL deleted after META recorded the feature fails
-// closed with ErrCorrupt. A TAIL write failure poisons the WAL. |
+// opens fail the same way. A rollback that also restores an older TAIL cannot
+// be distinguished locally; pair this witness with remote BACKUP.snap NextLSN,
+// audit logs, or consensus storage. Deleting every data and metadata file while
+// leaving TAIL fails closed with ErrLSNRollback; WithResetStaleHighWater(true)
+// is the explicit escape hatch for recycling an old empty directory. The META
+// durable-high-water bit is sticky, so a WAL that enabled the feature keeps
+// enforcing it even if a later Open omits the option. Opening a legacy
+// directory without TAIL succeeds with a warning and establishes a baseline; a
+// TAIL deleted after META recorded the feature fails closed with ErrCorrupt. A
+// TAIL write failure poisons the WAL and is reported through ErrorHandler. |
 // WithDurableHighWater(true) 维护独立的双槽 TAIL 文件，记录持久 generation、WAL
 // ID、firstLSN、nextLSN 与 commitSeq。SyncAlways 路径上每个组提交在数据 fsync 后
 // 增加一次小型 fsync；显式 Sync、轮转、截断与 Close 同样更新 TAIL，且 SyncAlways
 // 是唯逐提交路径。NoSync 与 SyncInterval 绝不增加逐批 I/O。Open 把恢复状态与 TAIL
 // 比较，外部截断到更早提交标记边界或旧副本回滚会复用已确认 LSN 时返回
-// ErrLSNRollback；只读打开同样失败。META 的持久高水位位具有粘性，启用过的 WAL
-// 即使后续 Open 省略选项仍继续强制。打开没有 TAIL 的旧目录会成功并告警，同时建立
-// 基线；META 已记录该功能后 TAIL 被删除则以 ErrCorrupt 失败关闭。TAIL 写入失败会
-// poison WAL。
+// ErrLSNRollback；只读打开同样失败。若旧副本连 TAIL 一起回退，本地无法区分；应结合
+// 远端 BACKUP.snap 的 NextLSN、审计日志或共识存储。删除全部数据与元数据文件但保留
+// TAIL 会以 ErrLSNRollback 失败关闭；回收旧空目录需显式
+// WithResetStaleHighWater(true)。META 的持久高水位位具有粘性，启用过的 WAL 即使
+// 后续 Open 省略选项仍继续强制。打开没有 TAIL 的旧目录会成功并告警，同时建立基线；
+// META 已记录该功能后 TAIL 被删除则以 ErrCorrupt 失败关闭。TAIL 写入失败会 poison
+// WAL 并通过 ErrorHandler 上报。
 //
 // WithMetadataKey supplies an explicit key of at least 16 bytes, expands it
 // with HKDF-SHA256 (info "ydx/wal/metadata"), and enables HMAC-SHA256
@@ -182,33 +190,51 @@
 // WithMetadataMAC(true) enables the same protection for an encrypted WAL by
 // deriving a metadata key from every master key with the same HKDF step. Tags
 // are truncated to 24 bytes inside the existing META slot reserved area and
-// appended to the anchor and snapshot trailers, so no published field offset
-// moves. New readers still accept old CRC-only v1/v2 metadata and upgrade it on
-// the next write; v3 META and v2 anchors/snapshots are rejected by v0.3.13
-// readers with ErrUnsupported. A failed tag, a v3 META without a key, or a
-// newer unauthenticated slot over an authenticated one fails closed with
-// ErrAuth; there is no CRC-only fallback. When a key is supplied, deleting every
-// authenticated metadata copy also refuses auto-repair. The MAC key is never
-// persisted. Because MACs do not themselves provide monotonicity, pair them with
-// WithDurableHighWater(true) to detect replay of an old but valid
+// appended to the anchor, snapshot, and sidecar trailers, so no published field
+// offset moves. New readers accept old CRC-only v1/v2 metadata only for a
+// one-time upgrade: a non-empty directory with no authenticated witness needs
+// WithAllowUnauthenticatedMetadata(true), otherwise Open fails closed with
+// ErrAuth. Replacing every META slot with a self-consistent CRC-only v2 slot is
+// therefore rejected before recovery can retire segments. Keyed backup decode
+// and restore reject v1 CRC-only snapshots with ErrAuth, and an authenticated
+// directory refuses unauthenticated v1/v2 sidecars (they are rebuilt from the
+// segment). A v3 META or sidecar without a key, a failed tag, or a newer
+// unauthenticated slot over an authenticated one fails closed; there is no
+// CRC-only fallback. When a key is supplied, deleting every authenticated
+// metadata copy also refuses auto-repair. SetActiveKey rewrites both META,
+// anchor, and TAIL slots with the active key, so calling it with the current ID
+// after opening with both old and new keys retires the old key. The MAC key is
+// never persisted. Because MACs do not themselves provide monotonicity, pair
+// them with WithDurableHighWater(true) to detect replay of an old but valid
 // META/anchor generation. | WithMetadataKey 提供至少 16 字节的显式密钥，经
 // HKDF-SHA256（info "ydx/wal/metadata"）扩展，启用 META 槽、恢复锚点、TAIL 与
 // BACKUP.snap 的 HMAC-SHA256 认证。WithMetadataMAC(true) 为加密 WAL 以同一 HKDF
 // 步骤从每个主密钥派生元数据密钥，启用同等保护。标签截断为 24 字节，放在 META 槽
-// 既有保留区，并追加到锚点与快照尾部，因此没有任何已发布字段偏移移动。新读者仍
-// 接受旧的仅 CRC v1/v2 元数据，并在下一次写入时升级；v3 META 与 v2 锚点/快照会被
-// v0.3.13 读者以 ErrUnsupported 拒绝。标签失败、v3 META 缺少密钥，或已认证槽之上
-// 出现更新却未认证的槽，都以 ErrAuth 失败关闭，绝不回退到仅 CRC。提供密钥时，
-// 删除全部已认证元数据副本也会拒绝自动修复。MAC 密钥绝不持久化。MAC 本身不提供
+// 既有保留区，并追加到锚点、快照与侧车尾部，因此没有任何已发布字段偏移移动。新读者
+// 只允许一次性升级旧的仅 CRC v1/v2 元数据：非空目录没有已认证见证时必须显式传入
+// WithAllowUnauthenticatedMetadata(true)，否则 Open 以 ErrAuth 失败关闭。因此把全部
+// META 槽替换为自洽的仅 CRC v2 槽会在恢复删段之前被拒绝。带密钥的备份解码/恢复拒绝
+// v1 仅 CRC 快照并返回 ErrAuth；已认证目录拒绝未认证的 v1/v2 侧车（从分段重建）。
+// v3 META/侧车缺少密钥、标签失败，或已认证槽之上出现更新却未认证的槽，都以 ErrAuth
+// 失败关闭，绝不回退到仅 CRC。提供密钥时，删除全部已认证元数据副本也会拒绝自动修复。
+// SetActiveKey 会用活动密钥重写两个 META、锚点与 TAIL 槽；同时加载新旧密钥打开后，
+// 以当前 ID 调用它即可完成重写并退役旧密钥。MAC 密钥绝不持久化。MAC 本身不提供
 // 单调性，应与 WithDurableHighWater(true) 搭配以检测旧但合法的 META/锚点代次重放。
 //
-// BackupNow writes a v2 BACKUP.snap with a tag when metadata MACs are enabled.
-// DecodeBackupSet fails closed on such a snapshot; DecodeBackupSetWithMetadataKey,
-// RestoreDirWithMetadataKey, and RestoreBackup with the same key options verify
-// it. Legacy v1 (CRC-only) snapshots remain readable without a key. |
-// 启用元数据 MAC 时，BackupNow 写出带标签的 v2 BACKUP.snap。DecodeBackupSet 对此类
-// 快照失败关闭；DecodeBackupSetWithMetadataKey、RestoreDirWithMetadataKey 以及带
-// 相同密钥选项的 RestoreBackup 会校验它。旧 v1（仅 CRC）快照无需密钥仍可读。
+// BackupNow writes a v2 (or v4 with durable high water) BACKUP.snap with a tag
+// when metadata MACs are enabled. DecodeBackupSet fails closed on such a
+// snapshot; DecodeBackupSetWithMetadataKey, RestoreDirWithMetadataKey, and
+// RestoreBackup with the same key options verify it. A caller that supplies a
+// key but presents a v1 CRC-only snapshot gets ErrAuth; unauthenticated legacy
+// restores must explicitly use DecodeBackupSet/RestoreDir without a key. The
+// v3/v4 snapshots carry the sticky durable-high-water marker, and restore writes
+// authenticated v3 META, v2 anchor, and TAIL directly. |
+// 启用元数据 MAC 时，BackupNow 写出带标签的 v2（启用持久高水位时为 v4）
+// BACKUP.snap。DecodeBackupSet 对此类快照失败关闭；DecodeBackupSetWithMetadataKey、
+// RestoreDirWithMetadataKey 以及带相同密钥选项的 RestoreBackup 会校验它。提供密钥
+// 却收到 v1 仅 CRC 快照时返回 ErrAuth；未认证旧式恢复必须显式使用不带密钥的
+// DecodeBackupSet/RestoreDir。v3/v4 快照携带粘性持久高水位标记，恢复直接写出已认证
+// 的 v3 META、v2 锚点与 TAIL。
 //
 // # Limits | 限制
 //

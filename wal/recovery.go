@@ -123,11 +123,14 @@ func (w *WAL) recover() error {
 	manifestUsable := w.opts.manifestEnabled && manExists && !manCorrupt
 	var anchor anchorState
 	anchorValid := false
-	// Read the anchor only when META is unusable, a gap exists, or MANIFEST
-	// cannot corroborate the truncation watermark. A clean default open then
-	// skips one file read entirely. | 仅在 META 不可用、存在缺口或 MANIFEST
-	// 无法佐证截断水位时读取锚点；干净的默认打开因此完全跳过该文件读取。
-	if !metaValid || state.gapFloor > 0 || !manifestUsable {
+	// Read the anchor only when META is unusable, a gap exists, MANIFEST cannot
+	// corroborate the truncation watermark, or an unauthenticated META must be
+	// checked against an authenticated witness. A clean default open then skips
+	// one file read entirely. | 仅在 META 不可用、存在缺口、MANIFEST 无法佐证截断
+	// 水位，或需要用已认证见证核对未认证 META 时读取锚点；干净的默认打开因此完全
+	// 跳过该文件读取。
+	forceAnchorAuth := w.metaMAC != nil && w.metaMAC.enabled && metaValid && !meta.macSeen
+	if !metaValid || state.gapFloor > 0 || !manifestUsable || forceAnchorAuth {
 		anchorFile, err := openAnchorStore(anchorPath(w.dir), w.opts.fileMode, w.metaMAC)
 		if err != nil {
 			return err
@@ -287,6 +290,29 @@ func (w *WAL) recover() error {
 		// v1 WAL: gapFloor is a single upper bound; seed its exact interval. |
 		// v1 WAL：gapFloor 是单一上界；以精确区间播种子。
 		w.gaps.add(state.gapFloor, state.gapFloor)
+	}
+	// An authenticated directory must never silently downgrade to CRC-only
+	// metadata. Replacing every META slot with a self-consistent v2 slot while
+	// deleting or downgrading the anchor is indistinguishable from a legitimate
+	// pre-MAC directory unless the caller explicitly opts into a one-time
+	// migration. | 已认证目录绝不能静默降级为仅 CRC 元数据。把全部 META 槽替换为
+	// 自洽的 v2 槽并删除或降级锚点，与合法的 MAC 之前目录无法区分，除非调用方显式
+	// 选择一次性迁移。
+	if w.metaMAC != nil && w.metaMAC.enabled {
+		metaAuthenticated := metaValid && meta.macSeen
+		anchorAuthenticated := anchorValid && w.anchorFile != nil && w.anchorFile.macSeen
+		anchorInspected := anchorValid || forceAnchorAuth
+		if anchorInspected && metaValid && anchorValid && metaAuthenticated != anchorAuthenticated && !w.opts.allowUnauthenticatedMetadata {
+			return errs.Detail(ErrAuth,
+				"authenticated and unauthenticated metadata copies disagree; refusing a downgrade | 已认证与未认证元数据副本不一致；拒绝降级")
+		}
+		if !metaAuthenticated && !anchorAuthenticated {
+			dataExists := len(segs) > 0 || state.nextLSN > state.firstLSN || state.commitSeq > 0
+			if dataExists && !w.opts.allowUnauthenticatedMetadata {
+				return errs.Detail(ErrAuth,
+					"no authenticated metadata witness for a non-empty WAL; use WithAllowUnauthenticatedMetadata only for a one-time legacy upgrade | 非空 WAL 没有已认证元数据见证；仅一次性旧目录升级可显式启用 WithAllowUnauthenticatedMetadata")
+			}
+		}
 	}
 	// Deleting every authenticated metadata copy must not silently downgrade to
 	// a CRC-only auto-repair when the caller supplied a metadata key. | 调用方
@@ -610,6 +636,12 @@ func (w *WAL) recover() error {
 		if err := validateSegmentIdentity(seg, f); err != nil {
 			_ = f.Close()
 			return err
+		}
+		if w.opts.maxSegmentReadBytes > 0 && info.Size() > w.opts.maxSegmentReadBytes {
+			_ = f.Close()
+			return errs.Detail(ErrTooLarge,
+				"segment %[1]d is %[2]d bytes, read limit %[3]d | 分段 %[1]d 为 %[2]d 字节，读取上限 %[3]d",
+				seq, info.Size(), w.opts.maxSegmentReadBytes)
 		}
 		out, err := w.scanSegment(context.Background(), seg, f, int64(segmentHeaderSize), info.Size(),
 			scanBase{lastLSN: seg.baseLSN - 1, atHeader: true}, false)
@@ -953,6 +985,11 @@ func sealedEmptyEvidence(seg *segment) bool {
 // summaryFromFile builds a summary from a .wal file, preferring its sidecar. | summaryFromFile
 // 优先使用侧车从 .wal 文件构建摘要。
 func (w *WAL) summaryFromFile(seq uint64, size int64) (*segment, error) {
+	if w.opts.maxSegmentReadBytes > 0 && size > w.opts.maxSegmentReadBytes {
+		return nil, errs.Detail(ErrTooLarge,
+			"segment %[1]d is %[2]d bytes, read limit %[3]d | 分段 %[1]d 为 %[2]d 字节，读取上限 %[3]d",
+			seq, size, w.opts.maxSegmentReadBytes)
+	}
 	path := segmentPath(w.dir, seq)
 	h, _, err := readSegmentHeaderFile(path)
 	if err != nil {
@@ -961,7 +998,7 @@ func (w *WAL) summaryFromFile(seq uint64, size int64) (*segment, error) {
 	seg := newSegmentSummary(seq, h.baseLSN, h.baseLSN-1, size, h.walID, w.dir)
 	seg.createdNano = h.createdNano
 	seg.validated.Store(true)
-	if sc, err := loadSidecar(seg.idxPath); err == nil && sc.seq == seq && sc.baseLSN == h.baseLSN && sc.walID == h.walID {
+	if sc, err := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC); err == nil && sc.seq == seq && sc.baseLSN == h.baseLSN && sc.walID == h.walID {
 		if !sc.checkpoint && sc.segmentBytes == uint64(size) {
 			seg.lastLSN = sc.lastLSN
 			seg.recordCount = sc.recordCount
@@ -1043,6 +1080,12 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		return nil, 0, state.commitSeq, state.firstLSN, err
 	}
 	fileSize := stat.Size()
+	if w.opts.maxSegmentReadBytes > 0 && fileSize > w.opts.maxSegmentReadBytes {
+		_ = f.Close()
+		return nil, 0, state.commitSeq, state.firstLSN, errs.Detail(ErrTooLarge,
+			"segment %[1]d is %[2]d bytes, read limit %[3]d | 分段 %[1]d 为 %[2]d 字节，读取上限 %[3]d",
+			seg.seq, fileSize, w.opts.maxSegmentReadBytes)
+	}
 	// Creation crashes at state.nextSeq are discarded by the earlier probe or by
 	// a directory scan. Reaching this point means a manifest-known segment lost
 	// its header; never emit a retire floor here, because the floor is a prefix
@@ -1140,7 +1183,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// dataSynced 表明其字节已同步时才可使用。该标志位于受 CRC 保护的侧车内，独立于
 	// 打开方选项与 MANIFEST 可用性；未同步封段写下的侧车不会被之后的严格打开提升为
 	// 证据。
-	if sc, err := loadSidecar(seg.idxPath); err == nil && sc.seq == seg.seq && sc.baseLSN == h.baseLSN && sc.walID == walID {
+	if sc, err := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC); err == nil && sc.seq == seg.seq && sc.baseLSN == h.baseLSN && sc.walID == walID {
 		if sc.segmentBytes > uint64(fileSize) {
 			// B5: a crash before the sidecar invalidation can leave a sidecar that
 			// claims bytes past the current file end. Do not trust it as a prefix;
@@ -1322,7 +1365,11 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		seg.metaMu.Lock()
 		seg.syncedSeal = true
 		seg.metaMu.Unlock()
-		data, idxCRC := w.buildFullSidecar(seg)
+		data, idxCRC, buildErr := w.buildFullSidecar(seg)
+		if buildErr != nil {
+			_ = f.Close()
+			return nil, 0, state.commitSeq, state.firstLSN, buildErr
+		}
 		if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err != nil {
 			_ = f.Close()
 			return nil, 0, state.commitSeq, state.firstLSN, err
@@ -1650,7 +1697,7 @@ func (w *WAL) lastNonEmptyKeyID(live []*segment) (uint32, error) {
 			continue
 		}
 		start := int64(segmentHeaderSize)
-		if sc, err := loadSidecar(seg.idxPath); err == nil && len(sc.sparse) > 0 {
+		if sc, err := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC); err == nil && len(sc.sparse) > 0 {
 			start = sc.sparse[len(sc.sparse)-1].offset
 		}
 		f, err := os.Open(seg.path)

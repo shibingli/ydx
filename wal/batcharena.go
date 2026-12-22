@@ -28,7 +28,7 @@ var (
 // 批次复用区的保留与错误边界。仅当两个区域都不超过 batchArenaKeep 时才在批次间
 // 保留；峰值大小的批次直接丢弃，由 GC 回收，而不是长期钉住峰值内存。
 const (
-	batchArenaKeep = 1 << 20
+	batchArenaKeep = 4 << 20
 )
 
 // errBatchArenaExhausted reports that the precomputed staging bound was too
