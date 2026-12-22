@@ -275,9 +275,14 @@ func (n *Node) handleSnapshotResp(m *Message) {
 		pr.snapshotErr = nil
 		pr.snapshotErrIndex = 0
 		pr.snapshotSentAt = time.Time{}
+		pr.snapshotRejectedAt = n.now()
 		pr.resetSnapshotChunks()
 		n.dropSnapshotChunkWindow(m.From)
-		n.maybeSendAppend(m.From)
+		// Do not immediately retry the entire image: a reject can be a permanent
+		// size/configuration error or an in-flight install. Back off for the same
+		// interval as a lost transfer and surface the reason through Status. |
+		// 不要立即重传整份镜像：拒绝可能是永久的大小/配置错误或另一个安装仍在途。
+		// 按丢失传输相同的间隔退避，并通过 Status 暴露原因。
 		return
 	}
 	// A success response must match the snapshot this leader has in flight. A
@@ -300,6 +305,7 @@ func (n *Node) handleSnapshotResp(m *Message) {
 	pr.snapshotErr = nil
 	pr.snapshotErrIndex = 0
 	pr.snapshotSentAt = time.Time{}
+	pr.snapshotRejectedAt = time.Time{}
 	pr.resetSnapshotChunks()
 	n.dropSnapshotChunkWindow(m.From)
 	if m.Index > n.log.lastIndex {

@@ -2,7 +2,9 @@ package wal
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"testing"
@@ -104,7 +106,7 @@ func BenchmarkYdxAppend(b *testing.B) {
 
 func BenchmarkTidwallAppend(b *testing.B) {
 	dir := b.TempDir()
-	l, err := tidwal.Open(dir, &tidwal.Options{SegmentSize: 1 << 30})
+	l, err := tidwal.Open(dir, &tidwal.Options{SegmentSize: 1 << 30, NoSync: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -115,9 +117,10 @@ func BenchmarkTidwallAppend(b *testing.B) {
 		if err := l.Write(uint64(i+1), benchPayload); err != nil {
 			b.Fatal(err)
 		}
-		// ydx defaults to SyncAlways; an explicit Sync keeps the comparison
-		// durable for all three implementations. | ydx 默认 SyncAlways；显式 Sync
-		// 使三种实现都按持久语义比较。
+		// NoSync disables tidwall's internal per-write fsync; the explicit Sync
+		// is the only durable sync, matching ydx's SyncAlways per append. |
+		// NoSync 关闭 tidwall 每次写入的内部 fsync；显式 Sync 是唯一的持久同步，
+		// 与 ydx 每次 Append 的 SyncAlways 对齐。
 		if err := l.Sync(); err != nil {
 			b.Fatal(err)
 		}
@@ -126,7 +129,7 @@ func BenchmarkTidwallAppend(b *testing.B) {
 
 func BenchmarkRosedbAppend(b *testing.B) {
 	dir := b.TempDir()
-	w, err := rosewal.Open(rosewal.Options{DirPath: dir, SegmentSize: 1 << 30, SegmentFileExt: ".SEG", Sync: true})
+	w, err := rosewal.Open(rosewal.Options{DirPath: dir, SegmentSize: 1 << 30, SegmentFileExt: ".SEG", Sync: false})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -137,8 +140,10 @@ func BenchmarkRosedbAppend(b *testing.B) {
 		if _, err := w.Write(benchPayload); err != nil {
 			b.Fatal(err)
 		}
-		// Match ydx's default SyncAlways durability. | 与 ydx 默认 SyncAlways
-		// 持久性对齐。
+		// Sync:false avoids rosedb's internal per-write fsync; the explicit
+		// Sync is the only durable sync, matching ydx's SyncAlways. |
+		// Sync:false 关闭 rosedb 每次写入的内部 fsync；显式 Sync 是唯一的持久同步，
+		// 与 ydx 的 SyncAlways 对齐。
 		if err := w.Sync(); err != nil {
 			b.Fatal(err)
 		}
@@ -222,7 +227,7 @@ func BenchmarkYdxAppendBatch512NoSyncWriteBuf(b *testing.B) {
 
 func BenchmarkTidwallWriteBatch512(b *testing.B) {
 	dir := b.TempDir()
-	l, err := tidwal.Open(dir, &tidwal.Options{SegmentSize: 1 << 30})
+	l, err := tidwal.Open(dir, &tidwal.Options{SegmentSize: 1 << 30, NoSync: true})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -231,8 +236,11 @@ func BenchmarkTidwallWriteBatch512(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	index := uint64(1)
+	// WriteBatch clears the batch on success; reusing it removes a large
+	// per-iteration allocation that is not part of the library's write path. |
+	// WriteBatch 成功后会清空批次；复用它可去掉不属于库写路径的每轮大分配。
+	var batch tidwal.Batch
 	for i := 0; i < b.N; i++ {
-		var batch tidwal.Batch
 		for j := 0; j < 512; j++ {
 			batch.Write(index, benchPayload)
 			index++
@@ -284,6 +292,35 @@ func BenchmarkYdxAppendParallel8(b *testing.B) {
 		for pb.Next() {
 			if _, err := w.Append(ctx, ydxwal.Record{Data: benchPayload}); err != nil {
 				b.Fatal(err)
+			}
+		}
+	})
+}
+
+// BenchmarkYdxAppendBatch512Parallel measures concurrent 512-record callers.
+// It exercises the group-commit record limit: with the old 512-record cap one
+// caller filled a group by itself and concurrent batches could not share an
+// fsync. | BenchmarkYdxAppendBatch512Parallel 测量并发 512 条调用方。它覆盖组提交
+// 记录上限：旧的 512 条上限会被单个调用方填满，并发批次无法共享一次 fsync。
+func BenchmarkYdxAppendBatch512Parallel(b *testing.B) {
+	dir := b.TempDir()
+	w, err := ydxwal.Open(dir, ydxwal.WithSegmentMaxBytes(1<<30), ydxwal.WithCheckpointBytes(1<<30))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	batch := make([]ydxwal.Record, 512)
+	for i := range batch {
+		batch[i] = ydxwal.Record{Data: benchPayload}
+	}
+	b.SetBytes(int64(len(benchPayload) * len(batch)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := w.AppendBatch(context.Background(), batch); err != nil {
+				b.Fatal(err)
+				return
 			}
 		}
 	})
@@ -534,8 +571,12 @@ func BenchmarkRosedbReadAll10000(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		for _, pos := range positions {
-			if _, err := w.Read(pos); err != nil {
+		reader := w.NewReader()
+		for {
+			if _, _, err := reader.Next(); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
 				b.Fatal(err)
 			}
 		}

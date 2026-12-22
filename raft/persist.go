@@ -257,14 +257,42 @@ func (n *Node) persistHardState() uint64 {
 	return n.persist(PersistBatch{HardState: &hs}, 0, nil)
 }
 
-// enqueueHardState appends one hard-state snapshot without blocking the event
-// loop. The queue is unbounded because hard-state writes are rare and each
-// entry is tiny; a bounded channel could stall elections if the disk wedged. |
-// enqueueHardState 以不阻塞事件循环的方式追加一次硬状态快照。写入罕见且每项很小，
-// 因此队列无界；有界通道在磁盘卡住时可能阻塞选举。
+// maxPendingHardState bounds protocol actions waiting for the dedicated
+// hard-state writer. Each action is small, but a term flood combined with a
+// wedged fsync could otherwise grow the slice without bound. Reaching the cap
+// is a durability failure, so the node stops instead of silently dropping an
+// action that gates a vote or leader transition. |
+// maxPendingHardState 限制等待专用硬状态写协程的协议动作。单个动作很小，但任期洪泛
+// 叠加卡住的 fsync 会让切片无界增长。达到上限属于持久性失败，节点停止而不是静默丢弃
+// 一个投票或领导者转换所需的动作。
+const maxPendingHardState = 8192
+
+// enqueueHardState queues one hard-state snapshot without blocking the event
+// loop. Only the newest snapshot matters: earlier queued snapshots are
+// superseded by the later term/vote/commit, and their waiters are released when
+// the single merged write's sequence is acknowledged. The queue therefore stays
+// at depth one even while the writer is stalled, which removes the term-flood
+// growth path without dropping durability. |
+// enqueueHardState 以不阻塞事件循环的方式排入一次硬状态快照。只有最新快照有意义：
+// 更晚的任期/选票/提交会取代更早的排队快照，而其等待者在合并写入的序号被确认时统一
+// 放行。因此即使写协程停滞，队列深度也保持为一，消除任期洪泛导致的增长路径，同时
+// 不丢弃持久性。
 func (n *Node) enqueueHardState(req hardStateRequest) {
 	n.hardStateMu.Lock()
-	n.hardStateQueue = append(n.hardStateQueue, req)
+	if len(n.hardStateQueue) == 0 {
+		n.hardStateQueue = append(n.hardStateQueue, req)
+	} else {
+		// The new snapshot is monotonic in term/vote/commit and carries a later
+		// sequence. Replacing the whole queued prefix is safe because the single
+		// writer has not taken it yet under this lock. |
+		// 新快照在任期/选票/提交上单调且序号更晚。在此锁下写协程尚未取走排队项，
+		// 因此替换整个排队前缀是安全的。
+		for i := range n.hardStateQueue {
+			n.hardStateQueue[i] = hardStateRequest{}
+		}
+		n.hardStateQueue[0] = req
+		n.hardStateQueue = n.hardStateQueue[:1]
+	}
 	n.hardStateMu.Unlock()
 	select {
 	case n.hardStateNotify <- struct{}{}:
@@ -525,6 +553,19 @@ func (n *Node) deferAction(seq uint64, fn func(error)) {
 		// other's action before its own write is durable. | 硬状态完成独立于 WAL
 		// 流水线；共享 WAL 前缀列表会让一个写协程的确认在另一个写入持久化之前放行
 		// 其动作。
+		if len(n.pendingHardState) >= maxPendingHardState {
+			// The disk has not completed even the bounded hard-state queue. A
+			// dropped action could omit a vote response or a leader transition, so
+			// fail the node instead of continuing without the durability proof. |
+			// 磁盘甚至没有完成有界硬状态队列。丢弃动作可能漏掉投票应答或领导者转换，
+			// 因此让节点失败，而不是在缺少持久性证明时继续。
+			err := errs.Detail(ErrStorage,
+				"hard-state waiter queue exceeds %[1]d entries | 硬状态等待队列超过 %[1]d 项",
+				maxPendingHardState)
+			n.metrics.persistErrors.Add(1)
+			n.fatal(err)
+			return
+		}
 		n.pendingHardState = append(n.pendingHardState, deferredAction{seq: seq, fn: fn})
 		return
 	}

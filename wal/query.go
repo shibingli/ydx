@@ -839,7 +839,7 @@ func (w *WAL) ensureKeyIndex(ctx context.Context, seg *segment) (bool, func(), e
 	if overflow {
 		return false, func() {}, nil
 	}
-	f, err := os.Open(seg.path)
+	f, err := openMetadataRead(seg.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, func() {}, errs.Detail(ErrMissingSegment, "segment %[1]d is missing | 分段 %[1]d 缺失", seg.seq)
@@ -1025,7 +1025,7 @@ func (w *WAL) Verify(ctx context.Context) error {
 		if size <= int64(segmentHeaderSize) {
 			continue
 		}
-		f, err := os.Open(seg.path)
+		f, err := openMetadataRead(seg.path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				return errs.Detail(ErrMissingSegment, "segment %[1]d is missing | 分段 %[1]d 缺失", seg.seq)

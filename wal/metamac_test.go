@@ -245,11 +245,18 @@ func TestMetadataMACAnchor(t *testing.T) {
 
 	t.Run("forged anchor fails", func(t *testing.T) {
 		dir := newWAL(t)
-		raw, off, _ := topAnchorSlot(t, dir)
+		raw, _, _ := topAnchorSlot(t, dir)
 		out := append([]byte(nil), raw...)
-		gapCount := int(binary.LittleEndian.Uint32(out[off+ancOffGapCount:]))
-		macOff := off + int(anchorHeaderSize) + gapCount*ancGapSize + anchorTrailerSize
-		out[macOff] ^= 0xff
+		// Corrupt both slots: a single torn tag is recoverable from the other
+		// authenticated generation, so rejection must be tested with no survivor.
+		// | 破坏两个槽：单个撕裂标签可由另一已认证代次恢复，因此拒绝场景必须
+		// 没有幸存槽。
+		for slot := 0; slot < 2; slot++ {
+			off := slot * anchorSlotMaxSize
+			gapCount := int(binary.LittleEndian.Uint32(out[off+ancOffGapCount:]))
+			macOff := off + int(anchorHeaderSize) + gapCount*ancGapSize + anchorTrailerSize
+			out[macOff] ^= 0xff
+		}
 		if err := os.WriteFile(anchorPath(dir), out, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -366,8 +373,8 @@ func TestMetadataMACRejectsUnauthenticatedAnchorInjection(t *testing.T) {
 	// Even the explicit legacy-upgrade option must not accept a forged high
 	// water that the recovered records cannot prove. | 即使显式允许旧式元数据，
 	// 也不得接受恢复记录无法证明的伪造高水位。
-	if _, err := Open(dir, WithMetadataKey(key), WithAllowUnauthenticatedMetadata(true)); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("explicit upgrade err = %v, want ErrCorrupt for unprovable high water", err)
+	if _, err := Open(dir, WithMetadataKey(key), WithAllowUnauthenticatedMetadata(true)); !errors.Is(err, ErrAuth) {
+		t.Fatalf("explicit upgrade err = %v, want ErrAuth; a v1 anchor must not supply a high water", err)
 	}
 }
 

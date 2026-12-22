@@ -10,7 +10,7 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
 
 | 实现 | 版本 | 说明 |
 |---|---|---|
-| ydx/wal | v0.3.16 | 本仓库实现；默认 `SyncAlways`，每批一次 fsync |
+| ydx/wal | v0.3.17（工作树待发布） | 本仓库实现；默认 `SyncAlways`，每批一次 fsync |
 | `github.com/tidwall/wal` | v1.2.1 | 单文件追加 + 内存段缓存（默认 `SegmentCacheSize=2`） |
 | `github.com/rosedblabs/wal` | v1.3.8 | 分段追加 + 位置句柄式读取 |
 
@@ -19,7 +19,10 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
 - `Append`：单条 256 B 记录逐条写入，默认同步策略（每次确认前 fsync）。
 - `AppendBatch512` / `WriteBatch512` / `WriteAll512`：512 条 256 B 记录为一批，每批一次
   写入 + 一次 fsync（tidwall `WriteBatch`、rosedb `PendingWrites`+`WriteAll`+`Sync`）。
-- `AppendParallel8`：8 个 goroutine 并发 `Append`，考察组提交合并效率。
+- `AppendParallel8`：`b.RunParallel` 并发 `Append`，实际并发由 `GOMAXPROCS` 决定，
+  名称保留历史含义；考察组提交合并效率。
+- `AppendBatch512Parallel`：并发调用方各自提交 512 条记录，考察组提交记录上限能否
+  让多个批次共享一次 fsync。
 - `ReadRandom` / `ReadRandomSealed`：预填 10000 条后随机读取；后者关闭并重新打开 WAL，
   使侧车与缓存走冷启动路径。
 - `Scan10000`：从首条顺序扫描 10000 条；tidwall 对应 `ReadAll10000`，rosedb 对应
@@ -28,6 +31,42 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
 - `QueryKeyIndex` / `QueryKeyLinear`：预填 10000 条、每条不同 Key；前者开启
   `WithKeyIndex` 走索引，后者关闭索引走线性扫描。
 - 全部场景 `b.ReportAllocs()`；读写均使用真实文件，不开内存模拟。
+
+## 2026-12-23 公平性修复后复测（Linux 32 核，NVMe）
+
+本轮的基准 harness 修复了三个会直接改变结论的问题：
+
+1. tidwall 与 rosedb 之前在 `Write/WriteBatch` 内部已执行一次 fsync，外层又调用
+   `Sync`，每条记录实际同步两次。现在两者以 `NoSync/Sync:false` 打开，只由外层
+   `Sync` 计一次持久同步；ydx 仍为 `SyncAlways` 每次一批一次 fsync。
+2. tidwall `Batch` 移到循环外复用（`WriteBatch` 成功后自动 `Clear`），不再每轮
+   重新分配约 1.3 MB。
+3. rosedb 的顺序扫描改用 `NewReader/Next`，不再逐位置 `Read`；tidwall 的扫描仍
+   命中活动段内存缓存，单独标注。
+
+环境：AMD Ryzen AI MAX+ 395、Linux、Go 1.27.5、`GOMAXPROCS=16`，`TMPDIR` 在
+NVMe `/data`，`-benchtime=2s -count=3`，取中位数。
+
+| 场景 | ydx/wal | tidwall/wal | rosedblabs/wal | 备注 |
+|---|---:|---:|---:|---|
+| Append（256 B，显式 Sync） | **1.05 ms** | 1.02 ms | 1.06 ms | 三者均只一次 fsync |
+| AppendBatch512（同步） | 1.21 ms（108 MB/s） | 1.14 ms（114 MB/s） | **1.04 ms（125 MB/s）** | ydx 0 alloc；rosedb 513 alloc |
+| AppendBatch512（NoSync） | **84 µs（1.56 GB/s）** | — | — | 0 alloc |
+| AppendBatch512Parallel（默认同步） | **250 µs（523 MB/s）** | — | — | 并发批次共享组提交 |
+| AppendParallel8（`RunParallel`） | **134 µs** | — | — | 0 alloc |
+| ReadRandom（10000 条） | **480 ns** | — | 768 ns | ydx 1 alloc；rosedb 3 alloc |
+| Scan10000 | 1.29 ms（12 allocs） | **0.37 ms（10000 allocs）** | 5.41 ms（40081 allocs） | tidwall 为内存缓存命中 |
+| Open1000（打开+关闭） | **22.5 µs（139 allocs）** | 37.4 µs（32） | 5.4 µs（25） | rosedb 不做完整元数据/锚点校验 |
+
+结论：
+
+- 公平口径下单条同步写三者同一量级；ydx 的记录头与提交标记使其批量同步写比
+  rosedb 慢约 16%，但保持 **0 allocs/op**，rosedb 每批 513 次分配。
+- 组提交记录上限从 512 提升到 4096 后，并发 `AppendBatch512` 从旧默认的
+  ~1.26 ms 降到 250 µs（约 5×），这是本轮最大的写吞吐改进；单请求/低并发不受影响。
+- 读路径仍领先 rosedb；顺序扫描比 rosedb 快约 4×，但 tidwall 的“整段内存缓存”
+  不能与真实文件扫描等同。
+- Open 比 rosedb 慢是完整 META/MANIFEST/锚点校验与恢复信任成本；不得为跑分删除。
 
 ## 2026-12-22 真实 NVMe fsync 复测（同一台 32 核 AMD 主机）
 

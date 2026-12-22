@@ -24,9 +24,18 @@ import (
 // Windows 暂存上限。maxStagingJoinBytes 来自大小策略；分片很多且分片较小的更大
 // 批次通过有界分块缓冲合并写出，使系统调用数随字节数而非分片数增长。
 const (
-	writeChunkJoinBytes   = 256 << 10
-	chunkJoinMinParts     = 512
-	chunkJoinMaxPartBytes = 4 << 10
+	writeChunkJoinBytes = 256 << 10
+	chunkJoinMinParts   = 512
+	// chunkJoinMaxPartBytes and chunkJoinMaxTotalBytes cover the 4-16 MiB
+	// many-small-parts range that previously fell through to one WriteFile per
+	// part. At 4 MiB and 8 KiB records the old 4 KiB average limit missed by
+	// 30 KiB and issued 1024 writes; the bounded chunk buffer avoids that cliff
+	// while still capping the copy. | chunkJoinMaxPartBytes 与
+	// chunkJoinMaxTotalBytes 覆盖此前会退化为逐分片 WriteFile 的 4–16 MiB
+	// 多小分片区间。4 MiB、8 KiB 记录时旧的 4 KiB 平均上限只差 30 KiB 就失效，
+	// 导致 1024 次写；有界分块缓冲消除该悬崖，同时限制复制量。
+	chunkJoinMaxPartBytes  = 64 << 10
+	chunkJoinMaxTotalBytes = 16 << 20
 )
 
 // initPlatform records Windows capabilities. | initPlatform 记录 Windows 能力。
@@ -67,7 +76,8 @@ func (e *defaultEngine) WriteAt(f *os.File, parts [][]byte, off int64, syncData 
 			if err != nil {
 				return wrapStorage("WriteAt", err)
 			}
-		case len(parts) >= chunkJoinMinParts && total <= int64(len(parts))*chunkJoinMaxPartBytes:
+		case len(parts) >= chunkJoinMinParts && total <= chunkJoinMaxTotalBytes &&
+			total <= int64(len(parts))*chunkJoinMaxPartBytes:
 			// Too large for one staging copy, but still many small parts: stream
 			// them through a bounded chunk buffer. A batch with large average
 			// parts keeps the direct path to avoid copying the whole payload. |

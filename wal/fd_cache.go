@@ -55,7 +55,7 @@ func (c *fdCache) acquire(seq uint64) (*fdEntry, error) {
 	}
 	c.mu.Unlock()
 
-	f, err := os.Open(segmentPath(c.dir, seq))
+	f, err := openMetadataRead(segmentPath(c.dir, seq))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, errs.Detail(ErrMissingSegment, "segment %d is missing | 分段 %d 缺失", seq, seq)

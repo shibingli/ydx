@@ -42,6 +42,7 @@ type Node struct {
 	readCh          chan *readRequest
 	tickCh          chan struct{}
 	outCh           chan outboundBatch
+	readBatchCh     chan forwardedRead
 	persistNotify   chan struct{}
 	persistAckCh    chan persistAck
 	hardStateNotify chan struct{}
@@ -60,6 +61,7 @@ type Node struct {
 	doneCh          chan struct{}
 	closeDoneCh     chan struct{}
 	applyQueue      *applyQueue
+	applyProgressCh chan struct{}
 	applySnapshotCh chan *snapshotRequest
 	applyDoneCh     chan struct{}
 	snapshotDoneCh  chan struct{}
@@ -111,18 +113,29 @@ type Node struct {
 	preVoteExpandTick uint64
 	pendingReadLimit  int
 
-	id            NodeID
-	group         GroupID
-	termAtomic    atomic.Uint64
-	leaderAtomic  atomic.Uint64
-	commitAtomic  atomic.Uint64
-	applied       atomic.Uint64
-	lastSnapshot  atomic.Uint64
-	remoteReadSeq atomic.Uint64
+	id           NodeID
+	group        GroupID
+	termAtomic   atomic.Uint64
+	leaderAtomic atomic.Uint64
+	commitAtomic atomic.Uint64
+	applied      atomic.Uint64
+	// commitNotifyPending coalesces every commit advance in one event-loop pass
+	// into a single heartbeat broadcast per follower. | commitNotifyPending 把单个
+	// 事件循环批次内的所有提交推进合并为每个跟随者一次心跳广播。
+	commitNotifyPending bool
+	lastSnapshot        atomic.Uint64
+	remoteReadSeq       atomic.Uint64
 	// inboundBytes counts payload bytes queued for durability but not yet
 	// written, bounding memory retained on behalf of peers. | inboundBytes 统计已
 	// 排队但尚未写入的负载字节，约束代表对端保留的内存。
 	inboundBytes atomic.Int64
+	// recvBytes counts payload bytes of decoded messages still waiting in the
+	// control, priority, or ordinary receive lanes. Together with inboundBytes
+	// and the apply queue's byte cap it closes the gap where MessageQueue entries
+	// were bounded only by count. | recvBytes 统计仍等待在控制、优先级或普通接收
+	// 通道中的已解码消息负载字节。它与 inboundBytes 及 apply 队列字节上限共同消除
+	// MessageQueue 仅按条数约束的缺口。
+	recvBytes atomic.Int64
 	// leaseDeadline publishes the current leader lease to client goroutines.
 	// It is nil unless a quorum round has confirmed the latest heartbeat after
 	// the current term committed and no leadership transfer is active. |
@@ -455,6 +468,7 @@ func New(cfg Config) (*Node, error) {
 		proposals:              newProposalQueue(cfg.ProposalQueue),
 		readCh:                 make(chan *readRequest, 256),
 		tickCh:                 make(chan struct{}, 1),
+		readBatchCh:            makeReadBatchChannel(&cfg),
 		outCh:                  make(chan outboundBatch, cfg.OutboundQueue),
 		persistNotify:          make(chan struct{}, 1),
 		persistAckCh:           make(chan persistAck, 256),
@@ -473,6 +487,7 @@ func New(cfg Config) (*Node, error) {
 		stopCh:                 make(chan struct{}),
 		doneCh:                 make(chan struct{}),
 		closeDoneCh:            make(chan struct{}),
+		applyProgressCh:        make(chan struct{}, 1),
 		applySnapshotCh:        make(chan *snapshotRequest, 16),
 		applyDoneCh:            make(chan struct{}),
 		snapshotDoneCh:         make(chan struct{}, 1),
@@ -497,7 +512,7 @@ func New(cfg Config) (*Node, error) {
 		maxSnapshotReceive:     maxSnapshotReceive,
 		pendingReadLimit:       cfg.pendingReadLimit(),
 	}
-	n.applyQueue = newApplyQueue()
+	n.applyQueue = newApplyQueue(cfg.MaxInboundBytes)
 	n.autoCampaign = false
 	// Recovery arms this timer for every path that has a membership; a Join
 	// node with empty storage keeps it stopped until it is added. | 恢复会为所有
@@ -576,6 +591,9 @@ func New(cfg Config) (*Node, error) {
 	if n.hardStateAsync {
 		workers++
 	}
+	if n.readBatchCh != nil {
+		workers++
+	}
 	n.wg.Add(workers + 1)
 	go n.applyLoop()
 	go n.persistLoop()
@@ -583,6 +601,9 @@ func New(cfg Config) (*Node, error) {
 	go n.tickerLoop()
 	go n.snapshotLoaderLoop()
 	go n.snapshotStageLoop()
+	if n.readBatchCh != nil {
+		go n.readBatchLoop()
+	}
 	if n.hardStateAsync {
 		go n.hardStateLoop()
 	}
@@ -682,6 +703,9 @@ func (n *Node) recover(rec Recovery) error {
 // bootstrap creates the initial configuration entry for a brand-new cluster.
 // | bootstrap 为全新集群创建初始配置日志项。
 func (n *Node) bootstrap() error {
+	if err := validateNewClusterPeers(n.cfg.Peers); err != nil {
+		return err
+	}
 	voters := []NodeID{n.id}
 	addrs := make(map[NodeID]string, len(n.cfg.Peers))
 	for _, p := range n.cfg.Peers {
@@ -810,7 +834,7 @@ func (n *Node) replayConfig(entries []Entry) error {
 			if err != nil {
 				return err
 			}
-			next, err := conf.apply(cc)
+			next, err := conf.applyReplay(cc)
 			if err != nil {
 				return errs.Wrap(err, ErrCorrupt)
 			}
@@ -913,7 +937,7 @@ func (n *Node) appendConfig(entries []Entry, from uint64) error {
 			if err != nil {
 				return err
 			}
-			next, err := conf.apply(cc)
+			next, err := conf.applyReplay(cc)
 			if err != nil {
 				return errs.Wrap(err, ErrCorrupt)
 			}
@@ -1094,20 +1118,39 @@ func (n *Node) stepPtr(m *Message) {
 	}
 	// A member that holds the shared secret must not be able to retain an
 	// unbounded persist backlog by sending data faster than the disk persists
-	// it. This budget covers bytes already queued for durability; decoded
-	// messages still waiting in the bounded receive lanes are bounded separately
-	// by MessageQueue/OutboundQueue and by the transport's pre-authentication
-	// byte budget. The check is intentionally advisory: one message may overshoot
-	// while it is being admitted, but repeated appends cannot grow the queue
-	// proportionally without bound. | 持有共享密钥的成员不得以高于磁盘持久化的速率
-	// 发送数据来保留无界持久化积压。该预算覆盖已排入持久化的字节；仍等待在有界接收
-	// 通道中的已解码消息由 MessageQueue/OutboundQueue 与传输层认证前字节预算单独约束。
-	// 该检查有意保持近似：单条消息在准入时可能越界，但重复追加不会让队列按比例无界增长。
+	// it. The first budget covers bytes already queued for durability; the
+	// second covers decoded messages waiting in a receive lane. Counting both
+	// closes the gap where MessageQueue slots multiplied by MaxBatchBytes could
+	// retain gigabytes even though the persist budget was empty. Each check is
+	// intentionally one-message advisory so a burst can overshoot briefly, but
+	// sustained traffic cannot grow either stage without bound. |
+	// 持有共享密钥的成员不得以高于磁盘持久化的速率发送数据来保留无界持久化积压。
+	// 第一个预算覆盖已排入持久化的字节；第二个覆盖等待在接收通道中的已解码消息。
+	// 两者同时记账，消除“空持久预算下 MessageQueue 槽位 × MaxBatchBytes 可保留数 GB”
+	// 的缺口。每个检查有意按单条消息近似，允许突发短暂越界，但持续流量不能让任一阶段
+	// 无界增长。
 	if isDataMessage(m.Type) && n.cfg.MaxInboundBytes > 0 {
 		if n.inboundBytes.Load() >= n.cfg.MaxInboundBytes {
 			n.metrics.messagesDropped.Add(1)
 			releaseMessage(m)
 			return
+		}
+	}
+	// Charge only payload-bearing messages. Charging control traffic let a data
+	// flood evict the heartbeat/ReadIndex contexts that resolve the very reads
+	// waiting behind it; control and priority lanes already have own bounds. |
+	// 只对携带负载的消息记账。对控制流量记账会让数据洪泛挤掉解决同一读请求的
+	// 心跳/ReadIndex 上下文；控制与优先级通道已有各自上限。
+	if isDataMessage(m.Type) {
+		if charge := inboundMessageBytes(m); charge > 0 {
+			if n.cfg.MaxInboundBytes > 0 &&
+				n.recvBytes.Add(charge) > n.cfg.MaxInboundBytes {
+				n.recvBytes.Add(-charge)
+				n.metrics.messagesDropped.Add(1)
+				releaseMessage(m)
+				return
+			}
+			m.recvCharge = charge
 		}
 	}
 	n.metrics.messagesIn.Add(1)
@@ -1124,7 +1167,7 @@ func (n *Node) stepPtr(m *Message) {
 		case n.priorityCh <- m:
 		default:
 			n.metrics.messagesDropped.Add(1)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 		}
 		return
 	}
@@ -1133,7 +1176,7 @@ func (n *Node) stepPtr(m *Message) {
 		case n.controlCh <- m:
 		default:
 			n.metrics.messagesDropped.Add(1)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 		}
 		return
 	}
@@ -1141,7 +1184,7 @@ func (n *Node) stepPtr(m *Message) {
 	case n.recvCh <- m:
 	default:
 		n.metrics.messagesDropped.Add(1)
-		releaseMessage(m)
+		n.releaseInboundMessage(m)
 	}
 }
 

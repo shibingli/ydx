@@ -1,8 +1,15 @@
 # ydx/raft 基准：Dragonboat v4、etcd raft、hashicorp/raft、并发与 WAL
 
-本模块在**相同条件**下对比 `ydx/raft`、`go.etcd.io/raft/v3 v3.7.0`、
+本模块对比 `ydx/raft`、`go.etcd.io/raft/v3 v3.7.0`、
 `github.com/hashicorp/raft v1.8.0` 与 `github.com/lni/dragonboat/v4`，并单独测量
 并发/并行扩展性与 FileStorage WAL。
+
+> **口径修正（2026-12-23）**：Dragonboat 使用持久化 Pebble LogDB、回环 TCP 与
+> 不同的选举节奏，**不属于** ydx/etcd/hashicorp 的内存 Raft 同条件类别。下方旧主表
+> 中的 Dragonboat 列只作量级参考，不能用于“快 N 倍”的结论；新增复测表不再并列
+> Dragonboat。`BenchmarkYdxThreeNodeMixed` 与 `Pipelined` 的计时器此前在
+> `StopTimer` 后只调用 `ResetTimer`、没有 `StartTimer`，会输出 0 ns/op；该缺陷已
+> 修复，本节的数字来自修复后的计时器。
 
 - 实测日期：2026-11-05
 - 环境：AMD AI Max 395，32 核，30 GiB，Ubuntu，Go 1.27.3 linux/amd64，
@@ -61,8 +68,46 @@
   事件循环往返的约 3 µs 降到 **16–23 ns、0 alloc**，读吞吐可随核扩展。
 - 读轮次采用读位置模型：旧心跳的延迟 ACK 无法放行新读；租约只在当前任期已提交
   且无法定人数转移时发布，转移中止时立即清除。
-- 跟随者读仍需一次 RTT（约 1.8 µs），这是线性一致转发的固有成本。
+- 跟随者读仍需一次 RTT（约 1.8 µs），这是线性一致转发的固有成本；2026-12-23
+  的请求/响应合批复测见 §1.3（三节点约 0.8–1.2 µs，2 allocs）。
 - Dragonboat 使用持久化 Pebble LogDB 与回环 TCP，不属于本内存类别，未并入本表。
+
+### 1.3 2026-12-23 读合批、心跳与快照修复后复测（Linux 32 核，本地源码）
+
+环境：AMD Ryzen AI MAX+ 395（32 逻辑核）、Linux、Go 1.27.5、`GOMAXPROCS=16`，
+仓库外 `go.work` 直接使用工作树源码；内存存储 + 内存传输，64 B 提案，
+`-benchtime=100000x -count=3`，取中位数。
+
+| 场景 | ydx/raft | 说明 |
+|---|---:|---|
+| 单节点顺序 | 3.16 µs (8 allocs) | 客户端同步等待 |
+| 单节点并行 | 0.90 µs (5) | |
+| 三节点顺序 | 13.74 µs (25) | |
+| 三节点并行 | 3.05 µs (11) | 1.23–1.29 条消息/提案（修复前约 1.6–1.8） |
+| 五节点并行 | 3.52 µs (13) | |
+| 领导者租约读（单节点） | 10.1 ns (0) | |
+| 领导者租约读（三节点） | 13.9 ns (0) | |
+| 跟随者转发读（默认合批） | **0.77–1.17 µs (2 allocs)** | 请求与响应均按批 |
+| 跟随者转发读（`DisableReadBatch`） | 1.68–2.10 µs (7 allocs) | 旧逐读路径 |
+| 混合读 50% | 1.50–1.57 µs (5) | 领导者在本地 |
+| 混合读 90% | 0.33–0.36 µs (1) | |
+| 混合读 100% | 12.5–13.2 ns (0) | 租约快路径 |
+| 流水线提案 | 1.61–1.90M ops/s (9) | 修复计时器后实测，不再报 0 ns/op |
+
+持久化三节点（同一主机三份 FileStorage，`TMPDIR` 在 NVMe `/data`，
+`-benchtime=30000x -count=3`）：
+
+| 场景 | ns/op | 聚合吞吐 |
+|---|---:|---:|
+| `sync` 顺序 | 2.09 ms | ~478 ops/s（每提案一次客户端闭环 fsync） |
+| `sync/parallel` | 256–276 µs | 3.6–3.9k ops/s |
+| `nosync` 顺序 | 18.4 µs | ~54k ops/s |
+| `nosync/parallel` | 3.1 µs | ~320k ops/s |
+
+跟随者读合批要点：单条读在队列中独自存在时立即转发，不增加定时器延迟；
+`MaxReadBatch` 默认 64；旧领导者不认识 `MsgReadIndexBatch`，滚动升级期间在
+新节点设置 `DisableReadBatch`（`NodeHost` 的 `GroupConfig` 同样支持）。批内所有
+调用共享一个领导权确认轮次与一个索引，线性一致性不变。
 
 ### 1.2 2026-11-07 调度与内存优化后复测（Windows 11，16 逻辑核）
 

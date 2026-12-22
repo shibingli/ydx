@@ -333,6 +333,22 @@ func (m *membership) checkAddressUnique(id NodeID, addr string) error {
 // apply returns the configuration produced by cc. It never mutates the receiver.
 // | apply 返回 cc 产生的配置，不会修改接收者。
 func (m *membership) apply(cc ConfChange) (*membership, error) {
+	return m.applyInternal(cc, true)
+}
+
+// applyReplay re-applies a historical membership entry. Duplicate canonical
+// addresses were legal before v0.1.30, so replay must accept them and let the
+// operator repair them with UpdateNodeAddress after startup. Every other
+// structural check still runs. | applyReplay 重放历史成员变更项。规范地址重复在
+// v0.1.30 之前是合法的，因此重放必须接受它们，让运维在启动后用 UpdateNodeAddress
+// 修复；其它结构校验仍然执行。
+func (m *membership) applyReplay(cc ConfChange) (*membership, error) {
+	return m.applyInternal(cc, false)
+}
+
+// applyInternal builds the next configuration, optionally enforcing address
+// uniqueness. | applyInternal 构建下一份配置，可选强制地址唯一性。
+func (m *membership) applyInternal(cc ConfChange, checkAddresses bool) (*membership, error) {
 	next := m.clone()
 	switch cc.Type {
 	case ConfChangeAddNode:
@@ -342,8 +358,10 @@ func (m *membership) apply(cc ConfChange) (*membership, error) {
 		if next.joint() {
 			return nil, errs.Detail(ErrConfChangeInProgress, "joint configuration")
 		}
-		if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
-			return nil, err
+		if checkAddresses {
+			if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
+				return nil, err
+			}
 		}
 		next.votersOut = cloneSet(next.voters)
 		next.learnersOut = cloneSet(next.learners)
@@ -394,8 +412,10 @@ func (m *membership) apply(cc ConfChange) (*membership, error) {
 		if next.joint() {
 			return nil, errs.Detail(ErrConfChangeInProgress, "joint configuration")
 		}
-		if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
-			return nil, err
+		if checkAddresses {
+			if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
+				return nil, err
+			}
 		}
 		next.learners[cc.NodeID] = struct{}{}
 		if cc.Addr != "" {
@@ -428,8 +448,10 @@ func (m *membership) apply(cc ConfChange) (*membership, error) {
 		if cc.Addr == "" {
 			return nil, errs.Detail(ErrInvalidConfig, "node %d address is empty", cc.NodeID)
 		}
-		if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
-			return nil, err
+		if checkAddresses {
+			if err := next.checkAddressUnique(cc.NodeID, cc.Addr); err != nil {
+				return nil, err
+			}
 		}
 		next.addrs[cc.NodeID] = cc.Addr
 	default:

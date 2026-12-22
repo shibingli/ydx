@@ -103,7 +103,7 @@ func (w *WAL) runRetention(ctx context.Context) error {
 				Bytes: uint64(size), MinTime: minTime, MaxTime: maxTime,
 				SegmentCRC: crc, WalID: walID,
 			}
-			if !validBackupMarker(seg.bakPath, backupTargetID(w.backupTarget), meta) {
+			if !validBackupMarker(seg.bakPath, backupTargetID(w.backupTarget), meta, w.metaMAC) {
 				w.counters.retentionSkip.Add(1)
 				break
 			}

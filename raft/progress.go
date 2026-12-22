@@ -144,11 +144,12 @@ func (in *inflights) grow() {
 
 // progress tracks replication state for one peer. | progress 跟踪一个对端的复制状态。
 type progress struct {
-	inflights      *inflights
-	snapshotErr    error
-	snapshotSentAt time.Time
-	match          uint64
-	next           uint64
+	inflights          *inflights
+	snapshotErr        error
+	snapshotSentAt     time.Time
+	snapshotRejectedAt time.Time
+	match              uint64
+	next               uint64
 	// sentHigh is the highest index ever sent in an AppendEntries batch. It is
 	// monotonic until a rejection/reset lowers the probe window, and unlike
 	// inflights.end it remains valid after a heartbeat frees the inflight ledger.
@@ -174,6 +175,14 @@ type progress struct {
 	// 重新探测。match 绝不降低；该标志允许 next 低于 match+1，直到 AppendEntries
 	// 确认重新证明该前缀。
 	probeBelowMatch bool
+	// staleHeartbeats counts consecutive heartbeats that reported a tail behind
+	// the send cursor while an AppendEntries batch was still in flight. One such
+	// report is expected on a healthy deep pipeline; rewinding immediately
+	// retransmits the whole window. A second consecutive report without any
+	// progress is treated as a real reset. | staleHeartbeats 统计发送游标之前、
+	// 且仍有 AppendEntries 在途时连续报告较短尾部的次数。健康深流水线出现一次属正常；
+	// 立即回退会重传整个窗口。连续第二次且无进展才视为真实重置。
+	staleHeartbeats uint8
 }
 
 // newProgress builds a follower starting at next. | newProgress 构建从 next 开始的
@@ -212,6 +221,7 @@ func (p *progress) update(match uint64) {
 	}
 	p.state = replicate
 	p.probeBelowMatch = false
+	p.staleHeartbeats = 0
 	p.inflights.freeTo(p.match)
 }
 
@@ -227,6 +237,7 @@ func (p *progress) maybeDecrTo(hint uint64) {
 	if p.state == replicate {
 		p.state = probe
 	}
+	p.staleHeartbeats = 0
 	if p.probeBelowMatch && hint <= p.match {
 		if hint < 1 {
 			hint = 1
@@ -273,6 +284,7 @@ func (p *progress) beginProbeBelow(reported, lastIndex uint64) {
 		next = lastIndex + 1
 	}
 	p.probeBelowMatch = true
+	p.staleHeartbeats = 0
 	p.next = next
 	if next > 0 {
 		p.sentHigh = next - 1
@@ -305,6 +317,8 @@ func (p *progress) advanceProbe(ack uint64) {
 func (p *progress) becomesSnapshot(index uint64) {
 	p.state = snapshot
 	p.pendingSnapshot = index
+	p.snapshotRejectedAt = time.Time{}
+	p.staleHeartbeats = 0
 	p.inflights.reset()
 	if index > p.sentHigh {
 		p.sentHigh = index
@@ -325,6 +339,7 @@ func (p *progress) snapshotDone(index uint64) {
 		p.next = index + 1
 		p.sentHigh = index
 		p.state = probe
+		p.staleHeartbeats = 0
 		p.inflights.reset()
 		p.resetSnapshotChunks()
 		return
@@ -332,12 +347,18 @@ func (p *progress) snapshotDone(index uint64) {
 	p.update(index)
 	// The installed image covers exactly [1, index]. The send cursor must resume
 	// at index+1 even if it was already ahead: entries between index+1 and the
-	// old cursor were never sent to this follower. | 安装的镜像恰好覆盖 [1,index]。
-	// 发送游标必须从 index+1 继续，即使它此前已更靠前：index+1 到旧游标之间的日志项
-	// 从未发送给该跟随者。
+	// old cursor were never sent to this follower. sentHigh must also collapse to
+	// index: an AppendEntries ACK above the snapshot base that was emitted before
+	// the install could otherwise raise match past records the follower no longer
+	// has. | 安装的镜像恰好覆盖 [1,index]。发送游标必须从 index+1 继续，即使它此前
+	// 已更靠前：index+1 到旧游标之间的日志项从未发送给该跟随者。sentHigh 也必须压回
+	// index：安装前发出、高于快照基点的 AppendEntries ACK 否则可能把 match 抬到该
+	// 跟随者已不存在的记录之上。
 	p.next = index + 1
+	p.sentHigh = index
 	p.pendingSnapshot = 0
 	p.state = probe
+	p.staleHeartbeats = 0
 	p.resetSnapshotChunks()
 }
 

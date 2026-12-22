@@ -228,7 +228,12 @@ func (r *Reader) NextContext(ctx context.Context) (Record, error) {
 	defer func() {
 		r.stateMu.Lock()
 		r.inFlight--
-		if r.inFlight == 0 {
+		// Only Close waits on cond. Broadcasting on every record woke a
+		// condition variable that normally has no waiter and showed up in scan
+		// profiles; closing is set under this lock before Close waits. |
+		// 只有 Close 在 cond 上等待。每条记录都 Broadcast 会在通常无人等待的条件变量
+		// 上做无效唤醒，并出现在扫描 profile 中；Close 会先在此锁下设置 closing 再等待。
+		if r.inFlight == 0 && r.closing {
 			r.cond.Broadcast()
 		}
 		r.stateMu.Unlock()
@@ -327,7 +332,7 @@ func (r *Reader) positionalFile(seg *segment) (*os.File, error) {
 		_ = r.aux.Close()
 		r.aux, r.auxSeg = nil, 0
 	}
-	f, err := os.Open(seg.path)
+	f, err := openMetadataRead(seg.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, errs.Detail(ErrMissingSegment, "segment %[1]d is missing | 分段 %[1]d 缺失", seg.seq)
@@ -368,7 +373,7 @@ func (r *Reader) openAt(ctx context.Context) error {
 			return errNoMoreData
 		}
 	}
-	f, err := os.Open(seg.path)
+	f, err := openMetadataRead(seg.path)
 	if err != nil {
 		seg.release(r.w)
 		if os.IsNotExist(err) {
@@ -458,7 +463,7 @@ func (r *Reader) advanceSegment(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	off := r.w.startOffset(ctx, next, r.from)
-	f, err := os.Open(next.path)
+	f, err := openMetadataRead(next.path)
 	if err != nil {
 		next.release(r.w)
 		if os.IsNotExist(err) {
@@ -705,7 +710,7 @@ func (w *WAL) ensureDense(ctx context.Context, seg *segment) {
 	size := seg.size
 	count := seg.recordCount
 	seg.metaMu.RUnlock()
-	f, err := os.Open(seg.path)
+	f, err := openMetadataRead(seg.path)
 	if err != nil {
 		return
 	}

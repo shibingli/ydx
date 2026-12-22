@@ -479,27 +479,43 @@ func (n *Node) handleHeartbeatResp(m *Message) {
 	// AppendEntries. | 新成员或落后成员会在心跳响应中报告最后索引。将 next 回退到
 	// 跟随者能够校验的位置；否则新加入节点永远收不到第一条 AppendEntries。
 	if m.Index < pr.next-1 {
-		next := m.Index + 1
-		if next < 1 {
-			next = 1
-		}
-		if next > n.log.lastIndex+1 {
-			next = n.log.lastIndex + 1
-		}
-		if pr.probeBelowMatch {
-			if next >= pr.match+1 {
-				// The report reached the known match; the re-probe can resume
-				// normal replication from it. | 报告已达到既有 match；重新探测可从该
-				// 位置恢复正常复制。
-				pr.probeBelowMatch = false
+		// A healthy deep pipeline frequently answers a heartbeat with the tail
+		// from before the in-flight append. One such report is not a reset;
+		// rewinding immediately retransmits the entire window. Require a second
+		// consecutive report without progress before probing, except when there
+		// is no in-flight batch or the report is below the known match. |
+		// 健康的深流水线经常以在途追加之前的尾部回应心跳。一次这样的报告不是重置；
+		// 立即回退会重传整个窗口。连续第二次且无进展才重新探测，除非没有在途批次或
+		// 报告低于已知 match。
+		staleOnly := pr.state == replicate && !pr.probeBelowMatch &&
+			pr.inflights.count > 0 && m.Index >= pr.match && pr.staleHeartbeats == 0
+		if staleOnly {
+			pr.staleHeartbeats++
+		} else {
+			pr.staleHeartbeats = 0
+			next := m.Index + 1
+			if next < 1 {
+				next = 1
 			}
-		} else if next < pr.match+1 {
-			next = pr.match + 1
+			if next > n.log.lastIndex+1 {
+				next = n.log.lastIndex + 1
+			}
+			if pr.probeBelowMatch {
+				if next >= pr.match+1 {
+					// The report reached the known match; the re-probe can resume
+					// normal replication from it. | 报告已达到既有 match；重新探测可从该
+					// 位置恢复正常复制。
+					pr.probeBelowMatch = false
+				}
+			} else if next < pr.match+1 {
+				next = pr.match + 1
+			}
+			pr.next = next
+			pr.state = probe
+			pr.inflights.reset()
 		}
-		pr.next = next
-		pr.state = probe
-		pr.inflights.reset()
 	} else if pr.state == replicate && !pr.probeBelowMatch && pr.inflights.count >= pr.inflights.maxMsgs {
+		pr.staleHeartbeats = 0
 		// The pipeline is full and the follower answered a heartbeat. Acks for
 		// messages sent to a previous incarnation may have been lost (a restart
 		// or connection reset), so re-probe from match+1. This can duplicate
@@ -596,7 +612,7 @@ func (n *Node) maybeCommit() {
 	// 继续向它们复制。
 	n.finishRemovals()
 	n.maybeCompleteConf()
-	n.broadcastCommit()
+	n.commitNotifyPending = true
 	if n.state == StateLeader && !n.conf.isVoter(n.id) {
 		if n.leaveIndex == 0 || n.committed >= n.leaveIndex {
 			n.logf("info", "raft leader removed itself | raft 领导者移除了自身",
@@ -636,6 +652,17 @@ func (n *Node) finishRemovals() {
 // broadcastCommit informs followers that the leader's commit index advanced so
 // they can apply entries without waiting for the next heartbeat. | broadcastCommit
 // 通知跟随者领导者提交索引已推进，使其无需等待下次心跳即可应用日志。
+func (n *Node) flushCommitBroadcast() {
+	if !n.commitNotifyPending {
+		return
+	}
+	n.commitNotifyPending = false
+	if n.state != StateLeader {
+		return
+	}
+	n.broadcastCommit()
+}
+
 func (n *Node) broadcastCommit() {
 	for id, pr := range n.progress {
 		if id == n.id || pr == nil {

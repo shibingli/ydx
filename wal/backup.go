@@ -198,7 +198,7 @@ func (w *WAL) runBackup(item *backupItem) error {
 	}
 	seg.metaMu.RUnlock()
 	targetID := backupTargetID(w.backupTarget)
-	if validBackupMarker(seg.bakPath, targetID, meta) {
+	if validBackupMarker(seg.bakPath, targetID, meta, w.metaMAC) {
 		// A marker only proves this WAL once observed success. When the target
 		// implements BackupVerifier, confirm the object still exists there before
 		// trusting it; otherwise a lost remote object would never be re-uploaded.
@@ -222,7 +222,7 @@ func (w *WAL) runBackup(item *backupItem) error {
 		// 重试校验而不会修复目标。校验的瞬时失败只多一次上传；目标确实丢失时则被
 		// 修复。
 	}
-	f, err := os.Open(seg.path)
+	f, err := openMetadataRead(seg.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return errBackupDeleted
@@ -243,7 +243,7 @@ func (w *WAL) runBackup(item *backupItem) error {
 		return errs.WrapDetail(err, ErrBackup, "seek segment %s to start | 定位分段 %s 到起点失败", seg.path, seg.path)
 	}
 	var idx *os.File
-	if idf, err := os.Open(seg.idxPath); err == nil {
+	if idf, err := openMetadataRead(seg.idxPath); err == nil {
 		idx = idf
 		defer idx.Close()
 	}
@@ -254,7 +254,8 @@ func (w *WAL) runBackup(item *backupItem) error {
 	if err := safeBackup(w.backupCtx, w.opts.backup, bundle); err != nil {
 		return errs.WrapDetail(err, ErrBackup, "backup segment %d | 备份分段 %d 失败", seg.seq, seg.seq)
 	}
-	if err := writeBackupMarker(seg.bakPath, targetID, meta, w.opts.fileMode); err != nil {
+	if err := writeBackupMarker(seg.bakPath, targetID, meta, w.opts.fileMode,
+		w.metaMAC, w.activeKeyID); err != nil {
 		return err
 	}
 	return nil
@@ -466,7 +467,7 @@ func backupSetSeqs(set *BackupSet) []uint64 {
 func (w *WAL) verifyBackupSet(ctx context.Context, set *BackupSet) error {
 	targetID := backupTargetID(w.backupTarget)
 	for _, m := range set.Segments {
-		if !validBackupMarker(backupPath(w.dir, m.Seq), targetID, m) {
+		if !validBackupMarker(backupPath(w.dir, m.Seq), targetID, m, w.metaMAC) {
 			return errs.Detail(ErrBackup, "segment %[1]d has no valid backup marker | 分段 %[1]d 没有有效备份标记", m.Seq)
 		}
 	}
@@ -535,7 +536,7 @@ func (w *WAL) waitBackups(ctx context.Context, seqs []uint64, set *BackupSet) er
 			}
 			for _, seq := range verify {
 				m, ok := bySeq[seq]
-				if !ok || !validBackupMarker(backupPath(w.dir, seq), targetID, m) {
+				if !ok || !validBackupMarker(backupPath(w.dir, seq), targetID, m, w.metaMAC) {
 					return ErrNotFound
 				}
 			}
@@ -577,7 +578,15 @@ func safeVerify(ctx context.Context, v BackupVerifier, meta SegmentMeta) (err er
 const (
 	backupMagic      = "YDXBAK01"
 	backupVersion    = uint16(1)
+	backupVersionMAC = uint16(2)
 	backupHeaderSize = uint32(80)
+	// backupHeaderSizeMAC adds a 24-byte HMAC to the v1 marker. The tag occupies
+	// the old CRC slot and a fresh CRC follows it; both authenticators cover the
+	// same fixed fields. | backupHeaderSizeMAC 在 v1 标记上增加 24 字节 HMAC。
+	// 标签占据旧 CRC 位置，其后是新的 CRC；两种校验覆盖相同的固定字段。
+	backupHeaderSizeMAC = uint32(104)
+	backupMAGICOffset   = 76
+	backupCRCOffsetMAC  = 100
 	// maxBackupSnapshotBytes bounds BACKUP.snap. The file lists segments and
 	// sidecar metadata, so a legitimate snapshot is far smaller; reading an
 	// unbounded file from an untrusted backup directory could exhaust memory. |
@@ -595,34 +604,89 @@ func backupTargetID(target string) [16]byte {
 	return out
 }
 
-// writeBackupMarker atomically writes a .bak marker. | writeBackupMarker 原子写入 .bak 标记。
-func writeBackupMarker(path string, targetID [16]byte, meta SegmentMeta, mode os.FileMode) error {
-	var buf [backupHeaderSize]byte
+// writeBackupMarker atomically writes a .bak marker. With metadata MACs enabled
+// it writes version 2, whose HMAC proves that a member holding the key observed
+// the successful upload; otherwise it keeps the v1 CRC-only layout for
+// compatibility. | writeBackupMarker 原子写入 .bak 标记。启用元数据 MAC 时写入
+// 版本 2，其 HMAC 证明持有密钥的成员观察到上传成功；否则保持 v1 仅 CRC 布局以兼容。
+func writeBackupMarker(path string, targetID [16]byte, meta SegmentMeta, mode os.FileMode,
+	mac *metadataMAC, activeKeyID uint32) error {
+	if mac == nil || !mac.enabled {
+		var buf [backupHeaderSize]byte
+		copy(buf[0:], backupMagic)
+		binary.LittleEndian.PutUint16(buf[8:], backupVersion)
+		binary.LittleEndian.PutUint32(buf[12:], backupHeaderSize)
+		binary.LittleEndian.PutUint64(buf[16:], meta.Seq)
+		binary.LittleEndian.PutUint32(buf[24:], meta.SegmentCRC)
+		binary.LittleEndian.PutUint64(buf[32:], uint64(time.Now().UnixNano()))
+		copy(buf[40:], targetID[:])
+		copy(buf[56:], meta.WalID[:])
+		binary.LittleEndian.PutUint32(buf[76:], checksum(buf[:backupCRCOffset]))
+		return writeFileAtomic(path, buf[:], mode)
+	}
+	var buf [backupHeaderSizeMAC]byte
 	copy(buf[0:], backupMagic)
-	binary.LittleEndian.PutUint16(buf[8:], backupVersion)
-	binary.LittleEndian.PutUint32(buf[12:], backupHeaderSize)
+	binary.LittleEndian.PutUint16(buf[8:], backupVersionMAC)
+	binary.LittleEndian.PutUint32(buf[12:], backupHeaderSizeMAC)
 	binary.LittleEndian.PutUint64(buf[16:], meta.Seq)
 	binary.LittleEndian.PutUint32(buf[24:], meta.SegmentCRC)
 	binary.LittleEndian.PutUint64(buf[32:], uint64(time.Now().UnixNano()))
 	copy(buf[40:], targetID[:])
 	copy(buf[56:], meta.WalID[:])
-	binary.LittleEndian.PutUint32(buf[76:], checksum(buf[:backupCRCOffset]))
+	binary.LittleEndian.PutUint32(buf[backupCRCOffsetMAC:], checksum(buf[:backupMAGICOffset]))
+	tag, err := mac.sign(metadataMACDomainBackupMarker,
+		buf[:backupMAGICOffset], activeKeyID)
+	if err != nil {
+		return err
+	}
+	if len(tag) < metadataMACSize {
+		return errs.Detail(ErrInvalidKey, "backup marker MAC is unavailable | 备份标记 MAC 不可用")
+	}
+	copy(buf[backupMAGICOffset:backupCRCOffsetMAC], tag[:metadataMACSize])
 	return writeFileAtomic(path, buf[:], mode)
 }
 
-// validBackupMarker reports whether path holds a marker for meta. | validBackupMarker
-// 返回 path 是否保存了 meta 的有效标记。
-func validBackupMarker(path string, targetID [16]byte, meta SegmentMeta) bool {
-	data, err := readFileLimited(path, int64(backupHeaderSize))
-	if err != nil || len(data) != int(backupHeaderSize) {
+// validBackupMarker reports whether path holds a marker for meta. A marker that
+// claims version 2 is verified only with a configured metadata key; a v1 marker
+// is accepted only when MACs are disabled. Any stale marker is treated as absent,
+// causing a safe re-upload rather than trusting an unauthenticated claim. |
+// validBackupMarker 返回 path 是否保存了 meta 的有效标记。声称版本 2 的标记只会在
+// 配置了元数据密钥时校验；v1 标记仅在 MAC 关闭时接受。任何陈旧标记都被视为不存在，
+// 触发安全重传，而不是信任未认证的声明。
+func validBackupMarker(path string, targetID [16]byte, meta SegmentMeta,
+	mac *metadataMAC) bool {
+	data, err := readFileLimited(path, int64(backupHeaderSizeMAC))
+	if err != nil || len(data) < int(backupHeaderSize) {
 		return false
 	}
-	if string(data[0:8]) != backupMagic ||
-		binary.LittleEndian.Uint16(data[8:]) != backupVersion ||
-		binary.LittleEndian.Uint32(data[12:]) != backupHeaderSize {
+	if string(data[0:8]) != backupMagic {
 		return false
 	}
-	if binary.LittleEndian.Uint32(data[backupCRCOffset:]) != checksum(data[:backupCRCOffset]) {
+	version := binary.LittleEndian.Uint16(data[8:])
+	headerSize := binary.LittleEndian.Uint32(data[12:])
+	switch {
+	case version == backupVersion && headerSize == backupHeaderSize:
+		if mac != nil && mac.enabled {
+			return false
+		}
+		if len(data) != int(backupHeaderSize) ||
+			binary.LittleEndian.Uint32(data[backupCRCOffset:]) !=
+				checksum(data[:backupCRCOffset]) {
+			return false
+		}
+	case version == backupVersionMAC && headerSize == backupHeaderSizeMAC:
+		if mac == nil || !mac.enabled || len(data) != int(backupHeaderSizeMAC) {
+			return false
+		}
+		if binary.LittleEndian.Uint32(data[backupCRCOffsetMAC:]) !=
+			checksum(data[:backupMAGICOffset]) {
+			return false
+		}
+		if !mac.verify(metadataMACDomainBackupMarker,
+			data[:backupMAGICOffset], data[backupMAGICOffset:backupCRCOffsetMAC]) {
+			return false
+		}
+	default:
 		return false
 	}
 	var gotTarget [16]byte
@@ -965,7 +1029,7 @@ func (b *dirBackup) Verify(ctx context.Context, meta SegmentMeta) error {
 // the read so a verifier timeout can interrupt a large target. | segmentFileCRC
 // 计算 [64, size) 区间的分段 CRC 并在读取期间响应 ctx，使校验超时可中断大文件。
 func segmentFileCRC(ctx context.Context, path string) (uint32, error) {
-	f, err := os.Open(path)
+	f, err := openMetadataRead(path)
 	if err != nil {
 		return 0, err
 	}

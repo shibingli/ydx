@@ -160,36 +160,58 @@ func TestConfigValidationBounds(t *testing.T) {
 	}
 }
 
-// TestConfigValidationPeerAddresses verifies duplicate peer addresses are
-// rejected independently of list order, including when the local ID shares an
-// address with another member. | TestConfigValidationPeerAddresses 验证重复对端地址
-// 与列表顺序无关地被拒绝，包括本地 ID 与另一成员共用地址的情况。
+// TestConfigValidationPeerAddresses verifies Config.validate accepts
+// historical duplicate addresses as transport seeds while a brand-new
+// bootstrap still rejects them. Duplicate or zero IDs remain invalid. |
+// TestConfigValidationPeerAddresses 验证 Config.validate 把历史重复地址接受为传输
+// 种子，而全新引导仍拒绝它们；重复或零 ID 仍然非法。
 func TestConfigValidationPeerAddresses(t *testing.T) {
 	cases := []struct {
-		name    string
-		peers   []Peer
-		wantErr bool
+		name          string
+		peers         []Peer
+		wantConfigErr bool
+		wantBootErr   bool
 	}{
-		{"distinct addresses", []Peer{{ID: 1, Addr: "a"}, {ID: 2, Addr: "b"}, {ID: 3, Addr: "c"}}, false},
-		{"local entry first", []Peer{{ID: 1, Addr: "a"}, {ID: 2, Addr: "a"}}, true},
-		{"local entry last", []Peer{{ID: 2, Addr: "a"}, {ID: 1, Addr: "a"}}, true},
-		{"remote duplicates", []Peer{{ID: 2, Addr: "a"}, {ID: 3, Addr: "a"}}, true},
-		{"duplicate peer id", []Peer{{ID: 2, Addr: "a"}, {ID: 2, Addr: "b"}}, true},
-		{"zero peer id", []Peer{{ID: 0, Addr: "a"}}, true},
-		{"empty addresses allowed", []Peer{{ID: 1}, {ID: 2}}, false},
+		{"distinct addresses", []Peer{{ID: 1, Addr: "a"}, {ID: 2, Addr: "b"}, {ID: 3, Addr: "c"}}, false, false},
+		{"local entry first", []Peer{{ID: 1, Addr: "a"}, {ID: 2, Addr: "a"}}, false, true},
+		{"local entry last", []Peer{{ID: 2, Addr: "a"}, {ID: 1, Addr: "a"}}, false, true},
+		{"remote duplicates", []Peer{{ID: 2, Addr: "a"}, {ID: 3, Addr: "a"}}, false, true},
+		{"canonical duplicates", []Peer{{ID: 2, Addr: "Host:9000"}, {ID: 3, Addr: "http://host:9000/"}}, false, true},
+		{"duplicate peer id", []Peer{{ID: 2, Addr: "a"}, {ID: 2, Addr: "b"}}, true, false},
+		{"zero peer id", []Peer{{ID: 0, Addr: "a"}}, true, false},
+		{"empty addresses allowed", []Peer{{ID: 1}, {ID: 2}}, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{ID: 1, Storage: NewMemStorage(), FSM: newKVFSM(), Peers: tc.peers}
 			cfg.defaults()
 			err := cfg.validate()
-			if tc.wantErr && err == nil {
-				t.Fatalf("validate accepted peers %+v", tc.peers)
+			if tc.wantConfigErr != (err != nil) {
+				t.Fatalf("validate(%+v) err = %v, wantErr=%v", tc.peers, err, tc.wantConfigErr)
 			}
-			if !tc.wantErr && err != nil {
-				t.Fatalf("validate rejected peers %+v: %v", tc.peers, err)
+			if !tc.wantConfigErr {
+				err = validateNewClusterPeers(tc.peers)
+				if tc.wantBootErr != (err != nil) {
+					t.Fatalf("validateNewClusterPeers(%+v) err = %v, wantErr=%v",
+						tc.peers, err, tc.wantBootErr)
+				}
 			}
 		})
+	}
+}
+
+// TestMembershipReplayAllowsLegacyDuplicateAddresses verifies live changes
+// still reject duplicates while replay of a historical entry accepts them. |
+// TestMembershipReplayAllowsLegacyDuplicateAddresses 验证运行期变更仍拒绝重复
+// 地址，而历史日志项重放接受它们。
+func TestMembershipReplayAllowsLegacyDuplicateAddresses(t *testing.T) {
+	conf := newMembership([]NodeID{1}, nil, map[NodeID]string{1: "a"})
+	add := ConfChange{Type: ConfChangeAddNode, NodeID: 2, Addr: "a"}
+	if _, err := conf.apply(add); err == nil {
+		t.Fatal("live AddNode accepted a duplicate address")
+	}
+	if _, err := conf.applyReplay(add); err != nil {
+		t.Fatalf("replay rejected a historical duplicate address: %v", err)
 	}
 }
 

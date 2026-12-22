@@ -181,6 +181,7 @@ func openHWMStore(path string, mode os.FileMode, mac *metadataMAC) (*hwmStore, e
 			len(data), hwmFileSize)
 	}
 	anyMAC := false
+	var slotErr error
 	for slot := 0; slot < 2; slot++ {
 		off := slot * hwmSlotSize
 		if off >= len(data) {
@@ -188,7 +189,16 @@ func openHWMStore(path string, mode os.FileMode, mac *metadataMAC) (*hwmStore, e
 		}
 		st, valid, slotMAC, err := decodeHWMState(data[off:], mac)
 		if err != nil {
-			return nil, err
+			// A torn tag or CRC invalidates only this slot. A future version
+			// remains fatal so an old reader cannot silently downgrade. |
+			// 撕裂的标签或 CRC 只使该槽失效；未来版本仍然致命，避免旧读者静默降级。
+			if errors.Is(err, ErrUnsupported) {
+				return nil, err
+			}
+			if slotErr == nil {
+				slotErr = err
+			}
+			continue
 		}
 		if !valid {
 			continue
@@ -204,6 +214,9 @@ func openHWMStore(path string, mode os.FileMode, mac *metadataMAC) (*hwmStore, e
 		}
 	}
 	if !s.has {
+		if slotErr != nil {
+			return nil, slotErr
+		}
 		return nil, errs.Detail(ErrCorrupt, "durable high water has no valid slot | 持久高水位没有有效槽")
 	}
 	// A newer unauthenticated slot than an authenticated one is a downgrade
@@ -214,6 +227,23 @@ func openHWMStore(path string, mode os.FileMode, mac *metadataMAC) (*hwmStore, e
 			s.state.generation)
 	}
 	return s, nil
+}
+
+// authenticatedAnchorSticky reports whether a surviving authenticated anchor
+// recorded that durable high water was enabled. It is consulted only when TAIL
+// is absent, so the extra anchor read is off the normal hot path. |
+// authenticatedAnchorSticky 报告幸存的已认证锚点是否记录持久高水位已启用。仅在
+// TAIL 缺失时查询，因此额外锚点读取不在常规热路径上。
+func (w *WAL) authenticatedAnchorSticky() bool {
+	if w.metaMAC == nil || !w.metaMAC.enabled {
+		return false
+	}
+	af, err := openAnchorStore(anchorPath(w.dir), 0, w.metaMAC)
+	if err != nil {
+		return false
+	}
+	defer af.close()
+	return af.has && af.macSeen && af.state.flags&metaFlagDurableHWM != 0
 }
 
 // write advances the stored high water. Values never move backwards; a state
@@ -375,7 +405,14 @@ func (w *WAL) initDurableHighWater(stateFlags uint16, metaValid bool) error {
 		// and MANIFEST must not silently turn rollback detection off. |
 		// 结构有效且 walID 与恢复 WAL 匹配的 TAIL 证明目录曾启用该特性。丢失 META、
 		// 锚点与 MANIFEST 不得静默关闭回滚检测。
-		if !st.has || st.state.walID != w.walID {
+		if !st.has {
+			if w.authenticatedAnchorSticky() {
+				return errs.Detail(ErrCorrupt,
+					"durable high water is missing but an authenticated anchor recorded it as enabled | 持久高水位缺失但已认证锚点记录其已启用")
+			}
+			return nil
+		}
+		if st.state.walID != w.walID {
 			return nil
 		}
 		w.hwmEnabled = true
@@ -389,6 +426,15 @@ func (w *WAL) initDurableHighWater(stateFlags uint16, metaValid bool) error {
 		if stateFlags&metaFlagDurableHWM != 0 {
 			return errs.Detail(ErrCorrupt,
 				"durable high water is missing but META recorded it as enabled | 持久高水位缺失但 META 记录其已启用")
+		}
+		// The clean-open fast path may skip the anchor. If an authenticated
+		// anchor records the sticky flag, deleting TAIL while replaying older
+		// META must still fail closed instead of silently disabling rollback
+		// detection. | 干净打开快路径可能跳过锚点。若已认证锚点记录粘性位，则在
+		// 重放旧 META 的同时删除 TAIL 仍必须失败关闭，而不是静默关闭回滚检测。
+		if w.authenticatedAnchorSticky() {
+			return errs.Detail(ErrCorrupt,
+				"durable high water is missing but an authenticated anchor recorded it as enabled | 持久高水位缺失但已认证锚点记录其已启用")
 		}
 		if w.nextLSN > w.firstLSN || w.commitSeq > 0 {
 			// An old directory has no high-water evidence by definition. Opening

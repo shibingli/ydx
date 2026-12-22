@@ -52,31 +52,44 @@ const (
 	// follower needs and LogIndex echoes the chunk offset. | MsgSnapChunkResp 确认
 	// 一个分块；Index 是跟随者所需的下一连续字节，LogIndex 回显分块偏移。
 	MsgSnapChunkResp
+	// MsgReadIndexBatch carries multiple forwarded ReadIndex contexts in one
+	// request. Each context is answered with its own MsgReadIndexResp, but all
+	// share one leadership-confirmation round and one network round trip. |
+	// MsgReadIndexBatch 在一条请求中携带多个转发 ReadIndex 上下文。每个上下文都由
+	// 独立的 MsgReadIndexResp 应答，但它们共享一次领导权确认轮次与一次网络往返。
+	MsgReadIndexBatch
+	// MsgReadIndexBatchResp answers a MsgReadIndexBatch with one index for all
+	// contexts. Context contains the original N*16-byte request contexts. |
+	// MsgReadIndexBatchResp 用同一个索引应答整批 MsgReadIndexBatch；Context 保存
+	// 原始的 N*16 字节请求上下文。
+	MsgReadIndexBatchResp
 )
 
 // maxMessageType is the largest valid wire type. | maxMessageType 是最大合法线类型。
-const maxMessageType = MsgSnapChunkResp
+const maxMessageType = MsgReadIndexBatchResp
 
 // RPC names are part of the metrics and log contract. | RPC 名称属于指标与日志契约。
 const (
-	messageNameHup            = "hup"
-	messageNamePreVote        = "prevote"
-	messageNamePreVoteResp    = "prevote-resp"
-	messageNameVote           = "vote"
-	messageNameVoteResp       = "vote-resp"
-	messageNameApp            = "append"
-	messageNameAppResp        = "append-resp"
-	messageNameHeartbeat      = "heartbeat"
-	messageNameHeartbeatResp  = "heartbeat-resp"
-	messageNameSnap           = "snapshot"
-	messageNameSnapResp       = "snapshot-resp"
-	messageNameTransferLeader = "transfer-leader"
-	messageNameTimeoutNow     = "timeout-now"
-	messageNameReadIndex      = "read-index"
-	messageNameReadIndexResp  = "read-index-resp"
-	messageNameSnapChunk      = "snapshot-chunk"
-	messageNameSnapChunkResp  = "snapshot-chunk-resp"
-	messageNameUnknown        = "unknown"
+	messageNameHup                = "hup"
+	messageNamePreVote            = "prevote"
+	messageNamePreVoteResp        = "prevote-resp"
+	messageNameVote               = "vote"
+	messageNameVoteResp           = "vote-resp"
+	messageNameApp                = "append"
+	messageNameAppResp            = "append-resp"
+	messageNameHeartbeat          = "heartbeat"
+	messageNameHeartbeatResp      = "heartbeat-resp"
+	messageNameSnap               = "snapshot"
+	messageNameSnapResp           = "snapshot-resp"
+	messageNameTransferLeader     = "transfer-leader"
+	messageNameTimeoutNow         = "timeout-now"
+	messageNameReadIndex          = "read-index"
+	messageNameReadIndexResp      = "read-index-resp"
+	messageNameSnapChunk          = "snapshot-chunk"
+	messageNameSnapChunkResp      = "snapshot-chunk-resp"
+	messageNameReadIndexBatch     = "read-index-batch"
+	messageNameReadIndexBatchResp = "read-index-batch-resp"
+	messageNameUnknown            = "unknown"
 )
 
 // String renders a stable RPC name. | String 输出稳定的 RPC 名称。
@@ -116,6 +129,10 @@ func (m MessageType) String() string {
 		return messageNameSnapChunk
 	case MsgSnapChunkResp:
 		return messageNameSnapChunkResp
+	case MsgReadIndexBatch:
+		return messageNameReadIndexBatch
+	case MsgReadIndexBatchResp:
+		return messageNameReadIndexBatchResp
 	default:
 		return messageNameUnknown
 	}
@@ -141,6 +158,16 @@ func acquireMessage() *Message {
 	default:
 		return new(Message)
 	}
+}
+
+// releaseInboundMessage releases a decoded message's receive-budget charge
+// before recycling it. | releaseInboundMessage 在回收消息前释放其接收预算。
+func (n *Node) releaseInboundMessage(m *Message) {
+	if n != nil && m != nil && m.recvCharge != 0 {
+		n.recvBytes.Add(-m.recvCharge)
+		m.recvCharge = 0
+	}
+	releaseMessage(m)
 }
 
 // releaseMessage drops the caller's references and recycles the struct. |
@@ -180,6 +207,35 @@ type Message struct {
 	RejectTerm uint64
 	Type       MessageType
 	Reject     bool
+	// recvCharge is the exact inbound-budget reservation held while this
+	// decoded message waits in a receive lane. It is released when the event
+	// loop steps the message or drops it. | recvCharge 是已解码消息在接收通道
+	// 等待期间持有的精确入站预算预留；事件循环处理或丢弃消息时释放。
+	recvCharge int64
+}
+
+// inboundMessageBytes returns the payload bytes a decoded message retains while
+// queued. It counts entry data and snapshot bodies plus their slice/struct
+// overhead, not transport framing that is already released. | inboundMessageBytes
+// 返回已解码消息排队时保留的负载字节，包含日志项与快照本体及其切片/结构体开销，
+// 不包含已经释放的传输帧。
+func inboundMessageBytes(m *Message) int64 {
+	if m == nil {
+		return 0
+	}
+	total := int64(len(m.Context))
+	for i := range m.Entries {
+		total += int64(m.Entries[i].size())
+	}
+	if m.Snapshot != nil {
+		total += int64(len(m.Snapshot.Data)) + 64
+		// Decoding allocates every voter ID and address string. Omitting them
+		// let a nearly empty snapshot pin MiB of ConfState while paying only 64
+		// bytes of budget. | 解码会分配每个投票 ID 与地址字符串。漏算它们会让
+		// 近似空的快照只付 64 字节预算却钉住 MiB 级 ConfState。
+		total += int64(confStateWireSize(m.Snapshot.ConfState))
+	}
+	return total
 }
 
 // isControlMessage reports whether a message belongs on the high-priority
@@ -211,7 +267,8 @@ func isControlMessage(t MessageType) bool {
 // 积压之后。
 func isPriorityMessage(t MessageType) bool {
 	switch t {
-	case MsgAppResp, MsgReadIndex, MsgReadIndexResp:
+	case MsgAppResp, MsgReadIndex, MsgReadIndexResp, MsgReadIndexBatch,
+		MsgReadIndexBatchResp:
 		return true
 	default:
 		return false
@@ -233,7 +290,7 @@ func isTransportControl(t MessageType) bool {
 	case MsgPreVote, MsgPreVoteResp, MsgVote, MsgVoteResp,
 		MsgHeartbeat, MsgHeartbeatResp, MsgAppResp,
 		MsgTransferLeader, MsgTimeoutNow,
-		MsgReadIndex, MsgReadIndexResp,
+		MsgReadIndex, MsgReadIndexResp, MsgReadIndexBatch, MsgReadIndexBatchResp,
 		MsgSnapResp, MsgSnapChunkResp:
 		return true
 	default:

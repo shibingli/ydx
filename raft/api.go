@@ -144,6 +144,23 @@ func (n *Node) forwardReadIndex(ctx context.Context) (uint64, error) {
 	}
 	id := n.remoteReadSeq.Add(1)
 	ch := n.remoteReads.add(id)
+	if n.readBatchCh != nil {
+		// Queue the call for the batcher. It forwards immediately when it is
+		// alone, so a sequential read keeps the legacy round trip; concurrent
+		// calls share one MsgReadIndexBatch and one confirmation round. |
+		// 把调用交给合批器。只有一条时立即转发，因此顺序读保持原有往返；并发调用共享
+		// 一条 MsgReadIndexBatch 与一次确认轮次。
+		select {
+		case n.readBatchCh <- forwardedRead{ctx: ctx, ch: ch, id: id}:
+			return n.awaitForwardedRead(ctx, id, ch)
+		case <-ctx.Done():
+			n.remoteReads.take(id)
+			return 0, ctx.Err()
+		case <-n.stopCh:
+			n.remoteReads.take(id)
+			return 0, ErrStopped
+		}
+	}
 	msg := Message{
 		Type: MsgReadIndex, From: n.id, To: leader, Group: n.group, Term: n.Term(),
 		Context: encodeRemoteReadContext(n.remoteEpoch, id),
@@ -158,16 +175,7 @@ func (n *Node) forwardReadIndex(ctx context.Context) (uint64, error) {
 		n.remoteReads.take(id)
 		return 0, ErrStopped
 	}
-	select {
-	case r := <-ch:
-		return r.index, r.err
-	case <-ctx.Done():
-		n.remoteReads.take(id)
-		return 0, ctx.Err()
-	case <-n.stopCh:
-		n.remoteReads.take(id)
-		return 0, ErrStopped
-	}
+	return n.awaitForwardedRead(ctx, id, ch)
 }
 
 // WaitApplied blocks until the local state machine has applied index. | WaitApplied

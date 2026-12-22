@@ -1,6 +1,10 @@
 package raft
 
-import "strings"
+import (
+	"strings"
+
+	ydlog "github.com/shibingli/ydx/log"
+)
 
 // This file owns the transport address directory: startup seeds, membership
 // updates, and reclamation of removed members. | 本文件负责传输层地址目录：启动
@@ -49,9 +53,27 @@ func (n *Node) seedPeerAddresses() {
 		return
 	}
 	dir, _ := n.transport.(PeerDirectory)
+	// Historical configurations may contain duplicate canonical addresses.
+	// Seed only the first; routing a second ID to the same endpoint would be
+	// ambiguous and could deliver a message to the wrong voter. The operator can
+	// repair the loser with UpdateNodeAddress after startup. | 历史配置可能包含
+	// 重复规范地址。只为第一个播种；把第二个 ID 路由到同一端点会产生歧义并可能把消息
+	// 投给错误的投票成员。运维可在启动后用 UpdateNodeAddress 修复。
+	seenAddr := make(map[string]NodeID, len(n.cfg.Peers))
 	for _, p := range n.cfg.Peers {
 		if p.ID == 0 || p.ID == n.id || p.Addr == "" {
 			continue
+		}
+		key := canonicalPeerAddr(p.Addr)
+		if key != "" {
+			if first, ok := seenAddr[key]; ok {
+				n.logf("warn", "duplicate seed peer address ignored | 忽略重复的种子对端地址",
+					ydlog.Uint64("node", uint64(p.ID)),
+					ydlog.Uint64("first", uint64(first)),
+					ydlog.Str("addr", p.Addr))
+				continue
+			}
+			seenAddr[key] = p.ID
 		}
 		if dir != nil {
 			if _, ok := dir.PeerAddress(p.ID); ok {

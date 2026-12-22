@@ -21,8 +21,15 @@ const (
 	// 恶意的目录项，否则会强制无界扫描。
 	defaultMaxSegmentReadBytes = int64(1 << 30)
 	defaultQueueSize           = 4096
-	defaultMaxBatchRecords     = 512
-	defaultMaxBatchBytes       = 4 << 20
+	// defaultMaxBatchRecords must be larger than one common caller batch
+	// (raft sends 512 entries). At 512 a single AppendBatch512 fills the group
+	// exactly, so concurrent batches cannot share one fsync; 4096 lets up to
+	// eight such requests commit together while MaxBatchBytes still caps memory.
+	// | defaultMaxBatchRecords 必须大于常见的调用方批次（raft 为 512 条）。
+	// 512 会让单个 AppendBatch512 恰好填满组，并发批次无法共享一次 fsync；
+	// 4096 允许最多八个此类请求一起提交，同时仍由 MaxBatchBytes 限制内存。
+	defaultMaxBatchRecords = 4096
+	defaultMaxBatchBytes   = 4 << 20
 	// A single AppendBatch request buffers its own arena before the writer can
 	// group it. Bound that request independently of the grouping limits so a
 	// caller handing over a network-sized batch cannot allocate unbounded memory. |
@@ -249,11 +256,11 @@ func WithReadFDCacheSize(n int) Option { return func(o *options) { o.readFDCache
 func WithManifest(enabled bool) Option { return func(o *options) { o.manifestEnabled = enabled } }
 
 // WithManifestShardRecords sets the record count per manifest shard, up to
-// maxManifestShardRecords (32768). Reads accept the format maximum regardless
-// of this value, so changing it does not make an existing directory
-// unreadable. | WithManifestShardRecords 设置每个 MANIFEST 分片的记录数，最高
-// maxManifestShardRecords（32768）。读取端按格式上限接受，因此修改该值不会让既有
-// 目录无法读取。
+// maxManifestShardRecords (32768). Reads use an independent 64 MiB cap, so
+// directories written by older releases with a larger value remain readable.
+// | WithManifestShardRecords 设置每个 MANIFEST 分片的记录数，最高
+// maxManifestShardRecords（32768）。读取端使用独立的 64 MiB 上限，因此旧版本用
+// 更大值写出的目录仍可读取。
 func WithManifestShardRecords(n int) Option { return func(o *options) { o.manifestShardRecords = n } }
 
 // WithManifestCompactRatio sets the stale ratio that triggers shard compaction. | WithManifestCompactRatio 设置触发分片压缩的陈旧比例。

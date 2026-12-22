@@ -2,8 +2,8 @@
 
 本目录是 ydx 的基准模块集合，共 **24 个独立 Go 模块**（`benchmarks/xml` 依赖已发布的
 `xml/v0.1.1` 子目录标签；`benchmarks/pool` 依赖 `pool/v0.1.1`；`benchmarks/raft`
-依赖 `raft/v0.1.27`；`benchmarks/rdma` 依赖 `rdma/v0.1.13`；`benchmarks/wal` 依赖
-`wal/v0.3.13`，这些标签发布前同样使用仓库外临时 `go.work`，不得提交）。原 yd 仓
+依赖 `raft/v0.1.30`；`benchmarks/rdma` 依赖 `rdma/v0.1.13`；`benchmarks/wal` 依赖
+`wal/v0.3.17`，这些标签发布前同样使用仓库外临时 `go.work`，不得提交）。原 yd 仓
 `benchmarks/` 的独有场景
 已全部并入本目录（json 的 7 字段载荷、base64 的 32 B/1 MiB、jwt 的 cristal/jwt 与
 kataras/jwt、log 的 prebound 场景、router 的 echo/fiber、websocket 的 gobwas/gws、
@@ -12,7 +12,8 @@ template 模块，避免同一引擎在两处重复对比），yd 仓不再保�
 每个模块只依赖 ydx 的已发布子目录标签与对应的对比库；`cache/local` 与 `cache/compare`
 是 `cache` 模块内的子包。产品模块本身不包含任何 `Benchmark*`，也不依赖基准专用库。
 
-- 实测日期：2026-10-24；`router` 与 `workflow` 于 2026-11-01 在 v0.1.13 / v0.1.6 上复采；
+- 实测日期：2026-10-24（`wal`/`raft` 于 2026-12-23 在工作树上复测，见各自 README）；
+  `router` 与 `workflow` 于 2026-11-01 在 v0.1.13 / v0.1.6 上复采；
   `base64`、`json`、`xml` 于 2026-11-01 在 v0.1.13 / v0.1.15 / v0.1.1 上复采；
   `auth` 于 2026-11-08 在 auth v0.1.0 上首采（Windows 环境，见 auth/README.md）
 - 主表运行环境：Linux AMD Ryzen AI MAX+ 395（Zen 5，16 核 32 线程，AVX-512

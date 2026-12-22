@@ -99,8 +99,9 @@ func TestSnapshotDoneRewindsSendCursor(t *testing.T) {
 	p.next = 100
 	p.state = snapshot
 	p.snapshotDone(60)
-	if p.match != 60 || p.next != 61 {
-		t.Fatalf("snapshotDone match=%d next=%d, want 60/61", p.match, p.next)
+	if p.match != 60 || p.next != 61 || p.sentHigh != 60 {
+		t.Fatalf("snapshotDone match=%d next=%d sentHigh=%d, want 60/61/60",
+			p.match, p.next, p.sentHigh)
 	}
 }
 

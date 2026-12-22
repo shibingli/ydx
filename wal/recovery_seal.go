@@ -102,6 +102,11 @@ func (w *WAL) reconcileSealedSegments(segs map[uint64]*segment, retired *retired
 			accepted = true
 			continue
 		}
+		if w.opts.maxSegmentReadBytes > 0 && info.Size() > w.opts.maxSegmentReadBytes {
+			return accepted, errs.Detail(ErrTooLarge,
+				"sealed segment %[1]d is %[2]d bytes, read limit %[3]d | 封段 %[1]d 为 %[2]d 字节，读取上限 %[3]d",
+				seq, info.Size(), w.opts.maxSegmentReadBytes)
+		}
 		// A sealed segment is rescanned unless durable metadata proves its bytes
 		// were synchronized at seal. Matching the file size is not proof: a WAL
 		// created with NoSync can be reopened by an opener whose default is
@@ -199,6 +204,11 @@ func (w *WAL) acceptSealedGap(state *metaState, start, end uint64) bool {
 // rescanSealedSegment 从段头校验封段，在允许时截断未确认尾部，并在数据同步后重写
 // 含“封印已同步”标记的持久封段元数据。
 func (w *WAL) rescanSealedSegment(seg *segment, fileSize int64, state *metaState, strictLoss, confirmedEvidence bool, walID [16]byte, manifestRecovered *bool) (bool, error) {
+	if w.opts.maxSegmentReadBytes > 0 && fileSize > w.opts.maxSegmentReadBytes {
+		return false, errs.Detail(ErrTooLarge,
+			"sealed segment %[1]d is %[2]d bytes, read limit %[3]d | 封段 %[1]d 为 %[2]d 字节，读取上限 %[3]d",
+			seg.seq, fileSize, w.opts.maxSegmentReadBytes)
+	}
 	flags := os.O_RDWR
 	if w.opts.readOnly {
 		flags = os.O_RDONLY

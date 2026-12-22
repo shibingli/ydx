@@ -91,6 +91,54 @@ func newHardStateTestNode(t *testing.T, store Storage) *Node {
 	return n
 }
 
+// TestHardStateQueueCoalescesNewest verifies a stalled hard-state writer keeps
+// one queued snapshot and that acknowledging the merged sequence releases every
+// superseded waiter. | TestHardStateQueueCoalescesNewest 验证停滞的硬状态写协程
+// 只保留一个排队快照，且合并序号的确认会放行全部被取代的等待者。
+func TestHardStateQueueCoalescesNewest(t *testing.T) {
+	n := newHardStateTestNode(t, &recordingHSStorage{})
+	var released int
+	for i := uint64(1); i <= 1000; i++ {
+		seq := hardStateSeqFlag | i
+		n.hardStateSeq = i
+		n.deferAction(seq, func(error) { released++ })
+		n.enqueueHardState(hardStateRequest{seq: seq, hs: HardState{Term: i, Commit: i}})
+	}
+	n.hardStateMu.Lock()
+	queued := append([]hardStateRequest(nil), n.hardStateQueue...)
+	n.hardStateMu.Unlock()
+	if len(queued) != 1 {
+		t.Fatalf("queued hard-state snapshots = %d, want 1", len(queued))
+	}
+	if queued[0].seq != hardStateSeqFlag|1000 || queued[0].hs.Term != 1000 || queued[0].hs.Commit != 1000 {
+		t.Fatalf("queued snapshot = %+v, want newest term/commit", queued[0])
+	}
+	n.handleHardStateAck(hardStateAck{seq: queued[0].seq})
+	if released != 1000 {
+		t.Fatalf("released actions = %d, want 1000", released)
+	}
+	if len(n.pendingHardState) != 0 {
+		t.Fatalf("pending hard-state actions = %d, want 0", len(n.pendingHardState))
+	}
+}
+
+// TestHardStateWaiterCapFailsClosed verifies a wedged writer cannot grow the
+// hard-state waiter queue without bound. | TestHardStateWaiterCapFailsClosed
+// 验证卡住的写协程不能无界增长硬状态等待队列。
+func TestHardStateWaiterCapFailsClosed(t *testing.T) {
+	n := newHardStateTestNode(t, &recordingHSStorage{})
+	n.pendingHardState = make([]deferredAction, maxPendingHardState)
+	n.deferAction(hardStateSeqFlag|1, func(error) {})
+	select {
+	case err := <-n.fatalCh:
+		if !errors.Is(err, ErrStorage) {
+			t.Fatalf("fatal error = %v, want ErrStorage", err)
+		}
+	default:
+		t.Fatal("hard-state waiter cap did not fail the node")
+	}
+}
+
 // startHardStateWriter starts the dedicated writer for a test node. | startHardStateWriter
 // 为测试节点启动专用写协程。
 func startHardStateWriter(t *testing.T, n *Node) {
@@ -279,9 +327,13 @@ func TestLeaderWaitsForDurableSelfVote(t *testing.T) {
 	}
 }
 
-// TestHardStateWriterShutdownFlushesQueue verifies a clean Close persists every
-// snapshot already handed to the writer. | TestHardStateWriterShutdownFlushesQueue
-// 验证干净 Close 会持久化所有已交给写协程的快照。
+// TestHardStateWriterShutdownFlushesQueue verifies a clean Close persists the
+// newest queued snapshot and never leaves a queued term unwritten. Snapshots
+// coalesce, so the writer may persist fewer than one record per enqueue; every
+// record must remain monotonic and the last must carry term five. |
+// TestHardStateWriterShutdownFlushesQueue 验证干净 Close 会持久化最新排队快照，
+// 且不会遗留未写入的任期。快照会合并，因此写协程可能少于每次入队一条记录；每条记录
+// 必须保持单调，最后一条必须携带任期 5。
 func TestHardStateWriterShutdownFlushesQueue(t *testing.T) {
 	store := &recordingHSStorage{}
 	n := newHardStateTestNode(t, store)
@@ -294,12 +346,15 @@ func TestHardStateWriterShutdownFlushesQueue(t *testing.T) {
 	close(n.stopCh)
 	n.wg.Wait()
 	writes := store.snapshot()
-	if len(writes) != 4 {
-		t.Fatalf("durable writes = %d, want 4", len(writes))
+	if len(writes) == 0 {
+		t.Fatal("no durable hard-state write")
 	}
-	for i := range writes {
-		if writes[i].Term != uint64(i+2) {
-			t.Fatalf("write %d term = %d, want %d", i, writes[i].Term, i+2)
+	if got := writes[len(writes)-1].Term; got != 5 {
+		t.Fatalf("last durable term = %d, want 5", got)
+	}
+	for i := 1; i < len(writes); i++ {
+		if writes[i].Term < writes[i-1].Term {
+			t.Fatalf("durable terms moved backwards: %d after %d", writes[i].Term, writes[i-1].Term)
 		}
 	}
 }

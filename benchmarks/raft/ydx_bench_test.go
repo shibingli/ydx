@@ -183,6 +183,7 @@ func BenchmarkYdxThreeNodeMixed(b *testing.B) {
 			var seq atomic.Uint64
 			b.ReportAllocs()
 			b.ResetTimer()
+			b.StartTimer()
 			b.RunParallel(func(pb *testing.PB) {
 				for i := 0; pb.Next(); i++ {
 					if i%100 < readPct {
@@ -216,8 +217,16 @@ func BenchmarkYdxThreeNodeMixed(b *testing.B) {
 // leader or through follower forwarding. | runYdxRead 在领导者上或通过跟随者
 // 转发测量线性一致读（ReadIndex + WaitApplied）。
 func runYdxRead(b *testing.B, nodes int, follower bool) {
+	runYdxReadConfig(b, nodes, follower, nil)
+}
+
+// runYdxReadConfig is runYdxRead with a configuration tweak, used to compare
+// batched and unbatched follower forwarding under the same harness. |
+// runYdxReadConfig 是带配置调整的 runYdxRead，用于在同一 harness 下比较合批与
+// 非合批跟随者转发。
+func runYdxReadConfig(b *testing.B, nodes int, follower bool, tweak func(*ydx.Config)) {
 	b.StopTimer()
-	c, leader := newYdxCluster(b, nodes)
+	c, leader := newYdxClusterTweaked(b, nodes, tweak)
 	defer c.close()
 	reader := leader
 	if follower {
@@ -273,6 +282,16 @@ func BenchmarkYdxThreeNodeFollowerRead(b *testing.B) {
 	runYdxRead(b, 3, true)
 }
 
+// BenchmarkYdxThreeNodeFollowerReadUnbatched measures the legacy one-request
+// per read forwarding path for comparison with the default batch lane. |
+// BenchmarkYdxThreeNodeFollowerReadUnbatched 测量旧版每次读一条请求的转发路径，
+// 用于与默认合批通道对比。
+func BenchmarkYdxThreeNodeFollowerReadUnbatched(b *testing.B) {
+	runYdxReadConfig(b, 3, true, func(cfg *ydx.Config) {
+		cfg.DisableReadBatch = true
+	})
+}
+
 // BenchmarkYdxFiveNodeParallel measures proposal throughput on a five-node
 // group. | BenchmarkYdxFiveNodeParallel 测量五节点组的提案吞吐。
 func BenchmarkYdxFiveNodeParallel(b *testing.B) {
@@ -304,6 +323,7 @@ func BenchmarkYdxThreeNodePipelined(b *testing.B) {
 	var seq atomic.Uint64
 	b.ReportAllocs()
 	b.ResetTimer()
+	b.StartTimer()
 	start := time.Now()
 	b.RunParallel(func(pb *testing.PB) {
 		pending := make([]*ydx.Future, 0, pipelineDepth)

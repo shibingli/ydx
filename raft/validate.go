@@ -10,6 +10,14 @@ import "math"
 // 值。
 const maxCounter uint64 = math.MaxInt64
 
+// maxInboundContextBytes bounds the opaque Context of one message. Read
+// batching uses at most ~4 KiB; heartbeats use 16 bytes. Without this bound a
+// control-lane message could carry tens of MiB of Context and evade the
+// data-only receive byte budget. | maxInboundContextBytes 限制单条消息的不透明
+// Context。读合批最多约 4 KiB，心跳为 16 字节。没有该上限时，控制通道消息可携带
+// 数十 MiB Context 并绕开只对数据消息记账的接收预算。
+const maxInboundContextBytes = 64 << 10
+
 // isDataMessage reports whether a message carries persisted payload that is
 // charged against MaxInboundBytes. | isDataMessage 报告消息是否携带计入
 // MaxInboundBytes 的持久化负载。
@@ -45,6 +53,16 @@ func validInbound(m *Message) bool {
 // validInboundLimits 在结构检查之外应用接收方配置的字节与条目预算。持有共享密钥的
 // 成员不得用单条消息保留无界批次或镜像；零值对内部调用方与测试关闭对应检查。
 func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnapshotBytes int64) bool {
+	if len(m.Context) > maxInboundContextBytes {
+		return false
+	}
+	// Only AppendEntries may carry a log-entry slice. Another type with entries
+	// would sit in a control lane and be ignored by its handler, but still retain
+	// the decoded payload. | 只有 AppendEntries 可以携带日志项切片。其它类型携带
+	// 日志项会留在控制通道、被处理器忽略，却仍保留已解码负载。
+	if m.Type != MsgApp && len(m.Entries) > 0 {
+		return false
+	}
 	if m.Term > maxCounter || m.Index > maxCounter || m.LogIndex > maxCounter ||
 		m.LogTerm > maxCounter || m.Commit > maxCounter ||
 		m.RejectHint > maxCounter || m.RejectTerm > maxCounter {
@@ -97,6 +115,13 @@ func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnaps
 			return false
 		}
 		if maxSnapshotBytes > 0 && int64(len(s.Data)) > maxSnapshotBytes {
+			return false
+		}
+		// Bound the decoded configuration before it can sit in a control lane.
+		// The wire size includes every ID and address string allocation. |
+		// 在解码后的配置进入控制通道前限制其大小；线长度包含每个 ID 与地址字符串的
+		// 分配。
+		if confStateWireSize(s.ConfState) > maxConfBytes {
 			return false
 		}
 	}

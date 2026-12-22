@@ -96,6 +96,11 @@ type batchWriteCtx struct {
 	plain     []byte
 	staged    bool
 	plainUsed int
+	// arenaKeep is the largest retained capacity for this WAL. It is derived
+	// from MaxBatchBytes so a batch just over the 4 MiB default does not discard
+	// its arena every iteration. | arenaKeep 是该 WAL 保留的最大容量，由
+	// MaxBatchBytes 推导，使略超默认 4 MiB 的批次不会每轮丢弃复用区。
+	arenaKeep int
 }
 
 // newBatchWriteCtx estimates the batch's encoded size, selects the staging
@@ -177,8 +182,13 @@ func (w *WAL) newBatchWriteCtx(plans []*reqPlan, totalRecords, totalControls int
 		}
 	}
 	ctx := &w.writeCtx
+	keep := int64(batchArenaKeep)
+	if want := int64(w.opts.maxBatchBytes) + 256<<10; want > keep {
+		keep = want
+	}
 	*ctx = batchWriteCtx{
-		staged: totalRecords >= batchStageMinRecords && stageBytes <= batchStageMaxBytes,
+		staged:    totalRecords >= batchStageMinRecords && stageBytes <= batchStageMaxBytes,
+		arenaKeep: int(keep),
 	}
 	if w.encrypted {
 		bk, err := w.bound.key(w.activeKeyID)
@@ -301,10 +311,14 @@ func (c *batchWriteCtx) release(encrypted bool) {
 	}
 	a.out = a.out[:0]
 	a.plain = a.plain[:0]
-	if cap(a.out) > batchArenaKeep {
+	keep := c.arenaKeep
+	if keep < batchArenaKeep {
+		keep = batchArenaKeep
+	}
+	if cap(a.out) > keep {
 		a.out = nil
 	}
-	if cap(a.plain) > batchArenaKeep {
+	if cap(a.plain) > keep {
 		a.plain = nil
 	}
 	batchArenaPool.Put(a)

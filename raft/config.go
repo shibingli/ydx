@@ -315,6 +315,23 @@ type Config struct {
 	// 推导：max(256, min(4096, MessageQueue/8))。这是背压上限，不是并行度目标。
 	// 负值与超过 1048576 的取值会被拒绝。
 	MaxPendingReads int
+	// DisableReadBatch forces every follower read to be forwarded as its own
+	// MsgReadIndex. Batching coalesces concurrent follower reads into one wire
+	// request and one leadership-confirmation round, removing one RTT per read
+	// instead of per call. It is enabled by default; set this only during a
+	// rolling upgrade from a release that does not understand MsgReadIndexBatch,
+	// because an old leader drops the unknown type and the reads time out. |
+	// DisableReadBatch 强制每个跟随者读单独转发为 MsgReadIndex。合批会把并发
+	// 跟随者读合并为一次线请求与一次领导权确认轮次，使 RTT 按批而不是按调用支付。
+	// 默认开启；仅在从不认识 MsgReadIndexBatch 的版本滚动升级期间设置，因为旧领导者
+	// 会丢弃未知类型并导致读超时。
+	DisableReadBatch bool
+	// MaxReadBatch caps how many forwarded reads one MsgReadIndexBatch carries.
+	// Default 64; values outside [1, 255] are rejected. It bounds the leader's
+	// per-batch work and the request context size. | MaxReadBatch 限制单条
+	// MsgReadIndexBatch 携带的转发读数量，默认 64；超出 [1, 255] 的取值会被拒绝。
+	// 它约束领导者单批工作量与请求上下文字节数。
+	MaxReadBatch int
 
 	// Join starts an empty node that waits to be added by a leader. Start it with
 	// Peers set to the current members and their addresses so its transport can
@@ -448,6 +465,9 @@ func (c *Config) defaults() {
 	if c.OutboundQueue <= 0 {
 		c.OutboundQueue = 8192
 	}
+	if c.MaxReadBatch == 0 {
+		c.MaxReadBatch = 64
+	}
 }
 
 // validate checks hard requirements. | validate 检查硬性要求。
@@ -500,6 +520,10 @@ func (c *Config) validate() error {
 		base > maxDuration-c.ElectionStagger {
 		return errs.Detail(ErrInvalidConfig, "election window 2*%d*%s + %s exceeds time.Duration",
 			c.ElectionTicks, c.TickInterval, c.ElectionStagger)
+	}
+	if c.MaxReadBatch < 1 || c.MaxReadBatch > 255 {
+		return errs.Detail(ErrInvalidConfig, "MaxReadBatch %d outside [1, 255]",
+			c.MaxReadBatch)
 	}
 	if c.MaxPendingReads < 0 || c.MaxPendingReads > maxPendingReadsLimit {
 		return errs.Detail(ErrInvalidConfig, "MaxPendingReads %d outside [0, %d]",
@@ -582,7 +606,6 @@ func (c *Config) validate() error {
 		return errs.Detail(ErrInvalidConfig, "Join and ForceNewCluster are mutually exclusive")
 	}
 	seenID := make(map[NodeID]struct{}, len(c.Peers)+1)
-	seenAddr := make(map[string]struct{}, len(c.Peers))
 	for _, p := range c.Peers {
 		if p.ID == 0 {
 			return errs.Detail(ErrInvalidConfig, "peer ID must be non-zero")
@@ -591,21 +614,41 @@ func (c *Config) validate() error {
 			return errs.Detail(ErrInvalidConfig, "duplicate peer ID %d", p.ID)
 		}
 		seenID[p.ID] = struct{}{}
-		if p.Addr != "" {
-			// Every member needs a distinct address. The check must not exempt the
-			// local ID: whether the local entry or the other peer is listed first
-			// would otherwise decide whether the duplicate is rejected. Compare
-			// canonical addresses so "Host:9000", "host:9000/" and
-			// "http://host:9000" cannot name the same endpoint twice. | 每个成员
-			// 都需要独立地址。该检查不得豁免本地 ID，否则本地条目与另一对端谁先出现
-			// 会决定重复地址是否被拒绝。比较规范化地址，使 "Host:9000"、
-			// "host:9000/" 与 "http://host:9000" 不能重复指向同一端点。
-			key := canonicalPeerAddr(p.Addr)
-			if _, ok := seenAddr[key]; ok {
-				return errs.Detail(ErrInvalidConfig, "duplicate peer address %q", p.Addr)
-			}
-			seenAddr[key] = struct{}{}
+	}
+	// Peer addresses are only transport seeds when storage already holds a
+	// configuration. A historical cluster may legitimately contain duplicate
+	// canonical addresses from before uniqueness was enforced; rejecting them
+	// here would make an upgrade unable to start. New clusters still reject
+	// duplicates in bootstrap, and live membership changes always check. |
+	// 存储已有配置时，Peers 地址只是传输种子。历史集群可能包含在唯一性校验加入
+	// 之前的重复规范地址；在此拒绝会让升级后无法启动。新集群仍由 bootstrap 拒绝
+	// 重复地址，运行期成员变更也始终校验。
+	return nil
+}
+
+// validateNewClusterPeers rejects duplicate canonical addresses for a
+// brand-new bootstrap. It is deliberately separate from Config.validate so
+// historical Config.Peers seeds can still open an existing cluster; the
+// operator can repair an old duplicate with UpdateNodeAddress after startup. |
+// validateNewClusterPeers 拒绝全新引导中的重复规范地址。它有意与
+// Config.validate 分离，使历史 Config.Peers 种子仍能打开既有集群；运维可在启动后
+// 用 UpdateNodeAddress 修复旧重复地址。
+func validateNewClusterPeers(peers []Peer) error {
+	seen := make(map[string]NodeID, len(peers))
+	for _, p := range peers {
+		if p.Addr == "" {
+			continue
 		}
+		key := canonicalPeerAddr(p.Addr)
+		if key == "" {
+			continue
+		}
+		if other, ok := seen[key]; ok {
+			return errs.Detail(ErrInvalidConfig,
+				"duplicate peer address %q for nodes %d and %d | 节点 %d 与 %d 的地址 %q 重复",
+				p.Addr, other, p.ID, other, p.ID, p.Addr)
+		}
+		seen[key] = p.ID
 	}
 	return nil
 }

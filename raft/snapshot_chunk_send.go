@@ -270,6 +270,24 @@ func (n *Node) handleSnapshotChunkResp(m *Message) {
 	} else if m.LogIndex == pr.snapshotOffset {
 		known = true
 	}
+	// The receiver lost its reassembly state (process restart or reassembly TTL)
+	// and reports the first byte it needs, which is behind our cursor. Treat
+	// that report as authoritative and restart from it; otherwise the leader
+	// keeps sending offsets the receiver cannot accept forever. |
+	// 接收方丢失重组状态（进程重启或重组 TTL 到期）并报告它需要的第一个字节，
+	// 该位置在当前游标之前。把这个报告视为权威并从该位置重启；否则领导者会一直
+	// 发送接收方无法接受的偏移。
+	if m.Index == 0 && pr.snapshotOffset > 0 && pr.snapshotSize > 0 {
+		known = true
+		pr.snapshotOffset = m.Index
+		if w != nil {
+			w.inflight = make(map[uint64]uint64, snapshotChunkWindowChunks)
+			w.bytes = 0
+			w.next = m.Index
+			w.window = 1
+			w.probe = false
+		}
+	}
 	if !known {
 		return
 	}
@@ -347,8 +365,13 @@ func (n *Node) sendSnapshot(to NodeID) {
 	if pr == nil {
 		return
 	}
+	now := n.now()
 	if pr.state == snapshot && !pr.snapshotSentAt.IsZero() &&
-		n.now().Sub(pr.snapshotSentAt) < snapshotRetryInterval {
+		now.Sub(pr.snapshotSentAt) < snapshotRetryInterval {
+		return
+	}
+	if !pr.snapshotRejectedAt.IsZero() &&
+		now.Sub(pr.snapshotRejectedAt) < snapshotRetryInterval {
 		return
 	}
 	snap := n.latestSnapshot

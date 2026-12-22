@@ -90,12 +90,16 @@ func decodeSegmentHeader(p []byte) (segmentHeader, error) {
 	}
 	version := binary.LittleEndian.Uint16(p[segOffVersion:])
 	headerSize := binary.LittleEndian.Uint32(p[segOffHeaderSize:])
+	// CRC before version: a torn version byte must be a corrupt header, not a
+	// future format that recovery refuses to truncate. A CRC-valid newer header
+	// is still rejected as unsupported. | 先校验 CRC 再解释版本：撕裂的版本字节
+	// 属于损坏头，而不是恢复拒绝截断的未来格式；CRC 有效的更新头仍按不支持拒绝。
+	if got, want := binary.LittleEndian.Uint32(p[segOffCRC:]), checksum(p[:segmentCRCOffset]); got != want {
+		return segmentHeader{}, errs.Detail(ErrCorrupt, "segment header CRC mismatch | 分段头 CRC 不匹配")
+	}
 	if version != segmentVersion || headerSize != segmentHeaderSize {
 		return segmentHeader{}, errs.Detail(ErrUnsupported, "segment version %[1]d header %[2]d | 分段版本 %[1]d 头长度 %[2]d",
 			version, headerSize)
-	}
-	if got, want := binary.LittleEndian.Uint32(p[segOffCRC:]), checksum(p[:segmentCRCOffset]); got != want {
-		return segmentHeader{}, errs.Detail(ErrCorrupt, "segment header CRC mismatch | 分段头 CRC 不匹配")
 	}
 	var h segmentHeader
 	h.flags = binary.LittleEndian.Uint16(p[segOffFlags:])
@@ -358,7 +362,7 @@ func validateSegmentIdentity(seg *segment, f *os.File) error {
 // readSegmentHeaderFile reads a segment header without keeping the file open. | readSegmentHeaderFile
 // 读取分段头而不保留文件句柄。
 func readSegmentHeaderFile(path string) (segmentHeader, int64, error) {
-	f, err := os.Open(path)
+	f, err := openMetadataRead(path)
 	if err != nil {
 		return segmentHeader{}, 0, err
 	}

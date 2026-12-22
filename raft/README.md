@@ -7,7 +7,8 @@
 - 源码：<https://github.com/shibingli/ydx/tree/main/raft>
 - 协议：Apache-2.0
 - Go 版本：1.27.5
-- 发布标签：`raft/v0.1.29`
+- 发布标签：`raft/v0.1.30`（本文件所述的读合批、`RollbackGuard` 与心跳/快照修复为
+  后续待发布版本）
 
 ## 功能与特性
 
@@ -308,6 +309,15 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
 - 租约从心跳发送时刻起算且不超过 `(ElectionTicks-1)*TickInterval`，小于跟随者
   可能发起选举的最短时间，避免分区旧领导者继续服务过期读。跟随者自动把
   `ReadIndex` 转发给领导者，并等待本地应用追上。
+- 跟随者并发读默认合批：`readBatchLoop` 把已排队的调用合并为一条
+  `MsgReadIndexBatch`，连接的一次领导权确认轮次服务整批；领导者用一条
+  `MsgReadIndexBatchResp` 返回同一个索引。单条读不等待合批窗口，顺序延迟不变；
+  批内每个调用仍保留自己的 16 字节 epoch/请求上下文，迟到或拒绝的应答按上下文
+  逐个丢弃。`MaxReadBatch`（默认 64）限制单批数量，`DisableReadBatch` 用于滚动
+  升级到不认识新消息类型的旧领导者；`NodeHost` 的 `GroupConfig` 同样支持这两个
+  字段。合批把跟随者读从“每读一次 RTT + 一次响应”降为“每批一次请求、一次
+  领导权确认与一条响应”，2026-12-23 三节点内存基准从约 2.0 µs/7 allocs 降到
+  约 0.8–1.2 µs/2 allocs。
 - 领导权转移期间不延长租约；`abortTransfer`/`resolveTransfer` 会清除任何已发布
   的租约，避免转移目标绕过 pre-vote 后旧领导者仍用转移期租约服务读。
 - 单投票成员集群的 `ReadIndex`/`Barrier` 在本地立即完成，不需要也不等待对端。
@@ -471,9 +481,16 @@ node.TransferLeader(ctx, 2)
   因此崩溃后绝不会把仍在途或已分叉的旧后缀当成已提交日志应用；真实 commit 由
   领导者心跳重新教会，WAL 批次与快照标记仍原子携带自己的 commit。
 - `FileStorageOptions.DurableHighWater` 启用 WAL 的独立双槽 `TAIL` 高水位见证，
-  `MetadataMAC` 为 META、锚点、TAIL、`BACKUP.snap` 与 `.idx` 侧车增加
-  HMAC-SHA256 认证；两者默认关闭。`MetadataMAC` 需要加密目标，启用后旧二进制
-  无法读取该目录。`FileStorageOptions` 的其余字段见 `docs.go` 与 WAL README。
+  `MetadataMAC` 为 META、锚点、TAIL、`BACKUP.snap`、`.idx` 侧车与 `.bak` 标记
+  增加 HMAC-SHA256 认证；两者默认关闭。`MetadataMAC` 需要加密目标，启用后旧二进制
+  无法读取该目录。`RollbackGuard` 透传 WAL 的外部单调见证，在本地恢复之后、发布
+  可用状态之前拒绝整目录（含 TAIL）旧副本回退；回调必须并发安全，`FileStorageFactory`
+  的多个组会共享同一个闭包。
+- 已认证目录中的 MANIFEST 仅作为分段摘要提示：未认证 MANIFEST 不再推进
+  `firstLSN`/`commitSeq`、不能驱动分段删除或退休，也不能用来清除已认证锚点上的
+  DurableHighWater 粘性位；损坏的单槽标签会回退到另一已认证槽。完整 MANIFEST/
+  段头 MAC 仍需后续格式 v2，当前通过“未认证元数据不参与破坏性决策”失败关闭。
+  `FileStorageOptions` 的其余字段见 `docs.go` 与 WAL README。
 - `FileStorageFactory` 会为每个组把 `Dir`、`WALDir` 与 `SnapshotDir` 都重定位到
   `group-<id>` 子目录；多个组共享同一基线目录不会互相覆盖或恢复对方的快照。
 - `HARDSTATE` 自 `raft/v0.1.8` 起是恢复的权威硬状态之一。升级后不要回退到不读取

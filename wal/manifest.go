@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
 
 	"github.com/shibingli/ydx/errs"
@@ -25,6 +24,14 @@ const (
 	// 限制写入选项，并独立于该选项限制读取上限。写入时使用更大分片数的目录，在部署
 	// 修改选项后必须仍可读取。
 	maxManifestShardRecords = 32768
+	// maxManifestReadBytes is an independent hard read cap. v0.3.16 allowed
+	// WithManifestShardRecords above the new 32768 write limit and wrote larger
+	// shards; those directories must remain readable. 64 MiB covers more than
+	// 500k records while bounding a hostile metadata allocation. |
+	// maxManifestReadBytes 是独立的读取硬上限。v0.3.16 允许
+	// WithManifestShardRecords 超过新的 32768 写入上限并写出更大的分片；这些目录
+	// 必须仍可读取。64 MiB 可覆盖 50 万条以上记录，同时限制恶意元数据分配。
+	maxManifestReadBytes = int64(64 << 20)
 
 	manifestKindSegment    = byte(1)
 	manifestKindRetire     = byte(2)
@@ -115,20 +122,19 @@ func decodeManifestRecord(p []byte) (manifestRecord, error) {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "bad manifest magic | MANIFEST magic 非法")
 	}
 	version := binary.LittleEndian.Uint16(p[mfOffVersion:])
-	if version > manifestVersion {
-		// A future record must never be truncated as a torn tail. A torn version
-		// byte is expected to be zero or another low value, not a future
-		// generation. | 未来记录绝不能被当作撕裂尾截断；撕裂的版本字节应是零或其它
-		// 低值，而不是未来代次。
-		return manifestRecord{}, errs.Detail(ErrUnsupported, "manifest version %[1]d is newer than %[2]d | MANIFEST 版本 %[1]d 高于 %[2]d",
-			version, manifestVersion)
-	}
-	// CRC before known-version interpretation: a torn append can persist the magic
-	// and a partial version while the CRC still describes the previous bytes. |
-	// 在解释已知版本前校验 CRC：撕裂追加可能持久化 magic 与部分版本，而 CRC 仍描述
-	// 旧字节。
+	// CRC before version interpretation: a torn append can persist the magic and
+	// a partial version while the CRC still describes the previous bytes. Only a
+	// CRC-valid future record is ErrUnsupported; a torn future-looking version
+	// byte is a corrupt tail that recovery may truncate. |
+	// 先校验 CRC 再解释版本：撕裂追加可能持久化 magic 与部分版本，而 CRC 仍描述
+	// 旧字节。只有 CRC 有效的未来记录才返回 ErrUnsupported；看似未来版本的撕裂字节
+	// 属于可被恢复截断的损坏尾。
 	if got, want := binary.LittleEndian.Uint32(p[mfOffCRC:]), checksum(p[:manifestCRCOffset]); got != want {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "manifest record CRC mismatch | MANIFEST 记录 CRC 不匹配")
+	}
+	if version > manifestVersion {
+		return manifestRecord{}, errs.Detail(ErrUnsupported, "manifest version %[1]d is newer than %[2]d | MANIFEST 版本 %[1]d 高于 %[2]d",
+			version, manifestVersion)
 	}
 	if version != manifestVersion || binary.LittleEndian.Uint32(p[mfOffHeaderSize:]) != manifestHeaderSize {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "unsupported manifest version/layout | 不支持的 MANIFEST 版本/布局")
@@ -422,7 +428,7 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 	var names []string
 	maxIndex := -1
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), tempSuffix) {
+		if !e.IsDir() && isTempFileName(e.Name()) {
 			// A leftover atomic-write temp file is never a live shard. Remove it
 			// opportunistically; no other writer can be active under the directory
 			// lock. | 原子写残留的临时文件不是存活 shard；目录锁保证没有其它写入者，
@@ -715,18 +721,15 @@ func (m *manifest) closeCurrentLocked() error {
 	return nil
 }
 
-// shardLimit bounds one manifest shard by its configured record count. A shard
-// holds only fixed-size headers, so anything beyond the limit is corruption or
-// tampering and must not be read into memory. | shardLimit 按配置的记录数限制单个
-// manifest 分片。分片只包含定长头部，超过上限的文件属于损坏或篡改，绝不能读入内存。
+// shardLimit bounds one manifest shard for reads. It is deliberately
+// independent of both the local write threshold and the current 32768 write
+// cap: v0.3.16 could persist larger shards, and rejecting them would brick an
+// upgrade. The fixed 64 MiB cap still prevents a hostile file from exhausting
+// memory. | shardLimit 限制读取单个 manifest 分片。它有意独立于本地写入阈值与
+// 当前 32768 写入上限：v0.3.16 可能持久化更大的分片，拒绝它们会让升级后无法启动。
+// 固定的 64 MiB 上限仍能防止恶意文件耗尽内存。
 func (m *manifest) shardLimit() int64 {
-	// Use the format maximum, not the local write threshold: a directory written
-	// with a larger WithManifestShardRecords must stay readable after a config
-	// change. Two extra records absorb a rotation that creates the next shard
-	// just after the threshold was checked. | 使用格式上限而非本地写入阈值：用更大
-	// WithManifestShardRecords 写入的目录在配置变更后仍须可读。额外两条记录用于吸收
-	// 在阈值检查后立即切换到下一分片的边界情况。
-	return (maxManifestShardRecords + 2) * int64(manifestHeaderSize)
+	return maxManifestReadBytes
 }
 
 // staleRatio estimates the stale ratio of a closed shard. | staleRatio 估算已关闭 shard 的陈旧比例。

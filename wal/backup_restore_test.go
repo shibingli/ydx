@@ -114,6 +114,72 @@ func TestBackupNowPublishesRestoreCompleteSet(t *testing.T) {
 	}
 }
 
+// TestRestoreSignsWithActiveKey verifies restored metadata is signed with the
+// backup's active key, so a directory restored during a key-rotation window
+// remains openable with only that key. | TestRestoreSignsWithActiveKey 验证恢复
+// 元数据使用备份的活动密钥签名，使密钥轮换窗口内恢复的目录仅凭该密钥仍可打开。
+func TestRestoreSignsWithActiveKey(t *testing.T) {
+	ctx := context.Background()
+	src := t.TempDir()
+	backupDir := t.TempDir()
+	ring, err := NewKeyRing(1,
+		Key{ID: 1, Suite: SuiteAESGCM, Bytes: bytes.Repeat([]byte{1}, 32)},
+		Key{ID: 2, Suite: SuiteAESGCM, Bytes: bytes.Repeat([]byte{2}, 32)},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := []Option{
+		WithSegmentMaxBytes(240),
+		WithEncryption(ring),
+		WithMetadataMAC(true),
+		WithBackup(DirBackup(backupDir)),
+		WithBackupWorkers(1),
+	}
+	w, err := Open(src, opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetActiveKey(2); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8; i++ {
+		if _, err := w.Append(ctx, Record{Data: bytes.Repeat([]byte{byte(i)}, 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.BackupNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	dst := filepath.Join(t.TempDir(), "restored")
+	restored, err := RestoreBackup(ctx, backupDir, dst, opts[0], opts[1], opts[2])
+	if err != nil {
+		t.Fatalf("RestoreBackup: %v", err)
+	}
+	if err := restored.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	activeOnly, err := NewKeyRing(2,
+		Key{ID: 2, Suite: SuiteAESGCM, Bytes: bytes.Repeat([]byte{2}, 32)},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(dst, WithEncryption(activeOnly), WithMetadataMAC(true))
+	if err != nil {
+		t.Fatalf("open restored with active key only: %v", err)
+	}
+	defer reopened.Close()
+	if got := reopened.LastLSN(); got == 0 {
+		t.Fatal("restored WAL has no records")
+	}
+}
+
 // TestRestoreRejectsCorruptSegment verifies that a corrupted segment prevents
 // the restore from publishing a destination. | 验证损坏分段会阻止恢复发布目标目录。
 func TestRestoreRejectsCorruptSegment(t *testing.T) {

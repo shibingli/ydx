@@ -270,9 +270,9 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   `ydx/wal/metadata`）扩展后启用认证；`WithMetadataMAC(true)` 为加密 WAL 从每个
   主密钥经同一 HKDF 派生元数据密钥。密钥绝不持久化。
 - 认证对象：META 槽（v3）、恢复锚点（v2）、TAIL（存在密钥时）、`BACKUP.snap`
-  （v2/v4/v6/v8）与 `.idx` 侧车（v3）。标签为截断到 24 字节的 HMAC-SHA256：META 标签
-  放在原保留区 100..124，锚点、快照与侧车标签追加在 CRC 之后；**既有字段偏移与
-  META 槽大小不变**。
+  （v2/v4/v6/v8）、`.idx` 侧车（v3）与 `.bak` 备份标记（v2）。标签为截断到 24 字节的
+  HMAC-SHA256：META 标签放在原保留区 100..124，锚点、快照与侧车标签追加在 CRC 之后，
+  `.bak` v2 把标签放在旧 CRC 位置并追加新 CRC；**既有 META 槽大小不变**。
 - 覆盖字段：`walID`、`firstLSN`、`nextLSN`、`commitSeq`、`gapFloor`、
   `generation`、`activeKeyID`、KCV、加密/可串行化/哈希标志、TAIL 的全部字段，
   以及备份集的 LSN/seq/walID/分段摘要。锚点标签覆盖头部、缺口列表与 CRC。
@@ -280,11 +280,17 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   下一次写入时升级；旧 v0.3.13 读者看到 v3 META / v2 锚点或快照会得到
   `ErrUnsupported`，不会误读。v3 META 缺少密钥、标签错误，或已认证槽之上出现更新
   却未认证的槽，均以 `ErrAuth` 失败关闭，绝不回退到仅 CRC。
-- 边界：MANIFEST 记录与段头目前仍是 CRC-only，不属于上述 MAC 对象。启用元数据 MAC
-  时，恢复会拒绝未认证 MANIFEST 把 `firstLSN`/`commitSeq` 推进到已认证 META 之上，
-  并拒绝未认证 v1 锚点作为幸存见证后重签；但 MANIFEST 的完整认证需要后续格式版本。
+- 边界与缓解：MANIFEST 记录与段头仍是 CRC-only，完整认证需要后续格式版本。启用
+  元数据 MAC 且存在已认证 META/锚点时，MANIFEST 只作为分段摘要提示：其
+  `firstLSN`/`commitSeq` 不再被采纳，退休声明被忽略，不能驱动分段删除；未认证 v1
+  锚点会被视为空槽并在下一次持久化时用两个 v2 槽覆盖，绝不把伪造水位签入 v2；
+  已认证锚点上的 DurableHighWater 粘性位在重放旧 META 时仍保留，TAIL 被删除会
+  失败关闭。单槽标签/CRC 撕裂会回退到另一已认证槽，只有两个槽都不可用才拒绝。
   `WithMetadataKey` 只认证元数据，不认证明文记录体；需要内容完整性时必须启用
   `WithEncryption` 并配合 `WithMetadataMAC(true)`。
+- `.bak` v2 只在启用元数据 MAC 时写入；MAC 目录中的 v1 标记被视为过期并触发安全
+  重传。标记只证明本 WAL 曾观察到上传成功，目标对象是否仍存在仍需
+  `BackupVerifier`。
 - 提供密钥时，META 与锚点同时校验；锚点缺失不降低 META 的认证要求；删除全部已认证
   元数据副本会拒绝自动修复（`ErrAuth`）。**把全部 META 槽替换为自洽的仅 CRC v2
   槽同样失败关闭**，不会进入恢复删段或把伪造状态重签为 v3。需要一次性升级 MAC
@@ -316,7 +322,7 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 | `WithSegmentMaxRecords` | 0 | 分段记录数；0 关闭 |
 | `WithMaxRecordBytes` | 16 MiB | 单记录上限（硬上限 1 GiB） |
 | `WithQueueSize` | 4096 | 写入队列 |
-| `WithMaxBatchRecords` | 512 | 组提交记录上限 |
+| `WithMaxBatchRecords` | 4096 | 组提交记录上限（默认大于常见 512 条调用方批次，使多个并发批次共享一次 fsync；单请求仍受 `MaxBatchBytes` 约束） |
 | `WithMaxBatchBytes` | 4 MiB | 组提交字节上限 |
 | `WithAppendBatchLimit` | 1,048,576 条 / 64 MiB | 单次 `AppendBatch` 请求上限；超限在分配前返回 `ErrTooLarge` |
 | `WithCheckpointBytes` | 8 MiB | 活动段检查点间隔 |

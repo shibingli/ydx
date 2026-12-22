@@ -12,17 +12,54 @@ import (
 // 验证读取侧分片上限使用格式最大值，修改 WithManifestShardRecords 不会让既有目录
 // 无法读取。
 func TestManifestReadLimitIndependentOfWriteConfig(t *testing.T) {
-	for _, records := range []int{1024, 4096, 8192, 16384} {
+	for _, records := range []int{1024, 4096, 8192, 16384, 65536} {
 		m := &manifest{shardRecords: records}
-		want := int64(maxManifestShardRecords+2) * int64(manifestHeaderSize)
-		if got := m.shardLimit(); got != want {
-			t.Fatalf("shardRecords=%d limit=%d, want %d", records, got, want)
+		if got := m.shardLimit(); got != maxManifestReadBytes {
+			t.Fatalf("shardRecords=%d limit=%d, want %d", records, got, maxManifestReadBytes)
 		}
 	}
 	o := defaultOptions()
 	WithManifestShardRecords(maxManifestShardRecords + 1)(&o)
 	if err := o.normalize(); err == nil {
 		t.Fatal("oversized ManifestShardRecords accepted")
+	}
+}
+
+// TestManifestReadsLegacyLargeShard verifies a shard larger than the current
+// 32768-record write limit but below the independent read cap still opens. Such
+// a shard could be produced by v0.3.16 with a larger WithManifestShardRecords;
+// rejecting it would brick an upgrade. | TestManifestReadsLegacyLargeShard 验证
+// 超过当前 32768 条写入上限、但低于独立读取上限的分片仍可打开。v0.3.16 使用更大的
+// WithManifestShardRecords 可写出该分片；拒绝它会让升级后无法启动。
+func TestManifestReadsLegacyLargeShard(t *testing.T) {
+	dir := t.TempDir()
+	mdir := filepath.Join(dir, manifestDirName)
+	if err := os.MkdirAll(mdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const records = maxManifestShardRecords + 64
+	data := make([]byte, 0, records*int(manifestHeaderSize))
+	var rec [manifestHeaderSize]byte
+	for i := 0; i < records; i++ {
+		seq := uint64(i + 1)
+		encodeManifestRecord(rec[:], manifestRecord{
+			kind: manifestKindCreated, seq: seq, baseLSN: seq, lastLSN: seq - 1,
+			walID: [16]byte{1},
+		})
+		data = append(data, rec[:]...)
+	}
+	if err := os.WriteFile(filepath.Join(mdir, manifestShardName(0)), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, exists, corrupt, err := openManifest(dir, true, 4096, 0.5, 0o600, false)
+	if err != nil {
+		t.Fatalf("openManifest: %v", err)
+	}
+	if !exists || corrupt {
+		t.Fatalf("exists=%v corrupt=%v, want exists=true corrupt=false", exists, corrupt)
+	}
+	if got := m.data.maxSeq; got != records {
+		t.Fatalf("maxSeq = %d, want %d", got, records)
 	}
 }
 
@@ -39,7 +76,8 @@ func TestManifestRejectsShardGap(t *testing.T) {
 	writeShard := func(index int, seq uint64) {
 		var rec [manifestHeaderSize]byte
 		encodeManifestRecord(rec[:], manifestRecord{
-			kind: manifestKindCreated, seq: seq, baseLSN: seq, walID: [16]byte{1},
+			kind: manifestKindCreated, seq: seq, baseLSN: seq, lastLSN: seq - 1,
+			walID: [16]byte{1},
 		})
 		if err := os.WriteFile(filepath.Join(mdir, manifestShardName(index)), rec[:], 0o600); err != nil {
 			t.Fatal(err)

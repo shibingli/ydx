@@ -120,7 +120,7 @@ func (w *WAL) recover() error {
 	w.manifest = man
 	metaValid := meta.hasState
 	state := meta.state
-	manifestUsable := w.opts.manifestEnabled && manExists && !manCorrupt
+	manifestUsableRaw := w.opts.manifestEnabled && manExists && !manCorrupt
 	var anchor anchorState
 	anchorValid := false
 	// Read the anchor only when META is unusable, a gap exists, MANIFEST cannot
@@ -130,7 +130,7 @@ func (w *WAL) recover() error {
 	// 水位，或需要用已认证见证核对未认证 META 时读取锚点；干净的默认打开因此完全
 	// 跳过该文件读取。
 	forceAnchorAuth := w.metaMAC != nil && w.metaMAC.enabled && metaValid && !meta.macSeen
-	if !metaValid || state.gapFloor > 0 || !manifestUsable || forceAnchorAuth {
+	if !metaValid || state.gapFloor > 0 || !manifestUsableRaw || forceAnchorAuth {
 		anchorMode := w.opts.fileMode
 		if w.opts.readOnly {
 			// A read-only open must never truncate evidence, even when the anchor
@@ -157,15 +157,22 @@ func (w *WAL) recover() error {
 		// 的 firstLSN/nextLSN。只有已认证 META 已提供权威状态时，v1 锚点才无害。
 		if w.metaMAC != nil && w.metaMAC.enabled && anchorFile.has && !anchorFile.macSeen {
 			metaAuthoritative := metaValid && meta.macSeen
-			if !metaAuthoritative {
-				if !w.opts.allowUnauthenticatedMetadata {
-					return errs.Detail(ErrAuth,
-						"unauthenticated recovery anchor in an authenticated directory | 已认证目录中存在未认证恢复锚点")
-				}
-			} else {
-				anchorValid = false
-				w.anchor = nil
+			if !metaAuthoritative && !w.opts.allowUnauthenticatedMetadata {
+				return errs.Detail(ErrAuth,
+					"unauthenticated recovery anchor in an authenticated directory | 已认证目录中存在未认证恢复锚点")
 			}
+			// Never merge a CRC-only v1 anchor's firstLSN/nextLSN/commitSeq and
+			// then sign them into a v2 slot. Treat the selected slot as absent;
+			// the next persist rewrites both slots from authoritative state. This
+			// blocks the two-step "launder a forged v1 anchor, then delete
+			// MANIFEST/META" attack. | 绝不合并仅 CRC 的 v1 锚点的
+			// firstLSN/nextLSN/commitSeq 再把它们签入 v2 槽。把选中槽视为不存在；
+			// 下一次持久化会用权威状态重写两个槽。这阻断“先洗白伪造 v1 锚点，再删除
+			// MANIFEST/META”的两步攻击。
+			anchorValid = false
+			w.anchor = nil
+			anchor = anchorState{}
+			anchorFile.invalidate()
 		}
 	}
 	// A valid META is authoritative over the redundant anchor; a mismatch
@@ -175,6 +182,18 @@ func (w *WAL) recover() error {
 		anchorValid = false
 		w.anchor = nil
 	}
+	// MANIFEST records are CRC-only. Once an authenticated META or anchor
+	// exists, the manifest may be forged by anyone with directory write access;
+	// it must not drive retirement, deletion, or high-water adoption. A full
+	// directory scan replaces the manifest fast path in that mode. Plaintext
+	// directories, and the explicit one-time legacy migration, retain the old
+	// behavior. | MANIFEST 记录仅含 CRC。只要存在已认证 META 或锚点，任何具备目录写
+	// 权限的人都能伪造 MANIFEST；它不得驱动退休、删除或水位采纳。该模式下用完整
+	// 目录扫描取代 MANIFEST 快路径。明文目录与显式一次性旧目录迁移保留原行为。
+	authenticatedWitness := (metaValid && meta.macSeen) ||
+		(anchorValid && w.anchorFile != nil && w.anchorFile.macSeen)
+	manifestTrusted := !(w.metaMAC != nil && w.metaMAC.enabled && authenticatedWitness)
+	manifestUsable := manifestUsableRaw && manifestTrusted
 	stateFromAnchor := false
 	usedDirScan := false
 	manifestRecovered := false
@@ -196,14 +215,21 @@ func (w *WAL) recover() error {
 		manMaxSeq = data.maxSeq
 		manMaxCreated = data.maxCreatedSeq
 		if !metaValid {
-			if data.firstLSN > state.firstLSN {
-				state.firstLSN = data.firstLSN
-			}
-			if data.commitSeq > state.commitSeq {
-				state.commitSeq = data.commitSeq
-			}
-			if data.walIDSet {
-				state.walID = data.walID
+			// An unauthenticated MANIFEST must not supply high water when an
+			// authenticated anchor is the witness; it may still describe segment
+			// files, but adoption happens only in trusted mode. |
+			// 已认证锚点是见证时，未认证 MANIFEST 不得提供高水位；它仍可描述分段
+			// 文件，但只有可信模式才采纳其水位。
+			if manifestTrusted {
+				if data.firstLSN > state.firstLSN {
+					state.firstLSN = data.firstLSN
+				}
+				if data.commitSeq > state.commitSeq {
+					state.commitSeq = data.commitSeq
+				}
+				if data.walIDSet {
+					state.walID = data.walID
+				}
 			}
 		}
 		// Validate the fast path; any inconsistency falls back to a full readdir. | 校验快速路径；任何不一致回退全目录扫描。
@@ -219,14 +245,21 @@ func (w *WAL) recover() error {
 			// CRC。META 已认证时，未认证 MANIFEST 不得把破坏性截断水位或提交序号推进到
 			// 已认证 META 之上，也不得耗尽提交序号。此时回退目录扫描并忽略其退休声明。
 			distrustManifest := w.metaMAC != nil && w.metaMAC.enabled && meta.macSeen &&
-				(data.firstLSN > state.firstLSN || data.commitSeq > math.MaxInt64)
-			if distrustManifest {
+				(data.firstLSN > state.firstLSN || data.commitSeq > state.commitSeq)
+			switch {
+			case !manifestTrusted:
+				// Keep the manifest's segment summaries for the fast path, but
+				// never let their watermarks, commit sequence or retirement claims
+				// drive deletion. | 保留 MANIFEST 的分段摘要以走快路径，但绝不让其
+				// 水位、提交序号或退休声明驱动删除。
+				manRetired = nil
+			case distrustManifest:
 				usedDirScan = true
 				manRetired = nil
 				manSegs = nil
 				manMaxSeq = 0
 				manMaxCreated = 0
-			} else {
+			default:
 				if data.firstLSN > state.firstLSN {
 					state.firstLSN = data.firstLSN
 				}
@@ -325,6 +358,17 @@ func (w *WAL) recover() error {
 				}
 			}
 		}
+		// The durable-high-water flag is sticky. An authenticated anchor that
+		// recorded it must keep rollback detection enabled even when an older
+		// authenticated META is replayed and TAIL is deleted; otherwise deleting
+		// TAIL plus replaying pre-DWHM metadata silently disables the witness. |
+		// 持久高水位标志具有粘性。已认证锚点记录该标志时，即使重放的是启用前的旧认证
+		// META 且 TAIL 被删除，也必须保持回滚检测启用；否则“删除 TAIL + 重放启用前
+		// 元数据”会静默关闭见证。
+		if w.anchorFile != nil && w.anchorFile.macSeen &&
+			anchor.flags&metaFlagDurableHWM != 0 {
+			state.flags |= metaFlagDurableHWM
+		}
 		state.gapFloor = maxU64(state.gapFloor, gapsMaxEnd(anchor.gaps))
 		w.gaps.merge(anchor.gaps)
 	}
@@ -390,18 +434,9 @@ func (w *WAL) recover() error {
 	// META 或锚点可信时，任何分段的 baseLSN 都不得高于恢复出的 nextLSN：否则攻击者
 	// 可通过空段头抬高水位，并让它被签入 META/TAIL。崩溃前刚创建的分段等于恢复出的
 	// nextLSN，因此只拒绝严格超出。
-	authenticatedWitness := (metaValid && meta.macSeen) ||
-		(anchorValid && w.anchorFile != nil && w.anchorFile.macSeen)
 	if authenticatedWitness && state.nextLSN > 0 {
-		for seq, seg := range segs {
-			seg.metaMu.RLock()
-			base := seg.baseLSN
-			seg.metaMu.RUnlock()
-			if base > state.nextLSN {
-				return errs.Detail(ErrCorrupt,
-					"segment %[1]d baseLSN %[2]d exceeds recovered nextLSN %[3]d | 分段 %[1]d 的 baseLSN %[2]d 超过恢复出的 nextLSN %[3]d",
-					seq, base, state.nextLSN)
-			}
+		if err := validateSegmentBases(segs, state.nextLSN); err != nil {
+			return err
 		}
 	}
 	// Probe the durable nextSeq and nextSeq-1; manifest entries can lag file
@@ -690,7 +725,7 @@ func (w *WAL) recover() error {
 		if statErr != nil {
 			return errs.WrapDetail(statErr, ErrStorage, "stat segment %d | 检查分段 %d 失败", seq, seq)
 		}
-		f, err := os.Open(seg.path)
+		f, err := openMetadataRead(seg.path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				return errs.Detail(ErrMissingSegment, "segment %[1]d is missing | 分段 %[1]d 缺失", seq)
@@ -810,7 +845,16 @@ func (w *WAL) recover() error {
 		w.active.metaMu.RUnlock()
 	}
 	if stateTrusted && state.nextLSN > observedNext && !acceptedSealedLoss {
-		if len(live) != 0 || state.firstLSN != state.nextLSN {
+		// A restored tail backup writes LSNs that were never in the image plus a
+		// durable gap covering them (v5-v8). Such an interval is already proven
+		// lost by authenticated metadata; keep the high water instead of demanding
+		// WithSyncOnRotate(false), which would make every restored tail backup
+		// unopenable under the default. | 尾部备份恢复会写入镜像中从未存在的
+		// LSN，并用持久缺口覆盖它们（v5–v8）。该区间已由认证元数据证明丢失；保留
+		// 高水位，而不是要求 WithSyncOnRotate(false)，否则默认配置下每个尾部备份
+		// 恢复后都无法打开。
+		covered := w.gaps.covers(observedNext, state.nextLSN-1)
+		if (len(live) != 0 || state.firstLSN != state.nextLSN) && !covered {
 			if w.opts.syncOnRotate {
 				return errs.Detail(ErrCorrupt, "META.nextLSN %[1]d is ahead of recovered records %[2]d | META.nextLSN %[1]d 超前于已恢复记录 %[2]d",
 					state.nextLSN, observedNext)
@@ -1003,7 +1047,7 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 	var maxSeq uint64
 	var shortSeqs []uint64
 	for _, e := range entries {
-		if !w.opts.readOnly && !e.IsDir() && strings.HasSuffix(e.Name(), tempSuffix) {
+		if !w.opts.readOnly && !e.IsDir() && isTempFileName(e.Name()) {
 			_ = os.Remove(filepath.Join(w.dir, e.Name()))
 			continue
 		}
@@ -1779,7 +1823,7 @@ func (w *WAL) lastNonEmptyKeyID(live []*segment) (uint32, error) {
 		if sc, err := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC); err == nil && len(sc.sparse) > 0 {
 			start = sc.sparse[len(sc.sparse)-1].offset
 		}
-		f, err := os.Open(seg.path)
+		f, err := openMetadataRead(seg.path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				if w.acceptedSealedGhost(seg) {
@@ -1826,7 +1870,7 @@ func (w *WAL) scanSerializableEvidence(live []*segment) (bool, HashAlgorithm, er
 		seg.metaMu.RLock()
 		size := seg.size
 		seg.metaMu.RUnlock()
-		f, err := os.Open(seg.path)
+		f, err := openMetadataRead(seg.path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				if w.acceptedSealedGhost(seg) {
@@ -1876,7 +1920,7 @@ func (w *WAL) rebuildOCC(live []*segment) error {
 		seg.metaMu.RLock()
 		size := seg.size
 		seg.metaMu.RUnlock()
-		f, err := os.Open(seg.path)
+		f, err := openMetadataRead(seg.path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				if w.acceptedSealedGhost(seg) {
@@ -2446,6 +2490,64 @@ func (w *WAL) readRecordHeaderBuffered(br *bufio.Reader, off, limit int64) (reco
 		}
 	}
 	return hdr, nil
+}
+
+// validateSegmentBases bounds an authenticated META/anchor nextLSN against
+// segment headers. A header is CRC-only, so an empty header must not be able to
+// raise the high water by itself. A legitimate rotation creates an empty last
+// segment whose baseLSN is exactly the previous segment's lastLSN+1 while META
+// may still hold the nextLSN from before the rotation; that contiguous empty
+// tail is accepted. A non-empty segment proves its range with records and is
+// accepted even when META lags, because recovery will validate every record.
+// Any other excess baseLSN is corruption. |
+// validateSegmentBases 用段头约束已认证 META/锚点中的 nextLSN。段头仅含 CRC，
+// 空段头不能单独抬高水位。正常轮转会在 META 仍保留轮转前 nextLSN 时创建
+// baseLSN 恰好等于前一段 lastLSN+1 的空尾段；这种连续空尾被接受。非空段用记录
+// 证明其区间，即使 META 滞后也接受，因为恢复会校验每条记录。其它超出的 baseLSN
+// 属于损坏。
+func validateSegmentBases(segs map[uint64]*segment, nextLSN uint64) error {
+	var maxSeq uint64
+	for seq := range segs {
+		if seq > maxSeq {
+			maxSeq = seq
+		}
+	}
+	for seq, seg := range segs {
+		seg.metaMu.RLock()
+		base := seg.baseLSN
+		count, size := seg.recordCount, seg.size
+		seg.metaMu.RUnlock()
+		if base <= nextLSN {
+			continue
+		}
+		empty := count == 0 && size <= int64(segmentHeaderSize)
+		if !empty {
+			// Records will be validated by the scan; their presence proves the
+			// segment's LSN range without trusting a CRC-only header alone. |
+			// 记录会由扫描校验；记录的存在证明该段 LSN 区间，而不是只信任 CRC 段头。
+			continue
+		}
+		if seq != maxSeq {
+			return errs.Detail(ErrCorrupt,
+				"empty segment %[1]d baseLSN %[2]d exceeds recovered nextLSN %[3]d | 空分段 %[1]d 的 baseLSN %[2]d 超过恢复出的 nextLSN %[3]d",
+				seq, base, nextLSN)
+		}
+		prev := segs[seq-1]
+		if prev == nil {
+			return errs.Detail(ErrCorrupt,
+				"empty segment %[1]d baseLSN %[2]d exceeds recovered nextLSN %[3]d without a predecessor | 空分段 %[1]d 的 baseLSN %[2]d 超过恢复出的 nextLSN %[3]d 且没有前驱段",
+				seq, base, nextLSN)
+		}
+		prev.metaMu.RLock()
+		prevLast := prev.lastLSN
+		prev.metaMu.RUnlock()
+		if prevLast+1 != base {
+			return errs.Detail(ErrCorrupt,
+				"empty segment %[1]d baseLSN %[2]d is not contiguous with predecessor lastLSN %[3]d | 空分段 %[1]d 的 baseLSN %[2]d 与前驱 lastLSN %[3]d 不连续",
+				seq, base, prevLast)
+		}
+	}
+	return nil
 }
 
 // scanSegment verifies records and markers from start to limit. base carries a

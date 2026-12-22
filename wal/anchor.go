@@ -561,6 +561,27 @@ type anchorStore struct {
 	// macSeen records that the selected slot was authenticated. | macSeen
 	// 记录选中的槽已认证。
 	macSeen bool
+	// rewriteAll forces the next write to replace both slots. It is set when an
+	// unauthenticated v1 slot was rejected in a MAC directory so neither slot can
+	// retain forged values. | rewriteAll 强制下一次写入替换两个槽；MAC 目录中
+	// 拒绝未认证 v1 槽时置位，避免任一槽保留伪造值。
+	rewriteAll bool
+}
+
+// invalidate discards the selected slot without trusting any of its values and
+// marks both slots for replacement on the next persist. |
+// invalidate 丢弃选中槽且不信任其任何值，并标记下一次持久化替换两个槽。
+func (s *anchorStore) invalidate() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.state = anchorState{}
+	s.has = false
+	s.slot = -1
+	s.macSeen = false
+	s.rewriteAll = true
+	s.mu.Unlock()
 }
 
 // anchorFileValid reports whether the anchor file exists and contains at least
@@ -622,6 +643,7 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 		return nil, errs.WrapDetail(err, ErrStorage, "read recovery anchor | 读取恢复锚点失败")
 	}
 	anyMAC := false
+	var slotErr error
 	for slot := 0; slot < 2; slot++ {
 		off := slot * anchorSlotMaxSize
 		if off >= len(data) {
@@ -629,7 +651,17 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 		}
 		st, ok, err := decodeAnchorSlotWithMAC(data[off:], s.mac)
 		if err != nil {
-			return nil, err
+			// A torn tag or CRC invalidates this slot, not the surviving copy.
+			// A future version is different: refusing it prevents a downgrade. |
+			// 撕裂的标签或 CRC 只使该槽失效，不影响幸存副本；未来版本不同，必须拒绝
+			// 以防降级。
+			if errors.Is(err, ErrUnsupported) {
+				return nil, err
+			}
+			if slotErr == nil {
+				slotErr = err
+			}
+			continue
 		}
 		if !ok {
 			continue
@@ -651,6 +683,9 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 	if anyMAC && s.has && !s.macSeen {
 		return nil, errs.Detail(ErrAuth, "recovery anchor generation %[1]d is newer than an authenticated slot but lacks a MAC | 恢复锚点代次 %[1]d 比已认证槽更新却缺少 MAC",
 			s.state.generation)
+	}
+	if !s.has && slotErr != nil {
+		return nil, slotErr
 	}
 	return s, nil
 }
@@ -717,6 +752,7 @@ func (s *anchorStore) write(st anchorState) error {
 	s.state = st
 	s.has = true
 	s.macSeen = s.mac != nil && s.mac.enabled
+	s.rewriteAll = false
 	return nil
 }
 
@@ -768,6 +804,7 @@ func (s *anchorStore) rewrite(st anchorState) error {
 	s.state = st
 	s.has = true
 	s.macSeen = s.mac != nil && s.mac.enabled
+	s.rewriteAll = false
 	return nil
 }
 
@@ -850,6 +887,18 @@ func (w *WAL) persistAnchorIfChanged() error {
 			w.anchor = &st.state
 		}
 	}
+	// A v1 anchor is CRC-only and may have been forged by an attacker with
+	// directory access. Never merge its firstLSN/nextLSN/commitSeq into a v2
+	// slot: invalidate the selected slot and rewrite both slots from the
+	// authoritative META/directory state. This closes the laundering path even
+	// when recover skipped the anchor read on a clean open. | v1 锚点仅含 CRC，
+	// 可能被具备目录访问权限的攻击者伪造。绝不把其 firstLSN/nextLSN/commitSeq
+	// 合并进 v2 槽：使选中槽失效，并用权威 META/目录状态重写两个槽。这堵住了干净
+	// 打开跳过锚点读取时的洗白路径。
+	if w.metaMAC != nil && w.metaMAC.enabled && w.anchorFile.has && !w.anchorFile.macSeen {
+		w.anchorFile.invalidate()
+		w.anchor = nil
+	}
 	if w.anchorFile.has && w.anchorFile.state.walID == cur.walID {
 		// Never overwrite a newer anchor with older high-water values when the
 		// clean open deferred the anchor read. | 干净打开延迟读取锚点时，绝不能用
@@ -901,8 +950,14 @@ func (w *WAL) persistAnchorIfChanged() error {
 	} else {
 		cur.generation = 1
 	}
-	if err := w.anchorFile.write(cur); err != nil {
-		return err
+	var writeErr error
+	if w.anchorFile.rewriteAll {
+		writeErr = w.anchorFile.rewrite(cur)
+	} else {
+		writeErr = w.anchorFile.write(cur)
+	}
+	if writeErr != nil {
+		return writeErr
 	}
 	w.anchor = &w.anchorFile.state
 	w.anchorPersisted = true

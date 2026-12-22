@@ -35,6 +35,11 @@ const (
 	metadataMACDomainTail    = "ydx/wal/tail/v1"
 	metadataMACDomainBackup  = "ydx/wal/backup/v2"
 	metadataMACDomainSidecar = "ydx/wal/sidecar/v3"
+	// metadataMACDomainBackupMarker authenticates a segment's .bak marker, which
+	// authorizes skipping a re-upload after target verification. |
+	// metadataMACDomainBackupMarker 认证分段的 .bak 标记，该标记授权在目标校验
+	// 通过后跳过重新上传。
+	metadataMACDomainBackupMarker = "ydx/wal/bak/v2"
 )
 
 // metadataMAC owns the keys used to authenticate WAL metadata. An explicit key
@@ -209,10 +214,11 @@ func (w *WAL) currentMetadataKey() ([]byte, error) {
 	return w.metaMAC.signingKey(w.activeKeyID)
 }
 
-// metadataKeysForOptions evaluates Open options just far enough to extract the
-// metadata verification keys used by restore. | metadataKeysForOptions 仅求值
-// Open 选项到足以提取恢复所需元数据校验密钥的程度。
-func metadataKeysForOptions(opts []Option) ([][]byte, error) {
+// metadataMACForOptions builds the full key identity, including the active key
+// ID needed to sign a restored directory with the key that protects its data. |
+// metadataMACForOptions 构建完整密钥身份，包括用保护数据的活动密钥签署恢复目录
+// 所需的 ID。
+func metadataMACForOptions(opts []Option) (*metadataMAC, error) {
 	o := defaultOptions()
 	for _, fn := range opts {
 		if fn != nil {
@@ -222,17 +228,5 @@ func metadataKeysForOptions(opts []Option) ([][]byte, error) {
 	if err := o.normalize(); err != nil {
 		return nil, err
 	}
-	mac, err := newMetadataMAC(&o)
-	if err != nil {
-		return nil, err
-	}
-	defer mac.close()
-	if !mac.enabled {
-		return nil, nil
-	}
-	out := make([][]byte, 0, len(mac.candidates))
-	for _, key := range mac.candidates {
-		out = append(out, append([]byte(nil), key...))
-	}
-	return out, nil
+	return newMetadataMAC(&o)
 }

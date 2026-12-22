@@ -87,9 +87,43 @@ func decodeRemoteReadContext(ctx []byte) (epoch, id uint64, ok bool) {
 // remoteReadResponse is a leader-side pending answer to a forwarded read.
 // | remoteReadResponse 是领导者侧等待应答的转发读。
 type remoteReadResponse struct {
+	// context is one 16-byte request context for a single forwarded read. |
+	// context 是单条转发读的 16 字节请求上下文。
 	context []byte
-	from    NodeID
-	pos     uint64
+	// contexts holds N*16 bytes for a batched request; it is mutually exclusive
+	// with context. | contexts 保存合批请求的 N*16 字节，与 context 互斥。
+	contexts []byte
+	from     NodeID
+	pos      uint64
+}
+
+// count returns how many caller reads this response represents. |
+// count 返回该应答代表的调用方读数量。
+func (r *remoteReadResponse) count() int {
+	if len(r.contexts) > 0 {
+		return len(r.contexts) / readBatchContextLen
+	}
+	if len(r.context) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// reply sends one answer for a single or batched forwarded read. A batch uses
+// one message and one common index, which is the core response-side saving. |
+// reply 为单条或合批转发读发送一次应答。合批使用一条消息与一个公共索引，这是
+// 响应侧的核心收益。
+func (n *Node) replyRemoteRead(rr *remoteReadResponse, index uint64, reject bool) {
+	if rr == nil {
+		return
+	}
+	if len(rr.contexts) > 0 {
+		n.send(Message{Type: MsgReadIndexBatchResp, To: rr.from, Term: n.term,
+			Index: index, Reject: reject, Context: rr.contexts})
+		return
+	}
+	n.send(Message{Type: MsgReadIndexResp, To: rr.from, Term: n.term,
+		Index: index, Reject: reject, Context: rr.context})
 }
 
 // handleReadIndexMessage answers a forwarded ReadIndex request. A leader with a

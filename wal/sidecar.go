@@ -3,7 +3,6 @@ package wal
 import (
 	"context"
 	"encoding/binary"
-	"os"
 	"sort"
 
 	"github.com/shibingli/ydx/errs"
@@ -448,7 +447,7 @@ func loadSidecarCtx(ctx context.Context, path string) (*sidecar, error) {
 // loadSidecarCtxMAC reads and authenticates one .idx file when mac is enabled.
 // | loadSidecarCtxMAC 在 mac 启用时读取并认证一个 .idx 文件。
 func loadSidecarCtxMAC(ctx context.Context, path string, mac *metadataMAC) (*sidecar, error) {
-	f, err := os.Open(path)
+	f, err := openMetadataRead(path)
 	if err != nil {
 		return nil, err
 	}

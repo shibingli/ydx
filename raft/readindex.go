@@ -260,8 +260,13 @@ func (n *Node) releasePendingReads() {
 	for _, req := range local {
 		n.serveRead(req)
 	}
-	for _, rr := range remote {
-		n.answerForwardedRead(rr.from, rr.context)
+	for i := range remote {
+		rr := &remote[i]
+		if len(rr.contexts) > 0 {
+			n.answerForwardedReadBatch(rr.from, rr.contexts)
+		} else {
+			n.answerForwardedRead(rr.from, rr.context)
+		}
 	}
 	n.advanceReadRound()
 }
@@ -272,9 +277,8 @@ func (n *Node) failPendingReads(err error) {
 	for _, req := range n.pendingReads {
 		sendIndex(req.done, 0, err)
 	}
-	for _, rr := range n.pendingRemoteRead {
-		n.send(Message{Type: MsgReadIndexResp, To: rr.from, Term: n.term, Reject: true,
-			Index: uint64(n.leader), Context: rr.context})
+	for i := range n.pendingRemoteRead {
+		n.replyRemoteRead(&n.pendingRemoteRead[i], uint64(n.leader), true)
 	}
 	n.pendingReads = nil
 	n.pendingRemoteRead = nil
@@ -360,12 +364,12 @@ func (n *Node) confirmReadRound(r *readRound, pos uint64) {
 	}
 	if len(r.remote) > 0 {
 		kept := r.remote[:0]
-		for _, rr := range r.remote {
+		for i := range r.remote {
+			rr := &r.remote[i]
 			if rr.pos <= pos {
-				n.send(Message{Type: MsgReadIndexResp, To: rr.from, Term: n.term,
-					Index: index, Context: rr.context})
+				n.replyRemoteRead(rr, index, false)
 			} else {
-				kept = append(kept, rr)
+				kept = append(kept, *rr)
 			}
 		}
 		r.remote = kept
@@ -430,9 +434,8 @@ func (n *Node) resolveReads(err error) {
 	for _, req := range r.reads {
 		sendIndex(req.done, 0, err)
 	}
-	for _, rr := range r.remote {
-		n.send(Message{Type: MsgReadIndexResp, To: rr.from, Term: n.term, Reject: true,
-			Index: uint64(n.leader), Context: rr.context})
+	for i := range r.remote {
+		n.replyRemoteRead(&r.remote[i], uint64(n.leader), true)
 	}
 }
 

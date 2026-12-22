@@ -82,7 +82,8 @@ type walStore struct {
 // openWALStore opens the ydx/wal directory and replays every committed record.
 // | openWALStore 打开 ydx/wal 目录并重放全部已提交记录。
 func openWALStore(dir string, noSync bool, segmentSize int64, policy wal.SizePolicy,
-	cipher *dataCipher, durableHighWater, metadataMAC bool) (*walStore, walRecovery, snapshotMarker, error) {
+	cipher *dataCipher, durableHighWater, metadataMAC bool,
+	rollbackGuard wal.RollbackGuard) (*walStore, walRecovery, snapshotMarker, error) {
 	opts := []wal.Option{
 		wal.WithSegmentMaxBytes(segmentSize),
 		wal.WithSizePolicy(policy),
@@ -114,6 +115,9 @@ func openWALStore(dir string, noSync bool, segmentSize int64, policy wal.SizePol
 	}
 	if durableHighWater {
 		opts = append(opts, wal.WithDurableHighWater(true))
+	}
+	if rollbackGuard != nil {
+		opts = append(opts, wal.WithRollbackGuard(rollbackGuard))
 	}
 	if noSync {
 		// NoSync explicitly trades durability for throughput; flushing a whole

@@ -66,6 +66,7 @@ type GroupConfig struct {
 	PreVoteSubsetThreshold   int
 	PreVoteSubsetExtra       int
 	MaxPendingReads          int
+	MaxReadBatch             int
 	MaxBatchEntries          int
 	MaxBatchBytes            int
 	MaxProposalBytes         int
@@ -82,6 +83,7 @@ type GroupConfig struct {
 	DisablePreVote           bool
 	DisableCheckQuorum       bool
 	DisableLeaseRead         bool
+	DisableReadBatch         bool
 	PersistBatchDelay        time.Duration
 	ProposalBatchDelay       time.Duration
 	ProposalQueue            int
@@ -103,6 +105,7 @@ func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, tr
 		PreVoteSubsetThreshold: g.PreVoteSubsetThreshold,
 		PreVoteSubsetExtra:     g.PreVoteSubsetExtra,
 		MaxPendingReads:        g.MaxPendingReads,
+		MaxReadBatch:           g.MaxReadBatch,
 		MaxBatchEntries:        g.MaxBatchEntries, MaxBatchBytes: g.MaxBatchBytes,
 		MaxProposalBytes: g.MaxProposalBytes,
 		MaxInflightMsgs:  g.MaxInflightMsgs, MaxInflightBytes: g.MaxInflightBytes,
@@ -116,6 +119,7 @@ func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, tr
 		DisablePreVote:           g.DisablePreVote,
 		DisableCheckQuorum:       g.DisableCheckQuorum,
 		DisableLeaseRead:         g.DisableLeaseRead,
+		DisableReadBatch:         g.DisableReadBatch,
 		PersistBatchDelay:        g.PersistBatchDelay,
 		ProposalBatchDelay:       g.ProposalBatchDelay,
 		ProposalQueue:            g.ProposalQueue, MessageQueue: g.MessageQueue,

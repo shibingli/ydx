@@ -61,6 +61,7 @@ func (n *Node) run() {
 		worked = n.drainTick() || worked
 		worked = n.drainElectionTimer() || worked
 		worked = n.drainLocalRequests() || worked
+		n.flushCommitBroadcast()
 		n.advanceReadRound()
 		n.flushOutbound()
 		if worked {
@@ -72,20 +73,22 @@ func (n *Node) run() {
 			return
 		case <-n.tickCh:
 			n.tick()
+		case <-n.applyProgressCh:
+			n.advanceApply()
 		case <-n.electionTimer.C:
 			n.handleElectionTimer()
 		case m := <-n.controlCh:
 			n.step(m)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 		case m := <-n.priorityCh:
 			n.step(m)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 		case m := <-n.recvCh:
 			// Reads and acknowledgements that arrived while the loop was blocked
 			// are served before this bulk message on the next fast pass. |
 			// 事件循环阻塞期间到达的读与确认会在下一轮快速排空中先于本条批量消息处理。
 			n.step(m)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 		case <-n.proposals.notify:
 			n.handleProposalIntake()
 		case r := <-n.readCh:
@@ -118,6 +121,7 @@ func (n *Node) run() {
 		case reply := <-n.statusCh:
 			reply <- n.buildStatus()
 		}
+		n.flushCommitBroadcast()
 		n.advanceReadRound()
 		n.flushOutbound()
 	}
@@ -137,7 +141,7 @@ func (n *Node) drainMessages() bool {
 		select {
 		case m := <-n.recvCh:
 			n.step(m)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 			worked = true
 		default:
 			return worked
@@ -162,7 +166,7 @@ func (n *Node) drainPriority() bool {
 		select {
 		case m := <-n.priorityCh:
 			n.step(m)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 			worked = true
 		default:
 			return worked
@@ -313,7 +317,7 @@ func (n *Node) drainControl() bool {
 		select {
 		case m := <-n.controlCh:
 			n.step(m)
-			releaseMessage(m)
+			n.releaseInboundMessage(m)
 			worked = true
 		default:
 			return worked
@@ -589,6 +593,10 @@ func (n *Node) step(m *Message) {
 		n.handleReadIndexMessage(m)
 	case MsgReadIndexResp:
 		n.handleReadIndexResp(m)
+	case MsgReadIndexBatch:
+		n.handleReadIndexBatch(m)
+	case MsgReadIndexBatchResp:
+		n.handleReadIndexBatchResp(m)
 	}
 }
 

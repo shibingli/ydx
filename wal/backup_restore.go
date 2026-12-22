@@ -23,6 +23,21 @@ func RestoreDir(ctx context.Context, backupDir, walDir string) error {
 	return restoreDir(ctx, backupDir, walDir, nil)
 }
 
+// restoreMACFromKeys wraps explicit verification keys for callers that only
+// have key material. The first key signs, matching the historical explicit-key
+// restore behavior. | restoreMACFromKeys 为只有密钥材料的调用方包装显式校验
+// 密钥；第一个密钥用于签名，与历史的显式密钥恢复行为一致。
+func restoreMACFromKeys(keys [][]byte) *metadataMAC {
+	if len(keys) == 0 {
+		return nil
+	}
+	return &metadataMAC{
+		explicit:   append([]byte(nil), keys[0]...),
+		candidates: keys,
+		enabled:    true,
+	}
+}
+
 // RestoreDirWithMetadataKey restores a backup whose BACKUP.snap carries a
 // metadata authentication tag. key is the explicit metadata secret; it is
 // expanded with HKDF-SHA256 before verification. | RestoreDirWithMetadataKey
@@ -40,6 +55,12 @@ func RestoreDirWithMetadataKey(ctx context.Context, backupDir, walDir string, ke
 // restoreDir implements RestoreDir with optional metadata verification keys. |
 // restoreDir 实现带可选元数据校验密钥的 RestoreDir。
 func restoreDir(ctx context.Context, backupDir, walDir string, metadataKeys [][]byte) error {
+	return restoreDirWithMAC(ctx, backupDir, walDir, restoreMACFromKeys(metadataKeys))
+}
+
+// restoreDirWithMAC implements restoreDir with full metadata key identity. |
+// restoreDirWithMAC 用完整的元数据密钥身份实现 restoreDir。
+func restoreDirWithMAC(ctx context.Context, backupDir, walDir string, mac *metadataMAC) error {
 	if backupDir == "" || walDir == "" {
 		return errs.Detail(ErrInvalidOptions, "backup and WAL directories must not be empty | 备份目录与 WAL 目录不得为空")
 	}
@@ -57,6 +78,10 @@ func restoreDir(ctx context.Context, backupDir, walDir string, metadataKeys [][]
 			return errs.Detail(ErrNotFound, "backup snapshot is missing in %s | 备份目录 %s 缺少 BACKUP.snap", backupDir, backupDir)
 		}
 		return errs.WrapDetail(err, ErrStorage, "read backup snapshot | 读取备份快照失败")
+	}
+	var metadataKeys [][]byte
+	if mac != nil {
+		metadataKeys = mac.candidates
 	}
 	set, err := decodeBackupSet(data, metadataKeys)
 	if err != nil {
@@ -102,7 +127,7 @@ func restoreDir(ctx context.Context, backupDir, walDir string, metadataKeys [][]
 			return err
 		}
 	}
-	if err := writeRestoredMetadata(tmp, set, metadataKeys); err != nil {
+	if err := writeRestoredMetadata(tmp, set, mac); err != nil {
 		return err
 	}
 	if err := syncDir(tmp); err != nil {
@@ -136,11 +161,14 @@ func restoreDir(ctx context.Context, backupDir, walDir string, metadataKeys [][]
 // 把 backupDir 还原到 walDir 并打开结果。已认证 BACKUP.snap 使用 opts 中的
 // 元数据密钥校验（WithMetadataKey，或 WithMetadataMAC 加 WithEncryption）。
 func RestoreBackup(ctx context.Context, backupDir, walDir string, opts ...Option) (*WAL, error) {
-	keys, err := metadataKeysForOptions(opts)
+	mac, err := metadataMACForOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	if err := restoreDir(ctx, backupDir, walDir, keys); err != nil {
+	if mac != nil {
+		defer mac.close()
+	}
+	if err := restoreDirWithMAC(ctx, backupDir, walDir, mac); err != nil {
 		return nil, err
 	}
 	return Open(walDir, opts...)
@@ -149,7 +177,7 @@ func RestoreBackup(ctx context.Context, backupDir, walDir string, opts ...Option
 // copyBackupSegment copies one .wal file and verifies its size and CRC. | copyBackupSegment
 // 复制一个 .wal 文件并校验大小与 CRC。
 func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta) error {
-	in, err := os.Open(src)
+	in, err := openMetadataRead(src)
 	if err != nil {
 		return errs.WrapDetail(err, ErrBackup, "open backup segment %d | 打开备份分段 %d 失败", m.Seq, m.Seq)
 	}
@@ -269,15 +297,25 @@ func copyBackupIndex(ctx context.Context, src, dst string, wantCRC uint32) error
 // writeRestoredMetadata writes META, META.mirror, and the recovery anchor
 // reconstructed from the backup set. | writeRestoredMetadata 根据备份集重建并
 // 写入 META、META.mirror 与恢复锚点。
-func writeRestoredMetadata(dir string, set BackupSet, metadataKeys [][]byte) error {
-	var mac *metadataMAC
-	if len(metadataKeys) > 0 {
-		// Verification accepts every derived key; signing uses the first so a
-		// restored directory is immediately authenticated. |
-		// 校验接受每个派生密钥；签名使用第一个，使恢复目录立即处于已认证状态。
+func writeRestoredMetadata(dir string, set BackupSet, mac *metadataMAC) error {
+	if mac != nil && mac.enabled {
+		// Sign restored metadata with the key that protects the data, not
+		// necessarily the smallest ring ID. A rotation can leave older keys in
+		// the ring; using one of them makes the restored directory unopenable
+		// once that key is retired. | 用保护数据的密钥签署恢复元数据，而不是必然
+		// 使用环中最小的 ID。轮换期间环中可能保留旧密钥；用旧密钥签名会让恢复目录在
+		// 该密钥退役后无法打开。
+		key, err := mac.signingKey(set.ActiveKeyID)
+		if err != nil {
+			return err
+		}
+		if len(key) == 0 {
+			return errs.Detail(ErrInvalidKey,
+				"no metadata key for active key %[1]d | 活动密钥 %[1]d 没有元数据密钥", set.ActiveKeyID)
+		}
 		mac = &metadataMAC{
-			explicit:   append([]byte(nil), metadataKeys[0]...),
-			candidates: metadataKeys,
+			explicit:   key,
+			candidates: mac.candidates,
 			enabled:    true,
 		}
 	}
@@ -344,6 +382,7 @@ func writeRestoredMetadata(dir string, set BackupSet, metadataKeys [][]byte) err
 		}
 		data := make([]byte, anchorFileSize)
 		copy(data[:anchorSlotMaxSize], encoded)
+		copy(data[anchorSlotMaxSize:], data[:anchorSlotMaxSize])
 		if err := writeFileAtomic(anchorPath(dir), data, 0o600); err != nil {
 			return err
 		}

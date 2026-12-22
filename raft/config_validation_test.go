@@ -24,6 +24,7 @@ func TestConfigRejectsNegativeOptionalLimits(t *testing.T) {
 		{"ProposalBatchDelay", func(c *Config) { c.ProposalBatchDelay = -1 }},
 		{"ProposalBatchDelayTooLong", func(c *Config) { c.ProposalBatchDelay = 10 * time.Millisecond }},
 		{"PersistBatchDelay", func(c *Config) { c.PersistBatchDelay = -1 }},
+		{"MaxReadBatch", func(c *Config) { c.MaxReadBatch = -1 }},
 		{"DisableSnapshotAutoChunkConflict", func(c *Config) {
 			c.DisableSnapshotAutoChunk = true
 			c.SnapshotAutoChunkBytes = 1 << 20
@@ -41,18 +42,21 @@ func TestConfigRejectsNegativeOptionalLimits(t *testing.T) {
 	}
 }
 
-// TestConfigRejectsCanonicalDuplicateAddress verifies that peer addresses which
-// differ only by case, implicit HTTP scheme or a trailing slash are rejected.
-// | TestConfigRejectsCanonicalDuplicateAddress 验证仅大小写、隐式 HTTP scheme 或
-// 末尾斜杠不同的对端地址会被拒绝。
-func TestConfigRejectsCanonicalDuplicateAddress(t *testing.T) {
-	cfg := Config{
-		ID: 1, Storage: NewMemStorage(), FSM: newKVFSM(),
-		Peers: []Peer{{ID: 1, Addr: "Host:9000"}, {ID: 2, Addr: "http://host:9000/"}},
-	}
+// TestNewClusterRejectsCanonicalDuplicateAddress verifies that peer addresses
+// which differ only by case, implicit HTTP scheme or a trailing slash are
+// rejected for a brand-new bootstrap while Config.validate still accepts them
+// as historical transport seeds. | TestNewClusterRejectsCanonicalDuplicateAddress
+// 验证仅大小写、隐式 HTTP scheme 或末尾斜杠不同的对端地址在全新引导中被拒绝，
+// 而 Config.validate 仍把它们作为历史传输种子接受。
+func TestNewClusterRejectsCanonicalDuplicateAddress(t *testing.T) {
+	peers := []Peer{{ID: 1, Addr: "Host:9000"}, {ID: 2, Addr: "http://host:9000/"}}
+	cfg := Config{ID: 1, Storage: NewMemStorage(), FSM: newKVFSM(), Peers: peers}
 	cfg.defaults()
-	if err := cfg.validate(); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("validate err = %v, want ErrInvalidConfig", err)
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("validate rejected historical seeds: %v", err)
+	}
+	if err := validateNewClusterPeers(peers); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateNewClusterPeers err = %v, want ErrInvalidConfig", err)
 	}
 }
 

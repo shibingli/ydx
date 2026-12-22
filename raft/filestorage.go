@@ -120,6 +120,14 @@ type FileStorageOptions struct {
 	// 加密密钥派生的 HMAC-SHA256 认证 META、恢复锚点、持久高水位文件与 BACKUP.snap。
 	// 它要求启用加密并写入新的认证元数据版本，旧二进制之后无法读取该目录。
 	MetadataMAC bool
+	// RollbackGuard verifies the recovered WAL against a witness kept outside the
+	// WAL directory. It is called at Load before any repair write; a non-nil
+	// error fails the load with wal.ErrLSNRollback. It complements
+	// DurableHighWater when an attacker can replace every file, including TAIL.
+	// | RollbackGuard 用 WAL 目录之外的见证校验恢复结果。它在 Load 期间、任何修复
+	// 写入之前调用；返回非 nil 错误会以 wal.ErrLSNRollback 使加载失败。当攻击者能
+	// 替换包括 TAIL 在内的全部文件时，它补充 DurableHighWater 的本地检测。
+	RollbackGuard wal.RollbackGuard
 	// SnapshotChecksum selects the integrity check for new snapshot images.
 	// Existing v1/v2 plaintext and v3 encrypted files remain readable; new
 	// plaintext files use v4 with a header digest, and encrypted files use v5 with
@@ -152,6 +160,7 @@ type FileStorage struct {
 	noSync           bool
 	durableHighWater bool
 	metadataMAC      bool
+	rollbackGuard    wal.RollbackGuard
 	loaded           bool
 	closed           bool
 	hsClosed         bool
@@ -202,6 +211,7 @@ func NewFileStorage(opts FileStorageOptions) (*FileStorage, error) {
 		noSync:           opts.NoSync,
 		durableHighWater: opts.DurableHighWater,
 		metadataMAC:      opts.MetadataMAC,
+		rollbackGuard:    opts.RollbackGuard,
 		segmentSize:      opts.SegmentSize,
 		sizePolicy:       opts.SizePolicy,
 		snapshotKeep:     opts.SnapshotKeep,
@@ -349,7 +359,7 @@ func (s *FileStorage) Load() (Recovery, error) {
 // | loadLocked 打开 WAL 引用的快照并重放分段。
 func (s *FileStorage) loadLocked() (Recovery, error) {
 	w, rec, marker, err := openWALStore(s.walDir, s.noSync, s.segmentSize, s.sizePolicy,
-		s.cipher, s.durableHighWater, s.metadataMAC)
+		s.cipher, s.durableHighWater, s.metadataMAC, s.rollbackGuard)
 	if err != nil {
 		return Recovery{}, err
 	}

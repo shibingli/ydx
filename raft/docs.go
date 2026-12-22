@@ -18,6 +18,17 @@
 // 否则通过心跳法定人数确认领导权。跟随者将 ReadIndex 转发给领导者，并等待本地应用
 // 循环追上。
 //
+// Followers batch concurrent forwarded reads: queued calls share one
+// MsgReadIndexBatch, one leadership-confirmation round and one
+// MsgReadIndexBatchResp index. A lone call is forwarded immediately, so
+// sequential latency is unchanged. MaxReadBatch (default 64) bounds one batch;
+// DisableReadBatch forces the legacy one-request-per-read path during a rolling
+// upgrade to a leader that does not understand the new message types. |
+// 跟随者会合批并发转发读：排队的调用共享一条 MsgReadIndexBatch、一次领导权确认轮次
+// 与一个 MsgReadIndexBatchResp 索引。单条调用立即转发，因此顺序延迟不变。
+// MaxReadBatch（默认 64）限制单批数量；滚动升级到不认识新消息类型的旧领导者时用
+// DisableReadBatch 强制旧的逐读路径。
+//
 // Heartbeat responses never lower a follower's match index. If a restarted
 // follower reports a shorter log, the leader starts a probe from that position
 // and only AppendEntries acknowledgements re-establish progress; a heartbeat is
@@ -162,6 +173,17 @@
 // 编码区间连续。FileStorage 将 term/vote/commit 保存在独立的 HARDSTATE 文件中，
 // 恢复时与 WAL 硬状态合并；跟随者因此能在大型快照镜像写入期间应答选票，而不是让
 // 组一直无 leader 到快照 fsync 结束。
+//
+// FileStorageOptions.RollbackGuard installs the WAL's external monotonicity
+// witness. It is called during Load after local recovery and before the store
+// publishes a usable state; a non-nil error fails Load with wal.ErrLSNRollback.
+// It covers replacement of every file, including TAIL, by an older consistent
+// copy. The callback must be safe for concurrent use because a FileStorageFactory
+// shares one closure across groups. | FileStorageOptions.RollbackGuard 安装 WAL
+// 的外部单调性见证。它在 Load 期间、本地恢复之后、存储发布可用状态之前调用；返回
+// 非 nil 错误会以 wal.ErrLSNRollback 使 Load 失败。它覆盖包括 TAIL 在内的全部文件
+// 被替换为旧一致副本的情况。FileStorageFactory 会在多个组间共享同一闭包，因此回调
+// 必须并发安全。
 //
 // # Encryption | 加密
 //

@@ -99,31 +99,74 @@ type applyTask struct {
 type applyQueue struct {
 	notify chan struct{}
 	tasks  []applyTask
-	mu     sync.Mutex
-	closed bool
+	// bytes and maxBytes bound the decoded entries retained by the handoff.
+	// A slow FSM would otherwise let the event loop push every committed entry
+	// into an unbounded slice; maxBytes supplies backpressure while the entries
+	// remain safely in the log. | bytes 与 maxBytes 约束交接保留的已解码日志项。
+	// 否则慢 FSM 会让事件循环把每个已提交项推进无界切片；maxBytes 提供背压，日志项
+	// 仍安全地留在日志中。
+	bytes    int64
+	maxBytes int64
+	mu       sync.Mutex
+	closed   bool
 }
 
-// newApplyQueue returns an empty queue. | newApplyQueue 返回空队列。
-func newApplyQueue() *applyQueue {
-	return &applyQueue{notify: make(chan struct{}, 1)}
+// newApplyQueue returns an empty queue. A non-positive maxBytes disables the
+// byte cap for memory-only tests and single-node harnesses. | newApplyQueue
+// 返回空队列。maxBytes 非正时关闭字节上限，供纯内存测试与单节点 harness 使用。
+func newApplyQueue(maxBytes ...int64) *applyQueue {
+	q := &applyQueue{notify: make(chan struct{}, 1)}
+	if len(maxBytes) > 0 {
+		q.maxBytes = maxBytes[0]
+	}
+	return q
 }
 
-// push appends a task without blocking. | push 非阻塞追加任务。
-func (q *applyQueue) push(t applyTask) {
+// applyTaskBytes estimates the decoded bytes retained by one task. | applyTaskBytes
+// 估算一个任务保留的解码字节。
+func applyTaskBytes(t applyTask) int64 {
+	if t.snapshot != nil {
+		return int64(len(t.snapshot.Data)) + 64
+	}
+	total := int64(0)
+	for i := range t.entries {
+		total += int64(t.entries[i].size())
+	}
+	return total
+}
+
+// push appends a task without blocking. It returns false when the entry budget
+// is full and the caller must retry after the apply worker drains a task. One
+// task is always admitted when the queue is empty so a single batch larger than
+// the budget cannot deadlock progress. Snapshots are always admitted because
+// they are already committed and bounded by the snapshot receive limit. |
+// push 非阻塞追加任务；日志项预算已满时返回 false，调用方须在 apply 协程排空一个
+// 任务后重试。队列为空时总允许一个任务，避免单批大于预算时永久无法推进。快照总是
+// 允许，因为它已经提交且受快照接收上限约束。
+func (q *applyQueue) push(t applyTask) bool {
+	size := applyTaskBytes(t)
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		return
+		return false
+	}
+	if t.snapshot == nil && q.maxBytes > 0 && len(q.tasks) > 0 &&
+		q.bytes+size > q.maxBytes {
+		q.mu.Unlock()
+		return false
 	}
 	q.tasks = append(q.tasks, t)
+	q.bytes += size
 	q.mu.Unlock()
 	select {
 	case q.notify <- struct{}{}:
 	default:
 	}
+	return true
 }
 
-// pop removes the oldest task. | pop 移除最旧任务。
+// pop removes the oldest task and releases its byte charge. | pop 移除最旧任务并
+// 释放其字节记账。
 func (q *applyQueue) pop() (applyTask, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -133,6 +176,10 @@ func (q *applyQueue) pop() (applyTask, bool) {
 	t := q.tasks[0]
 	q.tasks[0] = applyTask{}
 	q.tasks = q.tasks[1:]
+	q.bytes -= applyTaskBytes(t)
+	if q.bytes < 0 {
+		q.bytes = 0
+	}
 	if len(q.tasks) == 0 {
 		q.tasks = nil
 	}
@@ -173,6 +220,13 @@ func (n *Node) applyLoop() {
 			}
 		}
 		if task, ok := n.applyQueue.pop(); ok {
+			// Wake the event loop so a range deferred by the byte budget can be
+			// handed off while this task is being applied. |
+			// 唤醒事件循环，使因字节预算而推迟的区间可在本任务应用期间交接。
+			select {
+			case n.applyProgressCh <- struct{}{}:
+			default:
+			}
 			if !n.processApplyTask(task) {
 				return
 			}
@@ -480,6 +534,13 @@ func (n *Node) advanceApply() {
 		n.sentApplied = limit
 		return
 	}
+	if !n.applyQueue.push(applyTask{entries: entries}) {
+		// The apply worker is behind and its byte budget is full. Leave
+		// sentApplied unchanged so this range is retried after the worker frees
+		// space; the committed entries stay in the log and are never dropped. |
+		// apply 协程落后且字节预算已满。保持 sentApplied 不变，让该区间在工作协程
+		// 释放空间后重试；已提交日志项留在日志中，绝不会被丢弃。
+		return
+	}
 	n.sentApplied = entries[len(entries)-1].Index
-	n.applyQueue.push(applyTask{entries: entries})
 }

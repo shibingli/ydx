@@ -212,6 +212,10 @@ type WAL struct {
 
 	keyIndexOverflow bool
 	workersStarted   bool
+	// workersReady is the lock-free fast path for ensureWorkers. It is set only
+	// by startWorkersLocked under workerMu. | workersReady 是 ensureWorkers 的
+	// 无锁快路径，仅由持有 workerMu 的 startWorkersLocked 置位。
+	workersReady atomic.Bool
 
 	pendingSync bool
 
@@ -1433,6 +1437,9 @@ func (w *WAL) reportAsync(err error) {
 // Close has set the closed flag. | ensureWorkers 在首次使用时启动 worker 集合；
 // Close 置位后不得再启动。
 func (w *WAL) ensureWorkers() {
+	if w.workersReady.Load() {
+		return
+	}
 	w.workerMu.Lock()
 	defer w.workerMu.Unlock()
 	if w.workersStarted || w.closedFlag.Load() {
@@ -1457,6 +1464,7 @@ func (w *WAL) startWorkers() {
 // checkpoint、cleaner、backup 与 retention；调用方持有 workerMu。
 func (w *WAL) startWorkersLocked() {
 	w.workersStarted = true
+	w.workersReady.Store(true)
 	w.checkpointWG.Add(1)
 	go w.checkpointLoop()
 	w.cleanerWG.Add(1)

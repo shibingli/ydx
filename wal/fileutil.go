@@ -4,9 +4,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/shibingli/ydx/errs"
 )
+
+// isTempFileName reports both legacy ".tmp" names and the random
+// "name.tmp-123" names produced by os.CreateTemp. Cleanup previously matched
+// only the exact suffix, so every atomic-write temp file leaked after a crash. |
+// isTempFileName 同时识别旧式 ".tmp" 与 os.CreateTemp 生成的 "name.tmp-123"
+// 随机名。此前的清理只匹配精确后缀，导致每个原子写临时文件在崩溃后泄漏。
+func isTempFileName(name string) bool {
+	return strings.HasSuffix(name, tempSuffix) ||
+		strings.Contains(name, tempSuffix+"-")
+}
 
 // readFileLimited reads a small metadata file after checking its size, so a
 // corrupt or malicious oversized file cannot force a multi-gigabyte allocation
