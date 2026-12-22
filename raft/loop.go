@@ -717,6 +717,10 @@ func (n *Node) failWaiters(err error) {
 	failedFutures := n.futures.failAll(err)
 	n.remoteReads.failAll(err)
 	n.failPendingReads(err)
+	// Hard-state-gated actions must not be orphaned when a different subsystem
+	// fails first; resolve them with the terminal error. | 其它子系统先失败时，
+	// 等待硬状态的协议动作不得被遗弃；用终态错误结束它们。
+	n.failPendingHardState(err)
 	if n.pendingConf != nil && n.pendingConf.future != nil && !n.pendingConf.resolved {
 		n.pendingConf.future.fail(err)
 		n.pendingConf.resolved = true

@@ -73,6 +73,7 @@ type statsJSON struct {
 	ProbeBelowRecoveries uint64 `json:"probe_below_recoveries"`
 	PersistBatches       uint64 `json:"persist_batches"`
 	PersistErrors        uint64 `json:"persist_errors"`
+	HardStateWrites      uint64 `json:"hard_state_writes"`
 	StorageCompacts      uint64 `json:"storage_compacts"`
 }
 
@@ -131,6 +132,7 @@ func (s Stats) MarshalJSON() ([]byte, error) {
 		ReadIndex: s.ReadIndex, LeaseReads: s.LeaseReads,
 		ProbeBelowStarts: s.ProbeBelowStarts, ProbeBelowRecoveries: s.ProbeBelowRecoveries,
 		PersistBatches: s.PersistBatches, PersistErrors: s.PersistErrors,
+		HardStateWrites: s.HardStateWrites,
 		StorageCompacts: s.StorageCompacts,
 	})
 }
