@@ -192,19 +192,21 @@ func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, erro
 	if string(slot[metaOffMagic:metaOffMagic+8]) != metaMagic {
 		return metaState{}, false, nil
 	}
-	// CRC first: a torn write can persist the magic and a version byte while the
-	// rest of the slot is garbage. Treating such a slot as an unsupported future
-	// version would brick Open even when the mirror or the other slot is intact. |
-	// 先校验 CRC：撕裂写可能持久化 magic 与版本字节而槽的其余部分是垃圾。把这种槽
-	// 当作不支持的未来版本会让 Open 失败，即使镜像或另一个槽完好。
-	if got, want := binary.LittleEndian.Uint32(slot[metaCRCOffset:]), checksum(slot[:metaCRCOffset]); got != want {
-		return metaState{}, false, nil
-	}
 	version := binary.LittleEndian.Uint16(slot[metaOffVersion:])
 	headerSize := binary.LittleEndian.Uint32(slot[metaOffHeaderSize:])
 	if version > metaVersionMAC {
+		// A CRC-valid future slot must never be reinterpreted or silently
+		// ignored. A torn version byte is expected to be zero or another low
+		// value, not a known future generation. | CRC 有效的未来槽绝不能被重新解释
+		// 或静默忽略；撕裂的版本字节应是零或其它低值，而不是已知的未来代次。
 		return metaState{}, false, errs.Detail(ErrUnsupported, "META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d",
 			version, metaVersionMAC)
+	}
+	// CRC before known-version interpretation: a torn write can persist the magic
+	// and a version byte while the rest of the slot is garbage. |
+	// 在解释已知版本前校验 CRC：撕裂写可能持久化 magic 与版本字节而槽的其余部分是垃圾。
+	if got, want := binary.LittleEndian.Uint32(slot[metaCRCOffset:]), checksum(slot[:metaCRCOffset]); got != want {
+		return metaState{}, false, nil
 	}
 	if (version != metaVersion && version != metaVersionV1 && version != metaVersionMAC) || headerSize != metaHeaderSize {
 		// A CRC-valid slot with an unknown low version is still not a layout this

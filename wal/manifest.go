@@ -108,19 +108,21 @@ func decodeManifestRecord(p []byte) (manifestRecord, error) {
 	if string(p[mfOffMagic:mfOffMagic+8]) != manifestMagic {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "bad manifest magic | MANIFEST magic 非法")
 	}
-	// CRC first: a torn append can persist the magic and a partial version while
-	// the CRC still describes the previous bytes. Such a record is a torn tail,
-	// not evidence of a newer writer. Only a CRC-valid future version is
-	// unsupported and must never be truncated. | 先校验 CRC：撕裂追加可能持久化
-	// magic 与部分版本，而 CRC 仍描述旧字节。这类记录是撕裂尾，不是更新写者的证据。
-	// 只有 CRC 有效的未来版本才属于不支持且绝不能截断。
-	if got, want := binary.LittleEndian.Uint32(p[mfOffCRC:]), checksum(p[:manifestCRCOffset]); got != want {
-		return manifestRecord{}, errs.Detail(ErrCorrupt, "manifest record CRC mismatch | MANIFEST 记录 CRC 不匹配")
-	}
 	version := binary.LittleEndian.Uint16(p[mfOffVersion:])
 	if version > manifestVersion {
+		// A future record must never be truncated as a torn tail. A torn version
+		// byte is expected to be zero or another low value, not a future
+		// generation. | 未来记录绝不能被当作撕裂尾截断；撕裂的版本字节应是零或其它
+		// 低值，而不是未来代次。
 		return manifestRecord{}, errs.Detail(ErrUnsupported, "manifest version %[1]d is newer than %[2]d | MANIFEST 版本 %[1]d 高于 %[2]d",
 			version, manifestVersion)
+	}
+	// CRC before known-version interpretation: a torn append can persist the magic
+	// and a partial version while the CRC still describes the previous bytes. |
+	// 在解释已知版本前校验 CRC：撕裂追加可能持久化 magic 与部分版本，而 CRC 仍描述
+	// 旧字节。
+	if got, want := binary.LittleEndian.Uint32(p[mfOffCRC:]), checksum(p[:manifestCRCOffset]); got != want {
+		return manifestRecord{}, errs.Detail(ErrCorrupt, "manifest record CRC mismatch | MANIFEST 记录 CRC 不匹配")
 	}
 	if version != manifestVersion || binary.LittleEndian.Uint32(p[mfOffHeaderSize:]) != manifestHeaderSize {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "unsupported manifest version/layout | 不支持的 MANIFEST 版本/布局")
