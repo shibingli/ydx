@@ -77,6 +77,13 @@ var (
 	// | ErrCorrupt 表示网络数据格式错误或 WAL 记录损坏。
 	ErrCorrupt = errs.New("raft: corrupt data | raft：数据损坏")
 
+	// ErrLSNRollback reports that the WAL recovered below its durable high
+	// water, which means the directory was truncated externally or replaced by
+	// an older copy. Reusing those LSNs would silently break replication and
+	// recovery. | ErrLSNRollback 表示 WAL 恢复结果低于持久高水位，即目录被外部
+	// 截断或被旧副本替换。复用这些 LSN 会静默破坏复制与恢复。
+	ErrLSNRollback = errs.New("raft: durable log rollback detected | raft：检测到持久日志回退")
+
 	// ErrFSMPanic reports that the user state machine panicked while applying.
 	// | ErrFSMPanic 表示用户状态机在应用时发生 panic。
 	ErrFSMPanic = errs.New("raft: state machine panic | raft：状态机 panic")

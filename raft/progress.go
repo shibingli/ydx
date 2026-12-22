@@ -62,10 +62,10 @@ type inflights struct {
 // 一个小环形缓冲，按需增长。
 func newInflights(maxMsgs, maxBytes int) *inflights {
 	if maxMsgs <= 0 {
-		maxMsgs = 64
+		maxMsgs = 512
 	}
 	if maxBytes <= 0 {
-		maxBytes = 4 << 20
+		maxBytes = 16 << 20
 	}
 	return &inflights{
 		buf:      make([]inflight, 8),
@@ -144,11 +144,20 @@ func (in *inflights) grow() {
 
 // progress tracks replication state for one peer. | progress 跟踪一个对端的复制状态。
 type progress struct {
-	inflights        *inflights
-	snapshotErr      error
-	snapshotSentAt   time.Time
-	match            uint64
-	next             uint64
+	inflights      *inflights
+	snapshotErr    error
+	snapshotSentAt time.Time
+	match          uint64
+	next           uint64
+	// sentHigh is the highest index ever sent in an AppendEntries batch. It is
+	// monotonic until a rejection/reset lowers the probe window, and unlike
+	// inflights.end it remains valid after a heartbeat frees the inflight ledger.
+	// Append acknowledgements are validated against this bound so a delayed
+	// acknowledgement is not dropped merely because a heartbeat already freed the
+	// range. | sentHigh 是曾通过 AppendEntries 发送的最高索引。它在拒绝/重置降低
+	// 探测窗口前单调递增，且不像 inflights.end 那样在心跳释放账本后归零。追加确认
+	// 用该上界校验，避免因心跳已释放区间而丢弃迟到的确认。
+	sentHigh         uint64
 	pendingSnapshot  uint64
 	snapshotOffset   uint64
 	snapshotSize     uint64
@@ -170,11 +179,15 @@ type progress struct {
 // newProgress builds a follower starting at next. | newProgress 构建从 next 开始的
 // 跟随者进度。
 func newProgress(next uint64, maxMsgs, maxBytes int) *progress {
-	return &progress{
+	p := &progress{
 		next:      next,
 		state:     probe,
 		inflights: newInflights(maxMsgs, maxBytes),
 	}
+	if next > 0 {
+		p.sentHigh = next - 1
+	}
+	return p
 }
 
 // update records a successful append through match. It also ends any
@@ -186,6 +199,9 @@ func (p *progress) update(match uint64) {
 		p.match = match
 	}
 	p.next = p.match + 1
+	if p.sentHigh < p.match {
+		p.sentHigh = p.match
+	}
 	p.state = replicate
 	p.probeBelowMatch = false
 	p.inflights.freeTo(p.match)
@@ -209,6 +225,11 @@ func (p *progress) maybeDecrTo(hint uint64) {
 		}
 		p.next = hint
 		p.inflights.reset()
+		if hint > 0 {
+			p.sentHigh = hint - 1
+		} else {
+			p.sentHigh = 0
+		}
 		return
 	}
 	p.probeBelowMatch = false
@@ -223,6 +244,11 @@ func (p *progress) maybeDecrTo(hint uint64) {
 	}
 	p.next = hint
 	p.inflights.reset()
+	if hint > 0 {
+		p.sentHigh = hint - 1
+	} else {
+		p.sentHigh = 0
+	}
 }
 
 // beginProbeBelow starts a re-probe from the follower-reported last index
@@ -240,6 +266,11 @@ func (p *progress) beginProbeBelow(reported, lastIndex uint64) {
 	}
 	p.probeBelowMatch = true
 	p.next = next
+	if next > 0 {
+		p.sentHigh = next - 1
+	} else {
+		p.sentHigh = 0
+	}
 	p.state = probe
 	p.pendingSnapshot = 0
 	p.snapshotErr = nil
@@ -267,6 +298,9 @@ func (p *progress) becomesSnapshot(index uint64) {
 	p.state = snapshot
 	p.pendingSnapshot = index
 	p.inflights.reset()
+	if index > p.sentHigh {
+		p.sentHigh = index
+	}
 }
 
 // snapshotDone finishes snapshot transfer. A base below a previously
@@ -281,6 +315,7 @@ func (p *progress) snapshotDone(index uint64) {
 	if p.probeBelowMatch && index < p.match {
 		p.pendingSnapshot = 0
 		p.next = index + 1
+		p.sentHigh = index
 		p.state = probe
 		p.inflights.reset()
 		p.resetSnapshotChunks()

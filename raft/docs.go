@@ -304,10 +304,11 @@
 // across producers, and a synchronous Propose reuses its Future and proposal
 // after completion to keep the hot path allocation-light. PersistBatchDelay
 // adds an optional group-commit window for fsync-bound storage; it delays only
-// the durable acknowledgement and never blocks the Raft event loop.
-// ProposalBatchDelay waits briefly before appending so concurrent proposals
-// share one append and one fsync; that wait runs on the event loop, so keep it
-// well below the election timeout. Config rejects clock settings whose election
+// the durable acknowledgement and never blocks the Raft event loop, and its
+// adaptive ceiling is twice the configured base. ProposalBatchDelay is retained
+// for API compatibility but no longer sleeps on the event loop: doing so also
+// delayed ticks and reads and collapsed throughput. Concurrent proposals
+// already coalesce through the proposal queue. Config rejects clock settings whose election
 // window would overflow time.Duration and queue sizes above sane allocation
 // bounds; duplicate member addresses are rejected regardless of list order,
 // including the local ID. | 控制流量
@@ -315,9 +316,9 @@
 // 集群存活的消息。提案按批追加；保持多个 ProposeAsync 在途的客户端可分摊持久化、
 // 复制与应用成本。提案入口按生产者锁分片，同步 Propose 在完成后复用 Future 与提案
 // 对象，使热路径保持低分配。PersistBatchDelay 为 fsync 主导的存储提供可选组提交
-// 窗口；它只延迟持久化确认，绝不阻塞 Raft 事件循环。ProposalBatchDelay 在追加前
-// 短暂等待，使并发提案共享一次追加与一次 fsync；该等待运行在事件循环上，应远低于
-// 选举超时。Config 拒绝会让选举窗口溢出
+// 窗口；它只延迟持久化确认，绝不阻塞 Raft 事件循环，自适应上限为配置基数的两倍。
+// ProposalBatchDelay 为兼容保留但不再在事件循环上睡眠：那会同时延迟 tick 与读并
+// 使吞吐塌陷。并发提案已通过提案队列合并。Config 拒绝会让选举窗口溢出
 // time.Duration 的时钟参数与超出合理分配上界的队列大小；成员地址重复与列表顺序无关
 // 地被拒绝，本地 ID 也不例外。
 //

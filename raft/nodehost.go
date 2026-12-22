@@ -59,40 +59,43 @@ type GroupConfig struct {
 	Peers []Peer
 	ID    GroupID
 
-	TickInterval            time.Duration
-	HeartbeatTicks          int
-	ElectionTicks           int
-	ElectionStagger         time.Duration
-	PreVoteSubsetThreshold  int
-	PreVoteSubsetExtra      int
-	MaxPendingReads         int
-	MaxBatchEntries         int
-	MaxBatchBytes           int
-	MaxProposalBytes        int
-	MaxInflightMsgs         int
-	MaxInflightBytes        int
-	SnapshotEntries         uint64
-	SnapshotCatchUpEntries  uint64
-	SnapshotChunkBytes      int
-	SnapshotAutoChunkBytes  int
-	MaxSnapshotReceiveBytes int64
-	SnapshotJitter          int
-	DisablePreVote          bool
-	DisableCheckQuorum      bool
-	DisableLeaseRead        bool
-	PersistBatchDelay       time.Duration
-	ProposalBatchDelay      time.Duration
-	ProposalQueue           int
-	MessageQueue            int
-	OutboundQueue           int
-	Join                    bool
+	TickInterval             time.Duration
+	HeartbeatTicks           int
+	ElectionTicks            int
+	ElectionStagger          time.Duration
+	PreVoteSubsetThreshold   int
+	PreVoteSubsetExtra       int
+	MaxPendingReads          int
+	MaxBatchEntries          int
+	MaxBatchBytes            int
+	MaxProposalBytes         int
+	MaxInflightMsgs          int
+	MaxInflightBytes         int
+	MaxInboundBytes          int64
+	SnapshotEntries          uint64
+	SnapshotCatchUpEntries   uint64
+	SnapshotChunkBytes       int
+	SnapshotAutoChunkBytes   int
+	DisableSnapshotAutoChunk bool
+	MaxSnapshotReceiveBytes  int64
+	SnapshotJitter           int
+	DisablePreVote           bool
+	DisableCheckQuorum       bool
+	DisableLeaseRead         bool
+	PersistBatchDelay        time.Duration
+	ProposalBatchDelay       time.Duration
+	ProposalQueue            int
+	MessageQueue             int
+	OutboundQueue            int
+	Join                     bool
+	ForceNewCluster          bool
 }
 
 // groupNodeConfig converts GroupConfig into a Node Config template. | groupNodeConfig
 // 将 GroupConfig 转换为 Node Config 模板。
 func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, transport Transport, logger *ydlog.Logger) Config {
 	return Config{
-		ID: hostID, Group: g.ID, Peers: g.Peers, Join: g.Join,
+		ID: hostID, Group: g.ID, Peers: g.Peers, Join: g.Join, ForceNewCluster: g.ForceNewCluster,
 		Storage: storage, FSM: fsm, Transport: transport, Logger: logger,
 		TickInterval:   g.TickInterval,
 		HeartbeatTicks: g.HeartbeatTicks, ElectionTicks: g.ElectionTicks,
@@ -103,17 +106,19 @@ func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, tr
 		MaxBatchEntries:        g.MaxBatchEntries, MaxBatchBytes: g.MaxBatchBytes,
 		MaxProposalBytes: g.MaxProposalBytes,
 		MaxInflightMsgs:  g.MaxInflightMsgs, MaxInflightBytes: g.MaxInflightBytes,
+		MaxInboundBytes: g.MaxInboundBytes,
 		SnapshotEntries: g.SnapshotEntries, SnapshotCatchUpEntries: g.SnapshotCatchUpEntries,
-		SnapshotChunkBytes:      g.SnapshotChunkBytes,
-		SnapshotAutoChunkBytes:  g.SnapshotAutoChunkBytes,
-		MaxSnapshotReceiveBytes: g.MaxSnapshotReceiveBytes,
-		SnapshotJitter:          g.SnapshotJitter,
-		DisablePreVote:          g.DisablePreVote,
-		DisableCheckQuorum:      g.DisableCheckQuorum,
-		DisableLeaseRead:        g.DisableLeaseRead,
-		PersistBatchDelay:       g.PersistBatchDelay,
-		ProposalBatchDelay:      g.ProposalBatchDelay,
-		ProposalQueue:           g.ProposalQueue, MessageQueue: g.MessageQueue,
+		SnapshotChunkBytes:       g.SnapshotChunkBytes,
+		SnapshotAutoChunkBytes:   g.SnapshotAutoChunkBytes,
+		DisableSnapshotAutoChunk: g.DisableSnapshotAutoChunk,
+		MaxSnapshotReceiveBytes:  g.MaxSnapshotReceiveBytes,
+		SnapshotJitter:           g.SnapshotJitter,
+		DisablePreVote:           g.DisablePreVote,
+		DisableCheckQuorum:       g.DisableCheckQuorum,
+		DisableLeaseRead:         g.DisableLeaseRead,
+		PersistBatchDelay:        g.PersistBatchDelay,
+		ProposalBatchDelay:       g.ProposalBatchDelay,
+		ProposalQueue:            g.ProposalQueue, MessageQueue: g.MessageQueue,
 		OutboundQueue: g.OutboundQueue,
 	}
 }
@@ -565,6 +570,19 @@ func FileStorageFactory(baseDir string, opts FileStorageOptions) func(GroupID) (
 	return func(id GroupID) (Storage, error) {
 		o := opts
 		o.Dir = GroupDir(baseDir, id)
+		// Snapshot names are derived only from index and term, and retention sorts
+		// the whole directory. Two groups sharing one SnapshotDir would therefore
+		// overwrite or restore each other's images. Relocate explicit WAL and
+		// snapshot roots per group as well, so only per-group subdirectories are
+		// ever shared. | 快照名只由索引与任期推导，保留策略排序整个目录。两个组共享
+		// 同一个 SnapshotDir 会互相覆盖或恢复对方的镜像。显式 WAL 与快照根目录同样
+		// 按组重定位，确保共享的只是各组子目录。
+		if o.WALDir != "" {
+			o.WALDir = GroupDir(o.WALDir, id)
+		}
+		if o.SnapshotDir != "" {
+			o.SnapshotDir = GroupDir(o.SnapshotDir, id)
+		}
 		return NewFileStorage(o)
 	}
 }

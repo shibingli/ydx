@@ -117,6 +117,18 @@ func (n *Node) handleSnapshot(m *Message) {
 		n.setLeader(m.From)
 		n.resetElection()
 	}
+	if n.installingSnapshotIndex != 0 && snap.Index != n.installingSnapshotIndex &&
+		n.installingSnapshotIndex > n.durableSnapshotIndex {
+		// Only one whole-image install may be in flight. Otherwise an
+		// authenticated member can queue snapshots with increasing indexes and
+		// grow the persist queue by one image per message. The sender retries
+		// after the current install completes. | 同一时刻只允许一个整包镜像安装。
+		// 否则已认证成员可用递增索引排队快照，每条消息增长一个镜像。发送方会在当前
+		// 安装完成后重试。
+		n.send(Message{Type: MsgSnapResp, To: m.From, Term: n.term, Reject: true,
+			Index: n.committed, LogIndex: snap.Index})
+		return
+	}
 	if snap.Index <= n.committed {
 		// A duplicate of the install currently being persisted must not be
 		// acknowledged before that image and marker are durable. The original

@@ -130,7 +130,11 @@ func TestFileStoragePlaintextHardStateMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.HardState.Term != hs.Term || rec.HardState.Vote != hs.Vote || rec.HardState.Commit != hs.Commit {
+	// Term and vote are trusted; commit from the standalone file is advisory and
+	// is re-learned from the leader because it has no durable-log proof. |
+	// term/vote 可信；独立文件的 commit 只是提示值，因缺少持久日志证据而由领导者
+	// 重新教会。
+	if rec.HardState.Term != hs.Term || rec.HardState.Vote != hs.Vote || rec.HardState.Commit != 0 {
 		t.Fatalf("recovered hard state = %+v", rec.HardState)
 	}
 }

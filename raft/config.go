@@ -172,8 +172,8 @@ type Config struct {
 	// 数；零表示 4。首轮无法达到多数或超时后会联系其余成员。
 	PreVoteSubsetExtra int
 
-	// MaxBatchEntries caps entries in one AppendEntries message. Default 64.
-	// | MaxBatchEntries 限制单条 AppendEntries 的日志项数量，默认 64。
+	// MaxBatchEntries caps entries in one AppendEntries message. Default 128. |
+	// MaxBatchEntries 限制单条 AppendEntries 的日志项数量，默认 128。
 	MaxBatchEntries int
 	// MaxBatchBytes caps entries' payload bytes in one AppendEntries message.
 	// Default 1 MiB. | MaxBatchBytes 限制单条 AppendEntries 的负载字节数，默认 1 MiB。
@@ -187,13 +187,25 @@ type Config struct {
 	// 已接受的日志项总能被复制。
 	MaxProposalBytes int
 	// MaxInflightMsgs caps pipelined AppendEntries messages per follower.
-	// Default 64; values above 1048576 are rejected. | MaxInflightMsgs 限制每个
-	// 跟随者的流水线消息数，默认 64；超过 1048576 的取值会被拒绝。
+	// Default 512; values above 1048576 are rejected. A deeper pipeline keeps
+	// small-entry replication busy across heartbeat intervals; the byte cap
+	// bounds memory for large entries. | MaxInflightMsgs 限制每个跟随者的流水线
+	// 消息数，默认 512；超过 1048576 的取值会被拒绝。更深流水线让小日志项复制在心跳
+	// 间隔内保持忙碌；大日志项由字节上限约束内存。
 	MaxInflightMsgs int
-	// MaxInflightBytes caps pipelined entry bytes per follower. Default 4 MiB;
+	// MaxInflightBytes caps pipelined entry bytes per follower. Default 16 MiB;
 	// values above 1 GiB are rejected. | MaxInflightBytes 限制每个跟随者的流水线
-	// 日志字节数，默认 4 MiB；超过 1 GiB 的取值会被拒绝。
+	// 日志字节数，默认 16 MiB；超过 1 GiB 的取值会被拒绝。
 	MaxInflightBytes int
+	// MaxInboundBytes caps the bytes retained by queued durable batches
+	// (AppendEntries entries and snapshot images) before they are persisted.
+	// Default 256 MiB; values above 8 GiB are rejected. When the budget is
+	// exhausted, new data messages are dropped and the leader retries, instead
+	// of letting one authenticated member grow memory with its input rate. |
+	// MaxInboundBytes 限制排队等待持久化的字节（AppendEntries 日志项与快照镜像）。
+	// 默认 256 MiB；超过 8 GiB 被拒绝。预算耗尽时丢弃新的数据消息并由领导者重试，
+	// 而不是让单个已认证成员按输入速率增长内存。
+	MaxInboundBytes int64
 	// SnapshotEntries triggers an automatic snapshot after this many applied
 	// entries since the last snapshot. Default 10000. | SnapshotEntries 表示距上次
 	// 快照累计应用多少日志项后自动创建快照，默认 10000。
@@ -268,14 +280,13 @@ type Config struct {
 	// 它不阻塞 Raft 事件循环，只延迟提交确认。零值关闭额外等待，仅合并已排队的请求。
 	// 在 fsync 延迟占主导的存储上，50-200us 很有用。
 	PersistBatchDelay time.Duration
-	// ProposalBatchDelay waits this long for concurrent proposals before
-	// appending them, so one append and one fsync can cover a batch. The wait runs
-	// on the Raft event loop and therefore also delays ticks and reads; keep it
-	// well below the election timeout. Zero appends immediately. 100-300us is
-	// useful for write-heavy multi-node clusters whose fsync latency dominates.
-	// | ProposalBatchDelay 在追加前等待该时长以收集并发提案，使一次追加与一次
-	// fsync 覆盖一批。该等待运行在 Raft 事件循环上，也会延迟 tick 与读请求；应远低于
-	// 选举超时。零值立即追加。对 fsync 延迟占主导的写密集多节点集群，100-300us 很有用。
+	// ProposalBatchDelay is retained for API compatibility but no longer sleeps
+	// on the event loop: that delayed ticks, reads and heartbeats and collapsed
+	// throughput at 50µs. Concurrent proposals already coalesce through the
+	// proposal queue. Zero and nonzero values behave identically. |
+	// ProposalBatchDelay 为兼容保留，但不再在事件循环上睡眠：它会延迟 tick、读与
+	// 心跳，实测 50µs 即导致吞吐塌陷。并发提案已通过提案队列合并；零值与非零值行为
+	// 相同。
 	ProposalBatchDelay time.Duration
 	// ProposalQueue is the bounded proposal intake size. The intake is striped
 	// across 64 locks; the limit is divided across stripes. A full stripe makes
@@ -392,7 +403,7 @@ func (c *Config) defaults() {
 		c.PreVoteSubsetExtra = 4
 	}
 	if c.MaxBatchEntries <= 0 {
-		c.MaxBatchEntries = 64
+		c.MaxBatchEntries = 128
 	}
 	if c.MaxBatchBytes <= 0 {
 		c.MaxBatchBytes = 1 << 20
@@ -401,10 +412,13 @@ func (c *Config) defaults() {
 		c.MaxProposalBytes = 1 << 20
 	}
 	if c.MaxInflightMsgs <= 0 {
-		c.MaxInflightMsgs = 64
+		c.MaxInflightMsgs = 512
 	}
 	if c.MaxInflightBytes <= 0 {
-		c.MaxInflightBytes = 4 << 20
+		c.MaxInflightBytes = 16 << 20
+	}
+	if c.MaxInboundBytes <= 0 {
+		c.MaxInboundBytes = 256 << 20
 	}
 	if c.SnapshotEntries == 0 {
 		c.SnapshotEntries = 10_000
@@ -500,6 +514,10 @@ func (c *Config) validate() error {
 		return errs.Detail(ErrInvalidConfig, "ProposalQueue %d outside [1, %d]",
 			c.ProposalQueue, maxQueueSize)
 	}
+	if c.MaxInboundBytes < 1 || c.MaxInboundBytes > 8<<30 {
+		return errs.Detail(ErrInvalidConfig, "MaxInboundBytes %d outside [1, %d]",
+			c.MaxInboundBytes, int64(8<<30))
+	}
 	if c.MessageQueue < 1 || c.MessageQueue > maxQueueSize {
 		return errs.Detail(ErrInvalidConfig, "MessageQueue %d outside [1, %d]",
 			c.MessageQueue, maxQueueSize)
@@ -545,6 +563,10 @@ func (c *Config) validate() error {
 	}
 	if c.SnapshotAutoChunkBytes < 0 {
 		return errs.Detail(ErrInvalidConfig, "SnapshotAutoChunkBytes must not be negative")
+	}
+	if c.SnapshotAutoChunkBytes > maxSnapshotBytes {
+		return errs.Detail(ErrInvalidConfig, "SnapshotAutoChunkBytes %d exceeds wire snapshot limit %d",
+			c.SnapshotAutoChunkBytes, maxSnapshotBytes)
 	}
 	if c.DisableSnapshotAutoChunk && c.SnapshotAutoChunkBytes > 0 {
 		return errs.Detail(ErrInvalidConfig,

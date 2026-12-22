@@ -127,10 +127,12 @@ func TestSnapshotMarkerDoesNotMergeAcrossGap(t *testing.T) {
 	}
 }
 
-// TestAdaptivePersistWindow verifies the group-commit window grows with observed
-// fsync latency and queue depth, and stays disabled by default. |
-// TestAdaptivePersistWindow 验证组提交窗口随实测 fsync 延迟与队列深度增长，且默认
-// 关闭。
+// TestAdaptivePersistWindow verifies the group-commit window adapts to observed
+// fsync latency but is capped at twice the configured base, and stays disabled
+// by default. Queue depth must not widen it: that caused a positive feedback
+// loop in the old implementation. | TestAdaptivePersistWindow 验证组提交窗口随实测
+// fsync 延迟自适应，但封顶为配置基数的两倍，且默认关闭。队列深度不得放大窗口：
+// 旧实现因此形成正反馈。
 func TestAdaptivePersistWindow(t *testing.T) {
 	n := &Node{cfg: Config{PersistBatchDelay: 100 * time.Microsecond},
 		persistNotify: make(chan struct{}, 1)}
@@ -138,21 +140,21 @@ func TestAdaptivePersistWindow(t *testing.T) {
 		t.Fatalf("base window = %v, want 100us", got)
 	}
 	n.persistLatency.Store(int64(900 * time.Microsecond))
-	if got := n.persistWindow(); got < 400*time.Microsecond {
-		t.Fatalf("latency-adaptive window = %v, want >= 400us", got)
+	if got := n.persistWindow(); got != 200*time.Microsecond {
+		t.Fatalf("latency-adaptive window = %v, want 200us (twice the base)", got)
 	}
 	for i := 0; i < 10; i++ {
 		n.enqueuePersist(&persistRequest{seq: uint64(i + 1)})
 	}
 	withDepth := n.persistWindow()
-	if withDepth <= 400*time.Microsecond || withDepth > 5*time.Millisecond {
-		t.Fatalf("queue-adaptive window = %v", withDepth)
+	if withDepth != 200*time.Microsecond {
+		t.Fatalf("queue depth changed the window: %v", withDepth)
 	}
 	for i := 0; i < 40; i++ {
 		n.enqueuePersist(&persistRequest{seq: uint64(i + 100)})
 	}
-	if got := n.persistWindow(); got < withDepth || got > 5*time.Millisecond {
-		t.Fatalf("deep queue window = %v, want between %v and 5ms", got, withDepth)
+	if got := n.persistWindow(); got != withDepth {
+		t.Fatalf("deep queue window = %v, want %v", got, withDepth)
 	}
 	disabled := &Node{cfg: Config{}, persistNotify: make(chan struct{}, 1)}
 	disabled.persistLatency.Store(int64(time.Millisecond))

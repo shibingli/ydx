@@ -119,6 +119,10 @@ type Node struct {
 	applied       atomic.Uint64
 	lastSnapshot  atomic.Uint64
 	remoteReadSeq atomic.Uint64
+	// inboundBytes counts payload bytes queued for durability but not yet
+	// written, bounding memory retained on behalf of peers. | inboundBytes 统计已
+	// 排队但尚未写入的负载字节，约束代表对端保留的内存。
+	inboundBytes atomic.Int64
 	// leaseDeadline publishes the current leader lease to client goroutines.
 	// It is nil unless a quorum round has confirmed the latest heartbeat after
 	// the current term committed and no leadership transfer is active. |
@@ -1083,10 +1087,23 @@ func (n *Node) stepPtr(m *Message) {
 	// Drop poisoned counters and malformed entry ranges here, before they can be
 	// queued. Handlers never see MaxUint64 terms or indexes. | 在入队前丢弃被毒化的
 	// 计数与畸形日志项区间；处理器永远不会看到 MaxUint64 任期或索引。
-	if !validInbound(m) {
+	if !validInboundLimits(m, n.cfg.MaxBatchBytes, n.cfg.MaxBatchEntries, n.maxSnapshotReceive) {
 		n.metrics.messagesDropped.Add(1)
 		releaseMessage(m)
 		return
+	}
+	// A member that holds the shared secret must not be able to retain an
+	// unbounded backlog by sending data faster than the disk persists it. The
+	// check is advisory (the persist queue may overshoot by one message), but it
+	// stops proportional growth from repeated appends or snapshots. |
+	// 持有共享密钥的成员不得通过以高于磁盘持久化的速率发送数据来保留无界积压。该检查
+	// 是近似的（持久队列可能超出一条消息），但能阻止重复追加或快照带来的按比例增长。
+	if isDataMessage(m.Type) && n.cfg.MaxInboundBytes > 0 {
+		if n.inboundBytes.Load() >= n.cfg.MaxInboundBytes {
+			n.metrics.messagesDropped.Add(1)
+			releaseMessage(m)
+			return
+		}
 	}
 	n.metrics.messagesIn.Add(1)
 	// Reads and append acknowledgements take their own lane ahead of bulk

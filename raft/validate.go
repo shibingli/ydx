@@ -10,6 +10,13 @@ import "math"
 // 值。
 const maxCounter uint64 = math.MaxInt64
 
+// isDataMessage reports whether a message carries persisted payload that is
+// charged against MaxInboundBytes. | isDataMessage 报告消息是否携带计入
+// MaxInboundBytes 的持久化负载。
+func isDataMessage(t MessageType) bool {
+	return t == MsgApp || t == MsgSnap || t == MsgSnapChunk
+}
+
 // isLeaderRequest reports whether only the leader of the message's term may send
 // this type. | isLeaderRequest 报告该类型是否只允许该任期的领导者发送。
 func isLeaderRequest(t MessageType) bool {
@@ -28,22 +35,43 @@ func isLeaderRequest(t MessageType) bool {
 // 边界、消息入队或到达处理器之前检查数值边界。MaxUint64 之类的毒化计数以及高于承载
 // 消息任期的快照任期在此丢弃，任何索引、任期或快照位置都不会溢出或污染日志。
 func validInbound(m *Message) bool {
+	return validInboundLimits(m, 0, 0, 0)
+}
+
+// validInboundLimits applies the receiver's configured byte and entry budgets
+// in addition to the structural checks. A member that holds the shared secret
+// must not be able to retain an unbounded batch or image per message; zero
+// limits disable the corresponding check for internal callers and tests. |
+// validInboundLimits 在结构检查之外应用接收方配置的字节与条目预算。持有共享密钥的
+// 成员不得用单条消息保留无界批次或镜像；零值对内部调用方与测试关闭对应检查。
+func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnapshotBytes int64) bool {
 	if m.Term > maxCounter || m.Index > maxCounter || m.LogIndex > maxCounter ||
 		m.LogTerm > maxCounter || m.Commit > maxCounter ||
 		m.RejectHint > maxCounter || m.RejectTerm > maxCounter {
 		return false
 	}
 	if m.Type == MsgApp {
+		if maxBatchEntries > 0 && len(m.Entries) > maxBatchEntries {
+			return false
+		}
+		bytes := 0
+		for i := range m.Entries {
+			bytes += m.Entries[i].size()
+			if maxBatchBytes > 0 && bytes > maxBatchBytes {
+				return false
+			}
+		}
 		// Entries must stay contiguous and inside the bounded range. The wire
 		// decoder enforces this for encoded frames; custom in-process transports
 		// can bypass it and would otherwise be able to inject gaps or poisoned
 		// indexes. | 日志项必须连续且位于有界区间内。线格式解码器会为编码帧强制该约束；
 		// 自定义进程内传输可绕过它，否则就能注入缺口或被毒化的索引。
 		prev := m.LogIndex
+		prevTerm := m.LogTerm
 		for i := range m.Entries {
 			e := &m.Entries[i]
 			if e.Index == 0 || e.Index > maxCounter || e.Term == 0 || e.Term > maxCounter ||
-				e.Term > m.Term || e.Index != prev+1 {
+				e.Term > m.Term || e.Term < prevTerm || e.Index != prev+1 {
 				// An entry term ahead of its carrying message would let an
 				// authenticated but faulty peer install a term no election can
 				// reproduce; the replica would then reject every legitimate
@@ -53,11 +81,15 @@ func validInbound(m *Message) bool {
 				return false
 			}
 			prev = e.Index
+			prevTerm = e.Term
 		}
 	}
 	if s := m.Snapshot; s != nil {
 		if s.Index == 0 || s.Index > maxCounter || s.Term == 0 || s.Term > maxCounter ||
 			s.Term > m.Term {
+			return false
+		}
+		if maxSnapshotBytes > 0 && int64(len(s.Data)) > maxSnapshotBytes {
 			return false
 		}
 	}

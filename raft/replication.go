@@ -82,6 +82,9 @@ func (n *Node) maybeSendAppend(to NodeID) {
 	for i := range entries {
 		pr.inflights.add(entries[i].Index, entries[i].size())
 	}
+	if last := entries[len(entries)-1].Index; last > pr.sentHigh {
+		pr.sentHigh = last
+	}
 	prev := next - 1
 	msg := Message{
 		Type:     MsgApp,
@@ -213,7 +216,7 @@ func (n *Node) handleAppend(m *Message) {
 			return
 		}
 	}
-	batchHS := n.hardState()
+	batchHS := n.hardStateDurable(lastNew)
 	term, sender, epoch := m.Term, m.From, n.logEpoch
 	seq := n.persist(PersistBatch{HardState: &batchHS, Truncate: truncatedAt, Entries: m.Entries}, 0, nil)
 	if truncatedAt > 0 || lastNew > n.persistPendingIndex {
@@ -290,10 +293,24 @@ func (n *Node) handleAppendResp(m *Message) {
 	// entries that were never replicated. | 跟随者只能确认领导者实际发送过的日志项。
 	// 用未确认流水线窗口 [next, inflightEnd] 约束索引，单条伪造响应无法把 match 跳到
 	// 日志末尾并提交从未复制的日志项。
-	if pr.inflights.count == 0 {
-		return
+	// A heartbeat may already have released the inflight ranges up to the
+	// follower's reported tail. A delayed AppendEntries acknowledgement for the
+	// same entries is still valid, so validate against the monotonic sentHigh
+	// bound rather than the (possibly empty) inflight ring. Using inflights.end
+	// here dropped the acknowledgement and delayed commit/match until the next
+	// heartbeat, producing multi-millisecond p99 tails at scale. |
+	// 心跳可能已按跟随者报告的尾部释放了在途区间；同一批日志项的迟到 AppendEntries
+	// 确认仍然有效，因此用单调的 sentHigh 上界校验，而不是（可能已空的）在途环。
+	// 使用 inflights.end 会丢弃该确认，把提交/match 推迟到下一次心跳，在规模下造成
+	// 数毫秒的 p99 长尾。
+	limit := pr.sentHigh
+	if end := pr.inflights.end(); end > limit {
+		limit = end
 	}
-	if end := pr.inflights.end(); m.Index < pr.next || m.Index > end {
+	if limit < pr.match {
+		limit = pr.match
+	}
+	if m.Index < pr.next || m.Index > limit {
 		return
 	}
 	if m.Index > n.log.lastIndex {

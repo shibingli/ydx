@@ -1,6 +1,7 @@
 package raft
 
 import (
+	"container/heap"
 	"context"
 	"sync"
 	"sync/atomic"
@@ -137,18 +138,6 @@ func (f *Future) fail(err error) {
 	}
 }
 
-// futureShards is the number of index-sharded future maps. Power of two. More
-// shards keep many concurrent proposers off the same lock without a measurable
-// memory cost. | futureShards 是索引分片 Future map 的数量，必须是 2 的幂。
-// 更多分片让大量并发提案避开同一把锁，且内存开销可忽略。
-const futureShards = 64
-
-// futureShard is one lock-protected map. | futureShard 是一个带锁的 map。
-type futureShard struct {
-	m  map[uint64]*Future
-	mu sync.Mutex
-}
-
 // futureEntry is one taken future paired with its log index. | futureEntry 是取出
 // 的 Future 及其日志索引。
 type futureEntry struct {
@@ -158,14 +147,19 @@ type futureEntry struct {
 
 // futureStore tracks proposals by log index. Apply runs on its own goroutine,
 // so the store is the synchronization point between apply and the Raft loop.
-// Sharding keeps producers and the apply worker off one global mutex. The
-// waiting counter is the apply fast-path short circuit: followers and batches
-// without proposals never touch a shard lock. | futureStore 按日志索引跟踪提案。
-// Apply 在独立协程运行，因此该存储是 apply 与 Raft 循环之间的同步点。分片让生产者
-// 与 apply 协程避开单一全局互斥锁。等待计数是 apply 快路径的短路条件：没有提案的
-// 跟随者与批次从不触碰分片锁。
+// A min-heap of indices lets takeRange visit only futures in the applied range
+// instead of scanning every shard map; deep pipelines otherwise spent most of
+// apply CPU walking tens of thousands of out-of-range entries. The waiting
+// counter is the apply fast-path short circuit: followers and batches without
+// proposals never touch the lock. | futureStore 按日志索引跟踪提案。Apply 在独立
+// 协程运行，因此该存储是 apply 与 Raft 循环之间的同步点。索引最小堆让 takeRange
+// 只访问已应用区间内的 Future，而不是扫描每个分片 map；深流水线否则会把大部分
+// apply CPU 花在遍历数万个区间外条目上。等待计数是 apply 快路径的短路条件：没有提案
+// 的跟随者与批次从不触碰锁。
 type futureStore struct {
-	shards  [futureShards]futureShard
+	mu      sync.Mutex
+	entries map[uint64]*Future
+	pending futureIndexHeap
 	waiting atomic.Int64
 	// scratch is reused by the single apply goroutine when it takes a range of
 	// futures, so a batch with waiters does not allocate a slice per apply task.
@@ -174,18 +168,41 @@ type futureStore struct {
 	scratch []futureEntry
 }
 
-// newFutureStore returns an empty store. | newFutureStore 返回空存储。
-func newFutureStore() *futureStore {
-	s := &futureStore{}
-	for i := range s.shards {
-		s.shards[i].m = make(map[uint64]*Future)
-	}
-	return s
+// futureIndexHeap is a min-heap of log indexes. Entries removed by take() or a
+// leadership change are skipped lazily when they reach the top. |
+// futureIndexHeap 是日志索引的最小堆。被 take() 或领导权变化移除的条目在到达堆顶时
+// 惰性跳过。
+type futureIndexHeap []uint64
+
+func (h futureIndexHeap) Len() int           { return len(h) }
+func (h futureIndexHeap) Less(i, j int) bool { return h[i] < h[j] }
+func (h futureIndexHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *futureIndexHeap) Push(x any)        { *h = append(*h, x.(uint64)) }
+func (h *futureIndexHeap) Pop() any {
+	old := *h
+	n := len(old)
+	v := old[n-1]
+	*h = old[:n-1]
+	return v
 }
 
-// shard returns the shard for an index. | shard 返回索引对应的分片。
-func (s *futureStore) shard(index uint64) *futureShard {
-	return &s.shards[index&(futureShards-1)]
+// newFutureStore returns an empty store. | newFutureStore 返回空存储。
+func newFutureStore() *futureStore {
+	return &futureStore{entries: make(map[uint64]*Future)}
+}
+
+// compactHeapLocked rebuilds the index heap from live entries when stale
+// entries outnumber them. Called with mu held. | compactHeapLocked 在陈旧条目多于
+// 存活条目时从存活项重建索引堆；调用方必须持有 mu。
+func (s *futureStore) compactHeapLocked() {
+	if len(s.pending) <= 2*len(s.entries)+1024 {
+		return
+	}
+	s.pending = s.pending[:0]
+	for index := range s.entries {
+		s.pending = append(s.pending, index)
+	}
+	heap.Init(&s.pending)
 }
 
 // add registers f. A later proposal at the same index supersedes and fails the
@@ -193,9 +210,8 @@ func (s *futureStore) shard(index uint64) *futureShard {
 // 后续提案会取代先前提案，并使先前的 Future 失败，而不是静默遗弃其等待者。
 func (s *futureStore) add(f *Future) {
 	index := f.index.Load()
-	sh := s.shard(index)
-	sh.mu.Lock()
-	if old := sh.m[index]; old != nil {
+	s.mu.Lock()
+	if old := s.entries[index]; old != nil {
 		// The replaced future is failed and removed from the count by the same
 		// registration, so waiters still equal map entries. | 被取代的 Future 在同一次
 		// 注册中失败并计入移除，等待计数因此始终等于映射条目数。
@@ -203,8 +219,10 @@ func (s *futureStore) add(f *Future) {
 	} else {
 		s.waiting.Add(1)
 	}
-	sh.m[index] = f
-	sh.mu.Unlock()
+	s.entries[index] = f
+	heap.Push(&s.pending, index)
+	s.compactHeapLocked()
+	s.mu.Unlock()
 }
 
 // hasWaiting reports whether any proposal future is registered. Apply uses it
@@ -215,58 +233,73 @@ func (s *futureStore) hasWaiting() bool { return s.waiting.Load() > 0 }
 
 // take removes and returns the future at index. | take 移除并返回 index 处的 Future。
 func (s *futureStore) take(index uint64) *Future {
-	sh := s.shard(index)
-	sh.mu.Lock()
-	f := sh.m[index]
+	s.mu.Lock()
+	f := s.entries[index]
 	if f != nil {
-		delete(sh.m, index)
+		delete(s.entries, index)
 		s.waiting.Add(-1)
+		s.compactHeapLocked()
 	}
-	sh.mu.Unlock()
+	s.mu.Unlock()
 	return f
 }
 
 // takeRange removes every future whose index is in [start, end] and appends
-// them to dst. Apply calls it once per batch instead of locking a shard for
-// every entry; the caller sorts the result by index before delivering. A zero
-// global count skips all shard locks. | takeRange 移除索引在 [start, end] 内的
-// 所有 Future 并追加到 dst。apply 每批次调用一次，而不是为每条日志项锁一次分片；
-// 调用方按索引排序后再投递。全局计数为零时跳过所有分片锁。
+// them to dst. Apply calls it once per batch. The min-heap makes the cost
+// proportional to futures in the range rather than to every in-flight future. |
+// takeRange 移除索引在 [start, end] 内的所有 Future 并追加到 dst。apply 每批次
+// 调用一次。最小堆使成本与区间内的 Future 数量成正比，而不是与全部在途 Future 成
+// 正比。
 func (s *futureStore) takeRange(start, end uint64, dst []futureEntry) []futureEntry {
 	if start > end || !s.hasWaiting() {
 		return dst
 	}
-	for i := range s.shards {
-		sh := &s.shards[i]
-		sh.mu.Lock()
-		for index, f := range sh.m {
-			if index < start || index > end {
-				continue
-			}
-			delete(sh.m, index)
-			s.waiting.Add(-1)
-			dst = append(dst, futureEntry{future: f, index: index})
+	s.mu.Lock()
+	var deferred []uint64
+	for len(s.pending) > 0 {
+		top := s.pending[0]
+		if top > end {
+			break
 		}
-		sh.mu.Unlock()
+		heap.Pop(&s.pending)
+		if top < start {
+			// Keep lower indexes registered: they may belong to a future a later
+			// take() still needs, and the apply range can legitimately start above
+			// them. Re-push after the range pass so they do not block access to the
+			// requested range. | 保留更低索引：它们可能属于之后 take() 仍需要的 Future，
+			// 且已应用区间可以合法地从它们之上开始。区间遍历后重新压入，避免阻塞请求区间。
+			deferred = append(deferred, top)
+			continue
+		}
+		f := s.entries[top]
+		if f == nil {
+			continue
+		}
+		delete(s.entries, top)
+		s.waiting.Add(-1)
+		dst = append(dst, futureEntry{future: f, index: top})
 	}
+	for _, index := range deferred {
+		heap.Push(&s.pending, index)
+	}
+	s.compactHeapLocked()
+	s.mu.Unlock()
 	return dst
 }
 
 // failFrom fails every future at or after index. | failFrom 使 index 及之后的每个
 // Future 失败。
 func (s *futureStore) failFrom(index uint64, err error) {
-	for i := range s.shards {
-		sh := &s.shards[i]
-		sh.mu.Lock()
-		for idx, f := range sh.m {
-			if idx >= index {
-				delete(sh.m, idx)
-				s.waiting.Add(-1)
-				f.fail(err)
-			}
+	s.mu.Lock()
+	for idx, f := range s.entries {
+		if idx >= index {
+			delete(s.entries, idx)
+			s.waiting.Add(-1)
+			f.fail(err)
 		}
-		sh.mu.Unlock()
 	}
+	s.compactHeapLocked()
+	s.mu.Unlock()
 }
 
 // failAll fails every registered future and returns how many were failed, so
@@ -274,17 +307,14 @@ func (s *futureStore) failFrom(index uint64, err error) {
 // per leadership change. | failAll 使所有已注册 Future 失败，并返回失败数量，使
 // 调用方能够报告准确的 futures_failed 计数，而不是每次领导权变化记一次事件。
 func (s *futureStore) failAll(err error) int {
-	n := 0
-	for i := range s.shards {
-		sh := &s.shards[i]
-		sh.mu.Lock()
-		for idx, f := range sh.m {
-			delete(sh.m, idx)
-			s.waiting.Add(-1)
-			f.fail(err)
-			n++
-		}
-		sh.mu.Unlock()
+	s.mu.Lock()
+	n := len(s.entries)
+	for idx, f := range s.entries {
+		delete(s.entries, idx)
+		f.fail(err)
 	}
+	s.waiting.Store(0)
+	s.pending = s.pending[:0]
+	s.mu.Unlock()
 	return n
 }

@@ -7,7 +7,7 @@
 - 源码：<https://github.com/shibingli/ydx/tree/main/raft>
 - 协议：Apache-2.0
 - Go 版本：1.27.5
-- 发布标签：`raft/v0.1.28`
+- 发布标签：`raft/v0.1.29`
 
 ## 功能与特性
 
@@ -288,6 +288,9 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
 - 错误分类：没有已知领导者时返回 `ErrNoLeader`，领导者已知但不是本节点时返回
   `ErrNotLeader`；HARDSTATE、快照、线格式中的更高/未知版本返回 `ErrUnsupported`，
   只有结构确实非法时才返回 `ErrCorrupt`，便于降级与混部场景做版本判定。
+- 启用 `DurableHighWater` 后，WAL 恢复低于持久高水位时返回 `ErrLSNRollback`
+  （保留底层 `wal.ErrLSNRollback`，两处 `errors.Is` 均可匹配），不会复用已确认
+  LSN；目录被外部截断或旧副本回滚时必须在人工核验后处理。
 - `ReadIndex` 返回与调用线性一致的已提交索引；读取状态机前必须
   `WaitApplied(index)`（或直接使用 `Barrier`）。
 - 领导者租约有效时，`ReadIndex` 走无锁快路径：租约截止时间以原子指针发布，读
@@ -408,6 +411,13 @@ node.TransferLeader(ctx, 2)
   后再次超过帧上限；发送窗口最多 8 块 / 32 MiB，按连续确认扩大，乱序与重复确认
   可恢复，丢失的分块按跟随者报告的连续偏移重传，最后一块丢失时用零长度探测消息
   重新获取安装响应。分块要求所有对端支持 `MsgSnapChunk`。
+- `GroupConfig` 同样暴露 `DisableSnapshotAutoChunk`、`MaxInboundBytes` 与
+  `ForceNewCluster`，NodeHost 用户无需退回独立的 `Config`。`SnapshotAutoChunkBytes`
+  与 `SnapshotChunkBytes` 都不能超过协议快照上限 256 MiB。
+- `Config.MaxInboundBytes`（默认 256 MiB，上限 8 GiB）限制排队等待持久化的
+  AppendEntries 日志项与快照镜像；预算耗尽时丢弃新的数据消息并由领导者重试，
+  防止单个已认证成员按输入速率增长接收方内存。`MaxBatchBytes`/`MaxBatchEntries`
+  仍限制单条 AppendEntries，`MaxSnapshotReceiveBytes` 限制单个快照镜像。
 - **校验策略**：`FileStorageOptions.SnapshotChecksum` 可选择仅 CRC32C，跳过
   超大镜像的 SHA-256 扫描；仅 CRC 镜像写为新文件版本，恢复时仍可同时读取旧版
   CRC+SHA 文件与新版仅 CRC 文件。
@@ -443,10 +453,20 @@ node.TransferLeader(ctx, 2)
 > 1/2/3 与硬状态版本 1/2。未来/未知版本同样返回 `ErrUnsupported`，只有结构非法
 > 才是 `ErrCorrupt`。回退旧版本前必须保留目录备份并由维护者评估。
 
-- `HARDSTATE` 独立保存 term/vote/commit，恢复时与 WAL 硬状态合并取最高任期与
-  对应选票。它使跟随者在安装大型快照镜像期间仍能持久化并应答选票，避免旧 leader
-  被杀死后整个快照 fsync 期间无 leader。文件带 CRC，采用临时文件 + fsync +
-  rename + 目录 fsync 原子更新。
+- `HARDSTATE` 独立保存 term/vote 与候选 commit，恢复时与 WAL 硬状态合并取最高
+  任期与对应选票；独立文件的 `commit` 只作为提示，不会被合并抬高。它使跟随者在
+  安装大型快照镜像期间仍能持久化并应答选票，避免旧 leader 被杀死后整个快照
+  fsync 期间无 leader。文件带 CRC，采用临时文件 + fsync + rename + 目录 fsync
+  原子更新。
+- 独立 `HARDSTATE` 的 commit 写入会被封顶到 `persistedIndex`（截断时已下调），
+  因此崩溃后绝不会把仍在途或已分叉的旧后缀当成已提交日志应用；真实 commit 由
+  领导者心跳重新教会，WAL 批次与快照标记仍原子携带自己的 commit。
+- `FileStorageOptions.DurableHighWater` 启用 WAL 的独立双槽 `TAIL` 高水位见证，
+  `MetadataMAC` 为 META、锚点、TAIL、`BACKUP.snap` 与 `.idx` 侧车增加
+  HMAC-SHA256 认证；两者默认关闭。`MetadataMAC` 需要加密目标，启用后旧二进制
+  无法读取该目录。`FileStorageOptions` 的其余字段见 `docs.go` 与 WAL README。
+- `FileStorageFactory` 会为每个组把 `Dir`、`WALDir` 与 `SnapshotDir` 都重定位到
+  `group-<id>` 子目录；多个组共享同一基线目录不会互相覆盖或恢复对方的快照。
 - `HARDSTATE` 自 `raft/v0.1.8` 起是恢复的权威硬状态之一。升级后不要回退到不读取
   该文件的旧版本：旧版本可能只看到 WAL 中更旧的 term/vote，从而破坏选票安全。
   需要回退时必须保留目录备份并由维护者评估，不能直接在原目录上启动旧版本。
@@ -550,21 +570,18 @@ _, err = io.Copy(dst, r)
 
 ### 写密集集群的批量窗口
 
-单条 fsync 成本主导时，逐提案立即追加会让每次 fsync 只覆盖一条记录。设置
-`Config.ProposalBatchDelay = 100–300µs` 后，并发的提案会先累积，再共享一次追加、
-一次复制批次与一次 fsync；`Config.PersistBatchDelay = 100–200µs` 进一步合并相邻的
-持久化请求。
+并发提案通过提案队列自然合批，`ProposalBatchDelay` 仅为 API 兼容保留且不再在
+事件循环上睡眠——实测 50µs 就会同时延迟 tick/读/心跳并把 3 节点持久写从
+269k/s 压到 17.7k/s。`PersistBatchDelay` 默认保持 0（延迟最优）；只有 fsync
+延迟确实占主导且调用方接受额外确认延迟时才设置，自适应窗口已被限制为基础值的
+两倍（至多 5ms），不再随队列深度正反馈放大。
 
-2026-12-22 在 3 台 32 核 AMD 主机（192.168.2.x、TCP、`FileStorage` 默认
-`SyncAlways`、NVMe）上的实测，16 个并发写协程、4 个读协程/节点：
-
-| 配置 | 写吞吐 | 写 p50 | 写 p99 | 读 p50（领导者租约） |
-|---|---:|---:|---:|---:|
-| 默认（两个窗口均为 0） | 1,015/s | 14.8 ms | 29.1 ms | 90 ns |
-| `ProposalBatchDelay=200µs` | **4,084/s** | **3.6 ms** | **5.2 ms** | 90 ns |
-
-窗口在 Raft 事件循环上等待，必须远小于选举超时（默认 1 s）；单写者追求最低延迟时
-保持 0。两节点的简单移除与 `ForceNewCluster` 恢复见“成员变更”一节。
+2026-12-22 的 3 节点 NVMe 审计还修复了两个热点：心跳响应提前释放 inflight
+导致迟到的 AppendEntries 确认被丢弃（3 节点 c64 持久写 100–152k/s →
+522–595k/s，p99 8.5–9.5ms → 220–257µs），以及 apply 每批扫描 64 个 future
+分片（深流水线最高 93×）。默认流水线随之为 `MaxInflightMsgs=512`、
+`MaxInflightBytes=16 MiB`、`MaxBatchEntries=128`；大日志项仍受字节上限约束。
+两节点的简单移除与 `ForceNewCluster` 恢复见“成员变更”一节。
 
 以下为 2026-11-05 的单机 32 核 Linux 实测（AMD AI Max 395，30 GiB，Go 1.27.3，
 `GOMAXPROCS=32`），64 B 提案、100 ms 选举节奏、等待 apply；跨主机结果使用 3 台

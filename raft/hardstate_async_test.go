@@ -159,8 +159,12 @@ func TestHardStateWriterBarrier(t *testing.T) {
 		t.Fatal("action did not run after the hard-state acknowledgement")
 	}
 	writes := store.snapshot()
-	if len(writes) != 1 || writes[0].Term != 1 || writes[0].Vote != 2 || writes[0].Commit != 9 {
-		t.Fatalf("writes = %+v, want one term 1 vote 2 commit 9 snapshot", writes)
+	// No log prefix is durable in this fixture (persistedIndex == 0), so the
+	// independent file must not persist commit 9: a crash would otherwise apply
+	// an uncommitted suffix. | 该夹具没有已持久化日志前缀（persistedIndex == 0），
+	// 独立文件不得持久化 commit 9，否则崩溃后会应用未提交后缀。
+	if len(writes) != 1 || writes[0].Term != 1 || writes[0].Vote != 2 || writes[0].Commit != 0 {
+		t.Fatalf("writes = %+v, want one term 1 vote 2 commit 0 snapshot", writes)
 	}
 	if got := n.metrics.hardStateWrites.Load(); got != 1 {
 		t.Fatalf("hardStateWrites = %d, want 1", got)

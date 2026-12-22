@@ -18,10 +18,16 @@ const maxPersistBatchBytes = 32 << 20
 // persistBytes estimates the encoded size of a request. | persistBytes 估算请求的
 // 编码大小。
 func persistBytes(req *persistRequest) int {
-	if req == nil || len(req.batch.Entries) == 0 {
+	if req == nil {
 		return 0
 	}
 	total := len(req.batch.Entries) * 16
+	if req.batch.Snapshot != nil {
+		// Snapshot images dominate the memory retained by a slow persist queue;
+		// omitting them would let the inbound budget undercount a megabyte image
+		// as zero. | 快照镜像主导慢速持久队列保留的内存；漏算会把 MiB 级镜像记为零。
+		total += len(req.batch.Snapshot.Data)
+	}
 	for i := range req.batch.Entries {
 		total += len(req.batch.Entries[i].Data)
 	}
@@ -34,6 +40,7 @@ type persistRequest struct {
 	batch      PersistBatch
 	seq        uint64
 	compact    uint64
+	bytes      int64
 	markerOnly bool
 }
 
@@ -108,6 +115,27 @@ func (n *Node) hardState() HardState {
 	return HardState{Term: n.term, Vote: n.vote, Commit: n.committed}
 }
 
+// hardStateDurable caps Commit at the log prefix that this write makes durable:
+// the already persisted prefix plus the highest entry carried by the same
+// atomic batch (extra). n.committed may run ahead of the WAL because
+// AppendEntries and InstallSnapshot adopt the leader's commit before their
+// entries are durable; persisting that value could mark a stale or diverged
+// suffix as committed after a crash. | hardStateDurable 把 Commit 封顶到本次写入
+// 可证明已持久的前缀：既有持久前缀加上同一原子批次携带的最高日志项（extra）。
+// n.committed 可能因 AppendEntries 与 InstallSnapshot 在日志项持久化前采用领导者
+// commit 而超前于 WAL；持久化该值会在崩溃后把陈旧或分叉后缀当成已提交。
+func (n *Node) hardStateDurable(extra uint64) HardState {
+	hs := n.hardState()
+	limit := n.persistedIndex
+	if extra > limit {
+		limit = extra
+	}
+	if hs.Commit > limit {
+		hs.Commit = limit
+	}
+	return hs
+}
+
 // enqueuePersist appends a request to the ordered persist queue without ever
 // blocking the Raft event loop. A bounded channel would let a slow snapshot
 // write fill the queue; the event loop would then stop processing heartbeats
@@ -179,6 +207,10 @@ func (n *Node) persist(batch PersistBatch, compact uint64, fn func(error)) uint6
 		n.pending = append(n.pending, deferredAction{seq: seq, fn: fn})
 	}
 	req := &persistRequest{seq: seq, batch: batch, compact: compact}
+	req.bytes = int64(persistBytes(req))
+	if req.bytes > 0 {
+		n.inboundBytes.Add(req.bytes)
+	}
 	n.enqueuePersist(req)
 	return seq
 }
@@ -195,7 +227,11 @@ func (n *Node) persist(batch PersistBatch, compact uint64, fn func(error)) uint6
 // 都通过 deferAction 等待该序号。完整的临时写/fsync/rename 周期因此不再阻塞选举或
 // 消息处理。立即存储保持同步路径，因为它本就是 O(1)。
 func (n *Node) persistHardState() uint64 {
-	hs := n.hardState()
+	// The dedicated HARDSTATE file is written and fsynced independently of the
+	// WAL, so its commit must not include an in-flight WAL batch. |
+	// 专用 HARDSTATE 文件与 WAL 独立写入并 fsync，因此其 commit 不得包含仍在途的
+	// WAL 批次。
+	hs := n.hardStateDurable(0)
 	// A dedicated hard-state store keeps term/vote off the WAL queue. This is
 	// critical while a follower is installing a large snapshot: otherwise the
 	// vote would wait behind the image fsync and the group could stay leaderless
@@ -356,7 +392,11 @@ func (n *Node) failPendingHardState(err error) {
 // persistEntries records a log mutation and the hard state that accompanies it.
 // | persistEntries 记录日志变更及随附的硬状态。
 func (n *Node) persistEntries(entries []Entry, truncate uint64) uint64 {
-	hs := n.hardState()
+	var last uint64
+	if len(entries) > 0 {
+		last = entries[len(entries)-1].Index
+	}
+	hs := n.hardStateDurable(last)
 	return n.persist(PersistBatch{HardState: &hs, Truncate: truncate, Entries: entries}, 0, nil)
 }
 
@@ -385,7 +425,7 @@ func (n *Node) persistSnapshot(snap *Snapshot, replacesLog bool, fn func(error))
 			return 0
 		}
 	}
-	hs := n.hardState()
+	hs := n.hardStateDurable(snap.Index)
 	return n.persist(PersistBatch{HardState: &hs, Snapshot: snap, SnapshotReplacesLog: replacesLog}, snap.Index, fn)
 }
 
@@ -524,6 +564,9 @@ func (n *Node) persistLoop() {
 			n.recordPersistLatency(time.Since(start))
 		}
 		for i := range reqs {
+			if reqs[i].bytes > 0 {
+				n.inboundBytes.Add(-reqs[i].bytes)
+			}
 			reqs[i] = nil
 		}
 	}
@@ -561,19 +604,20 @@ func (n *Node) persistWindow() time.Duration {
 			window = target
 		}
 	}
-	depth := n.persistDepth()
-	switch {
-	case depth >= 32:
-		window *= 4
-	case depth >= 8:
-		window *= 2
-	}
-	limit := base * 8
-	if limit < time.Millisecond {
-		limit = time.Millisecond
-	}
+	// Do not multiply the window by queue depth. That created a positive
+	// feedback loop: a deeper queue widened the wait, which deepened the queue
+	// and pushed p50 latency to milliseconds. Keep adaptation bounded to twice
+	// the configured base (at most 5ms). | 不按队列深度倍增窗口。那会形成正反馈：
+	// 队列越深等待越久，队列又更深，把 p50 推到毫秒级。自适应上限限定为配置基数的
+	// 两倍（至多 5ms）。
+	limit := base * 2
 	if limit > 5*time.Millisecond {
 		limit = 5 * time.Millisecond
+	}
+	if limit < base {
+		// An explicitly configured base above the adaptive cap is still honored. |
+		// 高于自适应上限的显式基础值仍然生效。
+		limit = base
 	}
 	if limit < base {
 		// A configured base above the adaptive cap is still honored. | 高于自适应

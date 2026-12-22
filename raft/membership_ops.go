@@ -1,8 +1,6 @@
 package raft
 
 import (
-	"time"
-
 	"github.com/shibingli/ydx/errs"
 )
 
@@ -10,15 +8,12 @@ import (
 // a large backlog cannot starve messages, ticks or reads. | handleProposalIntake
 // 每次唤醒最多处理有限个提案批次，避免大量积压饿死消息、tick 或读请求。
 func (n *Node) handleProposalIntake() {
-	// An explicit intake window lets concurrent proposals share one append, one
-	// replication batch and one fsync. The wait is bounded by Config (at most
-	// 5ms) and runs only when work is waiting; zero keeps the latency-optimal
-	// immediate path. | 显式入场窗口让并发提案共享一次追加、一次复制批次与一次
-	// fsync。等待受 Config 限制（至多 5ms），且仅在有工作时运行；零值保持延迟最优的
-	// 立即处理路径。
-	if n.proposalBatchDelay > 0 && n.proposals.hasItems() {
-		time.Sleep(n.proposalBatchDelay)
-	}
+	// Config.ProposalBatchDelay is retained for API compatibility but is not
+	// slept on the event loop: sleeping there also delays ticks, reads and
+	// heartbeats, and measurements show it collapses throughput at 50µs.
+	// Concurrent proposals already coalesce through the proposal queue. |
+	// Config.ProposalBatchDelay 为兼容保留，但绝不在事件循环上睡眠：睡眠同时延迟
+	// tick、读与心跳，实测 50µs 就会使吞吐塌陷。并发提案已经通过提案队列合并。
 	for i := 0; i < 4; i++ {
 		batch := n.proposals.popBatch(1)
 		if len(batch) == 0 {

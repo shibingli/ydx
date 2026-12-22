@@ -143,8 +143,12 @@ func (s *FileStorage) mergeHardStateFile(hs *HardState) error {
 			hs.Vote = fileHS.Vote
 		}
 	}
-	if fileHS.Commit > hs.Commit {
-		hs.Commit = fileHS.Commit
-	}
+	// The dedicated file has no durable-log proof for its commit, and older
+	// binaries may have persisted a commit that ran ahead of the WAL. Commit is
+	// re-learned from the leader and is still recovered from atomic WAL batches
+	// and snapshot markers, so never let this file raise it. |
+	// 专用文件没有其 commit 对应的持久日志证据，且旧二进制可能持久化了超前于 WAL 的
+	// commit。commit 会由领导者重新教会，并仍可从原子 WAL 批次与快照标记恢复，因此
+	// 绝不让该文件抬高它。
 	return nil
 }

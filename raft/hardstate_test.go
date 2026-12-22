@@ -38,8 +38,12 @@ func TestFileStoragePersistHardStateRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.HardState.Term != 5 || rec.HardState.Vote != 2 || rec.HardState.Commit != 9 {
-		t.Fatalf("merged hard state = %+v, want term 5 vote 2 commit 9", rec.HardState)
+	// The dedicated file supplies term/vote, but its unproven commit must not
+	// outrun the WAL; the older WAL batch remains the only commit evidence. |
+	// 专用文件提供 term/vote，但其无日志证明的 commit 不得超前于 WAL；较旧的 WAL
+	// 批次仍是唯一的 commit 证据。
+	if rec.HardState.Term != 5 || rec.HardState.Vote != 2 || rec.HardState.Commit != 8 {
+		t.Fatalf("merged hard state = %+v, want term 5 vote 2 commit 8", rec.HardState)
 	}
 	// A newer WAL term supersedes the file and clears the stale vote. |
 	// 更新的 WAL 任期覆盖文件并清除旧选票。

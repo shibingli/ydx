@@ -169,6 +169,20 @@ func (l *raftLog) append(entries []Entry) error {
 	if last := entries[len(entries)-1].Index; last > maxCounter {
 		return errs.Detail(ErrTooLarge, "append index %d exceeds bound %d", last, maxCounter)
 	}
+	// A term regression makes the persisted log unrecoverable: startup rejects
+	// it forever. validInbound already checks wire messages, but membership and
+	// local append paths also reach this method. | 任期回退会使持久日志永远无法
+	// 恢复：启动时会被永久拒绝。validInbound 已校验线消息，但成员变更与本地追加
+	// 路径也会到达本方法。
+	prevTerm := l.lastTerm()
+	for i := range entries {
+		if entries[i].Term < prevTerm {
+			return errs.Detail(ErrCorrupt,
+				"log term decreases at index %[1]d: %[2]d after %[3]d | 日志任期在索引 %[1]d 回退：%[2]d 小于 %[3]d",
+				entries[i].Index, entries[i].Term, prevTerm)
+		}
+		prevTerm = entries[i].Term
+	}
 	if cap(l.entries)-len(l.entries) < len(entries) {
 		l.entries = growEntries(l.entries, len(entries))
 	}
