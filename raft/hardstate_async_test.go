@@ -479,7 +479,14 @@ func TestHardStateAsyncFileStorageElections(t *testing.T) {
 		deadline := time.Now().Add(8 * time.Second)
 		for time.Now().Before(deadline) {
 			for id, node := range c.nodes {
-				if id != leader.ID() && node.State() == StateLeader {
+				// A previous round's leader may still report StateLeader until it
+				// observes the new term after the heal. Accept only a leader whose
+				// term actually advanced, otherwise map iteration order makes the
+				// test flaky without testing the intended election. |
+				// 上一轮的领导者可能在 heal 后尚未观察到新任期而继续报告 Leader。
+				// 只接受任期确实前进的领导者，否则 map 遍历顺序会让测试偶发失败而
+				// 没有测到目标选举。
+				if id != leader.ID() && node.State() == StateLeader && node.Term() > lastTerm {
 					fresh = node
 					break
 				}
