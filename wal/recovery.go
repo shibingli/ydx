@@ -131,7 +131,14 @@ func (w *WAL) recover() error {
 	// 跳过该文件读取。
 	forceAnchorAuth := w.metaMAC != nil && w.metaMAC.enabled && metaValid && !meta.macSeen
 	if !metaValid || state.gapFloor > 0 || !manifestUsable || forceAnchorAuth {
-		anchorFile, err := openAnchorStore(anchorPath(w.dir), w.opts.fileMode, w.metaMAC)
+		anchorMode := w.opts.fileMode
+		if w.opts.readOnly {
+			// A read-only open must never truncate evidence, even when the anchor
+			// uses a larger layout from a newer writer. | 只读打开绝不能截断证据，
+			// 即使锚点来自使用更大布局的更新写入方。
+			anchorMode = 0
+		}
+		anchorFile, err := openAnchorStore(anchorPath(w.dir), anchorMode, w.metaMAC)
 		if err != nil {
 			return err
 		}
@@ -141,6 +148,24 @@ func (w *WAL) recover() error {
 		w.anchorPersisted = anchorFile.has
 		if anchorValid {
 			w.anchor = &anchorFile.state
+		}
+		// A CRC-only v1 anchor must not be accepted as the surviving witness in
+		// an authenticated directory and then re-signed. It could carry forged
+		// firstLSN/nextLSN values. A v1 anchor is harmless only when an
+		// authenticated META already provides the authoritative state. |
+		// 已认证目录中不得把仅 CRC 的 v1 锚点当作幸存见证接受后再签名；它可能携带伪造
+		// 的 firstLSN/nextLSN。只有已认证 META 已提供权威状态时，v1 锚点才无害。
+		if w.metaMAC != nil && w.metaMAC.enabled && anchorFile.has && !anchorFile.macSeen {
+			metaAuthoritative := metaValid && meta.macSeen
+			if !metaAuthoritative {
+				if !w.opts.allowUnauthenticatedMetadata {
+					return errs.Detail(ErrAuth,
+						"unauthenticated recovery anchor in an authenticated directory | 已认证目录中存在未认证恢复锚点")
+				}
+			} else {
+				anchorValid = false
+				w.anchor = nil
+			}
 		}
 	}
 	// A valid META is authoritative over the redundant anchor; a mismatch
@@ -186,11 +211,28 @@ func (w *WAL) recover() error {
 			if data.walIDSet && data.walID != state.walID {
 				return errs.Detail(ErrCorrupt, "MANIFEST walID does not match META | MANIFEST walID 与 META 不一致")
 			}
-			if data.firstLSN > state.firstLSN {
-				state.firstLSN = data.firstLSN
-			}
-			if data.commitSeq > state.commitSeq {
-				state.commitSeq = data.commitSeq
+			// MANIFEST records are CRC-only. When META is authenticated, an
+			// unauthenticated manifest must not advance the destructive truncation
+			// watermark or the commit sequence beyond the authenticated META, and
+			// must not exhaust the commit sequence. Fall back to a directory scan
+			// and ignore its retirement claims in that case. | MANIFEST 记录仅含
+			// CRC。META 已认证时，未认证 MANIFEST 不得把破坏性截断水位或提交序号推进到
+			// 已认证 META 之上，也不得耗尽提交序号。此时回退目录扫描并忽略其退休声明。
+			distrustManifest := w.metaMAC != nil && w.metaMAC.enabled && meta.macSeen &&
+				(data.firstLSN > state.firstLSN || data.commitSeq > math.MaxInt64)
+			if distrustManifest {
+				usedDirScan = true
+				manRetired = nil
+				manSegs = nil
+				manMaxSeq = 0
+				manMaxCreated = 0
+			} else {
+				if data.firstLSN > state.firstLSN {
+					state.firstLSN = data.firstLSN
+				}
+				if data.commitSeq > state.commitSeq {
+					state.commitSeq = data.commitSeq
+				}
 			}
 		} else if data.walIDSet {
 			state.walID = data.walID
@@ -339,6 +381,28 @@ func (w *WAL) recover() error {
 	}
 	if retired == nil {
 		retired = newRetiredSet()
+	}
+	// A segment header is CRC-only. When META or the anchor is trusted, no
+	// segment may claim a baseLSN above the recovered nextLSN: an attacker could
+	// otherwise raise the high water through an empty segment header and have it
+	// signed into META/TAIL. A segment created just before a crash equals the
+	// recovered nextLSN, so only a strict excess is rejected. | 段头仅含 CRC。
+	// META 或锚点可信时，任何分段的 baseLSN 都不得高于恢复出的 nextLSN：否则攻击者
+	// 可通过空段头抬高水位，并让它被签入 META/TAIL。崩溃前刚创建的分段等于恢复出的
+	// nextLSN，因此只拒绝严格超出。
+	authenticatedWitness := (metaValid && meta.macSeen) ||
+		(anchorValid && w.anchorFile != nil && w.anchorFile.macSeen)
+	if authenticatedWitness && state.nextLSN > 0 {
+		for seq, seg := range segs {
+			seg.metaMu.RLock()
+			base := seg.baseLSN
+			seg.metaMu.RUnlock()
+			if base > state.nextLSN {
+				return errs.Detail(ErrCorrupt,
+					"segment %[1]d baseLSN %[2]d exceeds recovered nextLSN %[3]d | 分段 %[1]d 的 baseLSN %[2]d 超过恢复出的 nextLSN %[3]d",
+					seq, base, state.nextLSN)
+			}
+		}
 	}
 	// Probe the durable nextSeq and nextSeq-1; manifest entries can lag file
 	// creation. | 探测持久 nextSeq 与 nextSeq-1；MANIFEST 可能滞后于建段。
@@ -794,6 +858,9 @@ func (w *WAL) recover() error {
 	if state.nextLSN == 0 || state.nextSeq == 0 {
 		return errs.Detail(ErrCorrupt, "recovered LSN or sequence high-water is zero | 恢复出的 LSN 或序号高水位为零")
 	}
+	if state.nextLSN > math.MaxInt64 || state.nextSeq > math.MaxInt64 || state.commitSeq > math.MaxInt64 {
+		return errs.Detail(ErrCorrupt, "recovered counters exceed the format limit | 恢复出的计数超过格式上限")
+	}
 	// Resolve encryption and serializable durability. | 解析加密与可串行化持久化。
 	if err := w.resolveEncryption(state, stateTrusted, walID, lastKeyID, live); err != nil {
 		return err
@@ -854,6 +921,18 @@ func (w *WAL) recover() error {
 	// 在任何修复写入（下方 MANIFEST 重写）覆盖回退状态证据之前校验回滚见证。
 	if err := w.initDurableHighWater(state.flags, metaValid); err != nil {
 		return err
+	}
+	// Consult an external witness before any repair write can replace the
+	// evidence of a rolled-back directory. | 在任何修复写入覆盖目录回退证据之前
+	// 咨询外部见证。
+	if w.opts.rollbackGuard != nil {
+		if err := w.opts.rollbackGuard(RollbackWitness{
+			WALID: walID, FirstLSN: w.firstLSN, NextLSN: w.nextLSN, CommitSeq: w.commitSeq,
+			DurableHighWater: w.hwmEnabled,
+		}); err != nil {
+			return errs.WrapDetail(err, ErrLSNRollback,
+				"external rollback guard rejected recovered state | 外部回滚守卫拒绝了恢复状态")
+		}
 	}
 	// Rewrite the manifest when the fast path was unusable. | 快速路径不可用时重建 MANIFEST。
 	if !w.opts.readOnly && w.manifest.enabled &&
@@ -2424,6 +2503,14 @@ func (w *WAL) scanSegment(ctx context.Context, seg *segment, f *os.File, start, 
 			// 证据。中止恢复而不是当作撕裂/损坏尾：调用方可能在该路径截断，从而
 			// 在瞬时读错误后丢弃已确认记录。
 			if errors.Is(err, ErrStorage) {
+				return out, err
+			}
+			// Unsupported means a newer writer produced a valid record with an
+			// unknown cipher or codec. It is not a torn tail: truncating would
+			// discard a durable batch and let an older binary reuse its LSNs. |
+			// ErrUnsupported 表示更新写入方产生了带未知 cipher 或 codec 的合法记录。
+			// 它不是撕裂尾：截断会丢弃持久批次，并让旧二进制复用其 LSN。
+			if errors.Is(err, ErrUnsupported) {
 				return out, err
 			}
 			// A corrupt record followed by a self-CRC-valid commit marker means

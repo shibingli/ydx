@@ -74,6 +74,14 @@ func (w *WAL) writeParts(f *os.File, parts [][]byte, off int64, total int, syncN
 // flushWriteBuf writes buffered append bytes to their segment. | flushWriteBuf
 // 把缓冲的追加字节写入其分段。
 func (w *WAL) flushWriteBuf() error {
+	// A zero limit means the buffer has never been enabled for this WAL; no
+	// writer path can append to it, so readers need not take the mutex. This is
+	// the default SyncAlways shape and removes one lock per read. | 上限为零表示
+	// 该 WAL 从未启用写缓冲，任何写路径都不会追加，读者无需取互斥锁。这是默认
+	// SyncAlways 形态，可为每次读取省去一次加锁。
+	if w.writeBufferLimit() == 0 {
+		return nil
+	}
 	w.writeBufMu.Lock()
 	defer w.writeBufMu.Unlock()
 	return w.flushWriteBufLocked()

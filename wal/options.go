@@ -79,6 +79,7 @@ type options struct {
 	idempotency                  IdempotencyOptions
 	retention                    Retention
 	metadataKey                  []byte
+	rollbackGuard                RollbackGuard
 	segmentMaxBytes              int64
 	segmentMaxAge                time.Duration
 	segmentMaxRecords            uint64
@@ -247,7 +248,12 @@ func WithReadFDCacheSize(n int) Option { return func(o *options) { o.readFDCache
 // WithManifest enables or disables the sharded segment manifest. | WithManifest 启用或关闭分片段目录。
 func WithManifest(enabled bool) Option { return func(o *options) { o.manifestEnabled = enabled } }
 
-// WithManifestShardRecords sets the record count per manifest shard. | WithManifestShardRecords 设置每个 MANIFEST 分片的记录数。
+// WithManifestShardRecords sets the record count per manifest shard, up to
+// maxManifestShardRecords (32768). Reads accept the format maximum regardless
+// of this value, so changing it does not make an existing directory
+// unreadable. | WithManifestShardRecords 设置每个 MANIFEST 分片的记录数，最高
+// maxManifestShardRecords（32768）。读取端按格式上限接受，因此修改该值不会让既有
+// 目录无法读取。
 func WithManifestShardRecords(n int) Option { return func(o *options) { o.manifestShardRecords = n } }
 
 // WithManifestCompactRatio sets the stale ratio that triggers shard compaction. | WithManifestCompactRatio 设置触发分片压缩的陈旧比例。
@@ -518,6 +524,23 @@ func WithDurableHighWater(enabled bool) Option {
 	return func(o *options) { o.durableHighWater = enabled }
 }
 
+// WithRollbackGuard installs an external monotonicity witness checked at Open
+// after local recovery and before any repair write. WithDurableHighWater covers
+// truncation and old-copy rollback while TAIL survives; a guard covers the case
+// where every file in the directory, including TAIL, is replaced by an older
+// consistent copy. The callback receives the recovered WAL ID and high-water
+// marks and should return a non-nil error when an external record (remote
+// backup manifest, audit log, consensus store) proves they moved backwards.
+// Any returned error is classified as ErrLSNRollback and fails the Open. |
+// WithRollbackGuard 安装外部单调性见证，在本地恢复之后、任何修复写入之前由 Open
+// 调用。WithDurableHighWater 覆盖 TAIL 仍幸存时的截断与旧副本回退；守卫覆盖目录内
+// 全部文件（包括 TAIL）都被替换为较旧一致副本的情况。回调收到恢复出的 WAL ID 与
+// 高水位；当外部记录（远端备份清单、审计日志、共识存储）证明其回退时应返回非 nil
+// 错误。任何错误都会被归类为 ErrLSNRollback 并使 Open 失败。
+func WithRollbackGuard(guard RollbackGuard) Option {
+	return func(o *options) { o.rollbackGuard = guard }
+}
+
 // WithAllowUnauthenticatedMetadata permits opening a non-empty WAL that has no
 // authenticated metadata witness while a metadata key is configured. It exists
 // only for a one-time upgrade of directories written before WithMetadataKey or
@@ -661,6 +684,11 @@ func (o *options) normalize() error {
 	}
 	if o.manifestShardRecords <= 0 {
 		o.manifestShardRecords = defaultManifestShardRecords
+	}
+	if o.manifestShardRecords > maxManifestShardRecords {
+		return errs.Detail(ErrInvalidOptions,
+			"ManifestShardRecords %[1]d exceeds format maximum %[2]d | ManifestShardRecords %[1]d 超过格式上限 %[2]d",
+			o.manifestShardRecords, maxManifestShardRecords)
 	}
 	if o.manifestCompactRatio < 0 || o.manifestCompactRatio > 1 {
 		return errs.Detail(ErrInvalidOptions, "ManifestCompactRatio must be in [0,1] | ManifestCompactRatio 必须在 [0,1] 内")

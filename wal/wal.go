@@ -531,6 +531,14 @@ func (w *WAL) metaSnapshot() metaState {
 	if w.hwmEnabled || w.opts.durableHighWater {
 		st.flags |= metaFlagDurableHWM
 	}
+	if w.metaMAC != nil && w.metaMAC.enabled {
+		// decodeMetaSlotWithMAC normalizes v3 slots by adding this flag. If the
+		// in-memory snapshot omits it, metaCurrent is always false and every
+		// clean Open/Close rewrites META and its anchor. | decodeMetaSlotWithMAC
+		// 会为 v3 槽补上该标志。若内存快照省略它，metaCurrent 恒为 false，每次干净的
+		// Open/Close 都会重写 META 与其锚点。
+		st.flags |= metaFlagAuthenticated
+	}
 	return st
 }
 
@@ -1235,9 +1243,11 @@ func (w *WAL) doClose() error {
 			firstErr = err
 		}
 	}
-	if w.metaMAC != nil {
-		w.metaMAC.close()
-	}
+	// The metadata key is zeroed by closeEngine, after the sidecar-upgrade
+	// barrier and after every read lease ends. Zeroing it here could race a
+	// concurrent Query that is signing or verifying a full sidecar. |
+	// 元数据密钥由 closeEngine 在侧车升级屏障之后、所有读租约结束后清零。在此清零会与
+	// 正在签名或校验完整侧车的并发 Query 竞争。
 	// Wait for any in-flight on-demand sidecar upgrade before releasing the
 	// directory lock. | 释放目录锁前等待所有按需侧车升级结束。
 	w.idxWriteMu.Lock()
@@ -1272,9 +1282,13 @@ func (w *WAL) closeEngine() {
 		if w.engine != nil {
 			_ = w.engine.Close()
 		}
-		// Derived key material is no longer needed once every Reader lease ends. | 所有 Reader 租约结束后不再需要派生密钥材料。
+		// Derived key material is no longer needed once every Reader lease ends. |
+		// 所有 Reader 租约结束后不再需要派生密钥材料。
 		if w.bound != nil {
 			w.bound.close()
+		}
+		if w.metaMAC != nil {
+			w.metaMAC.close()
 		}
 		// Release the directory lock only after the last read lease: a writer in
 		// another process must not rotate or unlink segments under a live reader. |

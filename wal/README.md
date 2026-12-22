@@ -186,6 +186,10 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   `WithBackupVerifyCacheTTL(d)` 可显式允许跨调用复用校验结果，以检测窗口换取
   更少目标 I/O；`Stats.BackupVerifyCRCReads` 与 `Stats.BackupVerifyCacheHits`
   暴露完整读取与复用次数。
+- 当源的 `nextLSN`/`commitSeq` 高于最后封段（NoSync 尾部丢失或已接受缺口）时，
+  `BACKUP.snap` 使用 v5–v8 tail 变体，保留源高水位并把尾区间写入 `Gaps`。恢复后的
+  META/TAIL 从该高水位继续，绝不复用已确认 LSN；旧读者对这些版本返回
+  `ErrUnsupported`，不会静默恢复到较低水位。没有尾缺口时仍写 v1–v4，保持兼容。
 - 备份待办使用按到期时间排序的堆与 O(1) 待办计数，封段与唤醒不再扫描全部条目。
 - 自动保留必须看到匹配当前 `Backup.Target()` 的有效 `.bak`；目标实现
   `BackupVerifier` 时还要通过 `Verify`（目标对象存在且大小/CRC/walID 匹配）才
@@ -244,6 +248,12 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 - 删除全部数据与元数据文件但保留 TAIL 时，Open 以 `ErrLSNRollback` 失败关闭，绝不
   从 LSN 1 重新开始；确实要回收旧空目录时必须显式传入
   `WithResetStaleHighWater(true)`。
+- `WithRollbackGuard(func(RollbackWitness) error)` 安装外部单调性见证：Open 在本地
+  恢复之后、任何修复写入之前收到 `{WALID, FirstLSN, NextLSN, CommitSeq,
+  DurableHighWater}`。回调可比对远端 `BACKUP.snap` 的 `NextLSN`、审计日志或共识
+  存储；返回错误时 Open 以 `ErrLSNRollback` 失败。它覆盖“包括 TAIL 在内的整目录
+  被替换为较旧一致副本”这一本地无法检测的场景。守卫只应拒绝**回退**；对异常**前进**
+  的水位，应同时校验 `NextLSN` 不超过已知日志尾部或启用元数据 MAC。
 - META 新增粘性 `DurableHWM` 标志：启用过的 WAL 即使后续 `Open` 省略该选项仍继续
   强制；旧 v0.3.13 读者看到新标志返回 `ErrUnsupported`，不会忽略 TAIL 后复用 LSN。
 - 没有 TAIL 的旧目录（升级路径）允许打开，通过 `ErrorHandler` 告警并在当前恢复
@@ -260,7 +270,7 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   `ydx/wal/metadata`）扩展后启用认证；`WithMetadataMAC(true)` 为加密 WAL 从每个
   主密钥经同一 HKDF 派生元数据密钥。密钥绝不持久化。
 - 认证对象：META 槽（v3）、恢复锚点（v2）、TAIL（存在密钥时）、`BACKUP.snap`
-  （v2/v4）与 `.idx` 侧车（v3）。标签为截断到 24 字节的 HMAC-SHA256：META 标签
+  （v2/v4/v6/v8）与 `.idx` 侧车（v3）。标签为截断到 24 字节的 HMAC-SHA256：META 标签
   放在原保留区 100..124，锚点、快照与侧车标签追加在 CRC 之后；**既有字段偏移与
   META 槽大小不变**。
 - 覆盖字段：`walID`、`firstLSN`、`nextLSN`、`commitSeq`、`gapFloor`、
@@ -270,6 +280,11 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   下一次写入时升级；旧 v0.3.13 读者看到 v3 META / v2 锚点或快照会得到
   `ErrUnsupported`，不会误读。v3 META 缺少密钥、标签错误，或已认证槽之上出现更新
   却未认证的槽，均以 `ErrAuth` 失败关闭，绝不回退到仅 CRC。
+- 边界：MANIFEST 记录与段头目前仍是 CRC-only，不属于上述 MAC 对象。启用元数据 MAC
+  时，恢复会拒绝未认证 MANIFEST 把 `firstLSN`/`commitSeq` 推进到已认证 META 之上，
+  并拒绝未认证 v1 锚点作为幸存见证后重签；但 MANIFEST 的完整认证需要后续格式版本。
+  `WithMetadataKey` 只认证元数据，不认证明文记录体；需要内容完整性时必须启用
+  `WithEncryption` 并配合 `WithMetadataMAC(true)`。
 - 提供密钥时，META 与锚点同时校验；锚点缺失不降低 META 的认证要求；删除全部已认证
   元数据副本会拒绝自动修复（`ErrAuth`）。**把全部 META 槽替换为自洽的仅 CRC v2
   槽同样失败关闭**，不会进入恢复删段或把伪造状态重签为 v3。需要一次性升级 MAC
@@ -317,6 +332,7 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 | `WithMetadataKey` | nil | 显式元数据认证密钥（≥16 字节）；提供即启用 MAC |
 | `WithMetadataMAC` | false | 加密 WAL 经 HKDF 派生元数据密钥并启用 MAC |
 | `WithDurableHighWater` | false | 独立双槽 `TAIL` 持久高水位，检测外部截断/旧副本回滚 |
+| `WithRollbackGuard` | nil | 外部单调性见证；检测包括 TAIL 在内的整目录回退 |
 | `WithAllowUnauthenticatedMetadata` | false | 仅用于一次性升级无 MAC 的旧目录；默认失败关闭 |
 | `WithResetStaleHighWater` | false | 允许回收带陈旧 TAIL 的空目录；默认 `ErrLSNRollback` |
 | `WithMaxSegmentReadBytes` | 0（≥1 GiB） | 读取/恢复单段大小上限，防超大稀疏文件扫描 |

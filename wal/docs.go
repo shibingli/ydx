@@ -170,7 +170,15 @@
 // enforcing it even if a later Open omits the option. Opening a legacy
 // directory without TAIL succeeds with a warning and establishes a baseline; a
 // TAIL deleted after META recorded the feature fails closed with ErrCorrupt. A
-// TAIL write failure poisons the WAL and is reported through ErrorHandler. |
+// TAIL write failure poisons the WAL and is reported through ErrorHandler.
+// WithRollbackGuard installs an external witness called at Open after local
+// recovery and before any repair write; it receives the recovered WAL ID,
+// firstLSN, nextLSN, commitSeq, and whether TAIL was enforced, and returning an
+// error fails Open with ErrLSNRollback. This is the supported way to detect a
+// rollback that replaced every file, including TAIL. |
+// WithRollbackGuard 安装外部见证：Open 在本地恢复之后、任何修复写入之前调用，收到
+// 恢复出的 WAL ID、firstLSN、nextLSN、commitSeq 与是否强制 TAIL；返回错误时 Open
+// 以 ErrLSNRollback 失败。这是检测“包括 TAIL 在内的全部文件被替换”的受支持方式。
 // WithDurableHighWater(true) 维护独立的双槽 TAIL 文件，记录持久 generation、WAL
 // ID、firstLSN、nextLSN 与 commitSeq。SyncAlways 路径上每个组提交在数据 fsync 后
 // 增加一次小型 fsync；显式 Sync、轮转、截断与 Close 同样更新 TAIL，且 SyncAlways
@@ -221,16 +229,21 @@
 // 以当前 ID 调用它即可完成重写并退役旧密钥。MAC 密钥绝不持久化。MAC 本身不提供
 // 单调性，应与 WithDurableHighWater(true) 搭配以检测旧但合法的 META/锚点代次重放。
 //
-// BackupNow writes a v2 (or v4 with durable high water) BACKUP.snap with a tag
-// when metadata MACs are enabled. DecodeBackupSet fails closed on such a
-// snapshot; DecodeBackupSetWithMetadataKey, RestoreDirWithMetadataKey, and
+// BackupNow writes a v2 (or v4 with durable high water, v6/v8 with a tail
+// high water) BACKUP.snap with a tag when metadata MACs are enabled. When the
+// source nextLSN/commitSeq is above
+// the last sealed segment, the tail variants v5-v8 preserve that high water and
+// record the tail gap, so a restore never reuses an acknowledged LSN.
+// DecodeBackupSet fails closed on such a snapshot;
+// DecodeBackupSetWithMetadataKey, RestoreDirWithMetadataKey, and
 // RestoreBackup with the same key options verify it. A caller that supplies a
 // key but presents a v1 CRC-only snapshot gets ErrAuth; unauthenticated legacy
 // restores must explicitly use DecodeBackupSet/RestoreDir without a key. The
 // v3/v4 snapshots carry the sticky durable-high-water marker, and restore writes
 // authenticated v3 META, v2 anchor, and TAIL directly. |
 // 启用元数据 MAC 时，BackupNow 写出带标签的 v2（启用持久高水位时为 v4）
-// BACKUP.snap。DecodeBackupSet 对此类快照失败关闭；DecodeBackupSetWithMetadataKey、
+// BACKUP.snap；当源 nextLSN/commitSeq 高于最后封段时，tail 变体 v5–v8 保留该高水位
+// 并记录尾部缺口，使恢复绝不复用已确认 LSN。DecodeBackupSet 对此类快照失败关闭；DecodeBackupSetWithMetadataKey、
 // RestoreDirWithMetadataKey 以及带相同密钥选项的 RestoreBackup 会校验它。提供密钥
 // 却收到 v1 仅 CRC 快照时返回 ErrAuth；未认证旧式恢复必须显式使用不带密钥的
 // DecodeBackupSet/RestoreDir。v3/v4 快照携带粘性持久高水位标记，恢复直接写出已认证

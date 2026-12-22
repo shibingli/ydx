@@ -284,6 +284,37 @@ type BackupGap struct {
 	End   uint64
 }
 
+// RollbackWitness carries the recovered WAL identity and high-water marks to an
+// external monotonicity witness. NextLSN is the first LSN that would be reused;
+// CommitSeq is the recovered commit watermark. | RollbackWitness 把恢复出的 WAL
+// 标识与高水位交给外部单调性见证。NextLSN 是下一个将被复用的 LSN；CommitSeq 是
+// 恢复出的提交水位。
+type RollbackWitness struct {
+	WALID     [16]byte
+	FirstLSN  uint64
+	NextLSN   uint64
+	CommitSeq uint64
+	// DurableHighWater reports whether the recovered directory carries the
+	// TAIL witness (configured or sticky in META). A guard can require it so an
+	// attacker cannot disable local rollback detection by deleting TAIL alone. |
+	// DurableHighWater 表示恢复出的目录带有 TAIL 见证（已配置或 META 粘性）。
+	// 守卫可要求该字段，使攻击者无法仅删除 TAIL 就关闭本地回滚检测。
+	DurableHighWater bool
+}
+
+// RollbackGuard verifies a recovered WAL against state kept outside the WAL
+// directory. A local TAIL detects truncation and a rolled-back directory only
+// while the TAIL itself survives; if an attacker replaces every file, including
+// TAIL, only an external witness (remote backup manifest, audit log, or
+// consensus store) can prove that the directory went backwards. The guard runs
+// synchronously at Open before any repair write, and a non-nil error makes Open
+// fail with ErrLSNRollback. It must not call back into the WAL. |
+// RollbackGuard 用 WAL 目录之外的状态校验恢复结果。本地 TAIL 只能在自身幸存时检测
+// 截断与目录回退；若攻击者替换包括 TAIL 在内的全部文件，只有外部见证（远端备份清单、
+// 审计日志或共识存储）能证明目录发生了回退。守卫在任何修复写入之前的 Open 期间同步
+// 运行，返回非 nil 错误会使 Open 以 ErrLSNRollback 失败。它不得回调 WAL。
+type RollbackGuard func(RollbackWitness) error
+
 // BackupSet is a consistent, restore-complete backup snapshot: the metadata
 // needed to rebuild META, MANIFEST, and the recovery anchor together with the
 // sealed segments that cover [FirstLSN, LastLSN]. | BackupSet 是一个一致、

@@ -101,12 +101,15 @@ func decodeHWMState(slot []byte, mac *metadataMAC) (hwmState, bool, bool, error)
 		return st, false, false, nil
 	}
 	version := binary.LittleEndian.Uint16(slot[8:])
+	// Verify CRC before interpreting the version so one corrupted version bit
+	// cannot discard an intact redundant slot. | 在解释版本前校验 CRC，使单个
+	// 版本位损坏不会丢弃完好的冗余槽。
+	if got, want := binary.LittleEndian.Uint32(slot[hwmCRCOffset:]), checksum(slot[:hwmCRCOffset]); got != want {
+		return st, false, false, nil
+	}
 	if version > hwmVersion {
 		return st, false, false, errs.Detail(ErrUnsupported, "durable high-water version %[1]d is newer than %[2]d | 持久高水位版本 %[1]d 高于 %[2]d",
 			version, hwmVersion)
-	}
-	if got, want := binary.LittleEndian.Uint32(slot[hwmCRCOffset:]), checksum(slot[:hwmCRCOffset]); got != want {
-		return st, false, false, nil
 	}
 	if version != hwmVersion || binary.LittleEndian.Uint32(slot[12:]) != hwmHeaderSize {
 		// CRC-valid but not this layout: a torn or reused slot, not a future one. |

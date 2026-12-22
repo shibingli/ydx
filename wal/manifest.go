@@ -19,6 +19,12 @@ const (
 	manifestVersion    = uint16(1)
 	manifestHeaderSize = uint32(120)
 	manifestCRCOffset  = 116
+	// maxManifestShardRecords bounds the write option and, independently of it,
+	// the read limit. A directory written with a larger shard count must remain
+	// readable after a deployment changes the option. | maxManifestShardRecords
+	// 限制写入选项，并独立于该选项限制读取上限。写入时使用更大分片数的目录，在部署
+	// 修改选项后必须仍可读取。
+	maxManifestShardRecords = 32768
 
 	manifestKindSegment    = byte(1)
 	manifestKindRetire     = byte(2)
@@ -714,14 +720,13 @@ func (m *manifest) closeCurrentLocked() error {
 // tampering and must not be read into memory. | shardLimit 按配置的记录数限制单个
 // manifest 分片。分片只包含定长头部，超过上限的文件属于损坏或篡改，绝不能读入内存。
 func (m *manifest) shardLimit() int64 {
-	records := int64(m.shardRecords)
-	if records < 1 {
-		records = 1
-	}
-	// Two extra records absorb a rotation that creates the next shard just after
-	// the threshold was checked. | 额外两条记录用于吸收在阈值检查后立即切换到下一
-	// 分片的边界情况。
-	return (records + 2) * int64(manifestHeaderSize)
+	// Use the format maximum, not the local write threshold: a directory written
+	// with a larger WithManifestShardRecords must stay readable after a config
+	// change. Two extra records absorb a rotation that creates the next shard
+	// just after the threshold was checked. | 使用格式上限而非本地写入阈值：用更大
+	// WithManifestShardRecords 写入的目录在配置变更后仍须可读。额外两条记录用于吸收
+	// 在阈值检查后立即切换到下一分片的边界情况。
+	return (maxManifestShardRecords + 2) * int64(manifestHeaderSize)
 }
 
 // staleRatio estimates the stale ratio of a closed shard. | staleRatio 估算已关闭 shard 的陈旧比例。

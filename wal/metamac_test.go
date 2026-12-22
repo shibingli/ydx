@@ -309,12 +309,16 @@ func TestMetadataMACEncryptedDerived(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
+	_, _, _, genBefore := topMetaSlot(t, dir)
 	w2, err := Open(dir, WithEncryption(ring), WithMetadataMAC(true))
 	if err != nil {
 		t.Fatalf("reopen with same ring: %v", err)
 	}
 	if err := w2.Close(); err != nil {
 		t.Fatal(err)
+	}
+	if _, _, _, genAfter := topMetaSlot(t, dir); genAfter != genBefore {
+		t.Fatalf("clean reopen rewrote META generation %d -> %d", genBefore, genAfter)
 	}
 	wrong, err := NewKeyRing(1, Key{ID: 1, Suite: SuiteAESGCM, Bytes: bytes.Repeat([]byte{2}, 32)})
 	if err != nil {
@@ -325,6 +329,45 @@ func TestMetadataMACEncryptedDerived(t *testing.T) {
 	}
 	if _, err := Open(dir, WithEncryption(ring)); !errors.Is(err, ErrAuth) {
 		t.Fatalf("missing WithMetadataMAC err = %v, want ErrAuth", err)
+	}
+}
+
+// TestMetadataMACRejectsUnauthenticatedAnchorInjection verifies that a v1
+// CRC-only anchor cannot be injected as the surviving witness in an
+// authenticated directory and then re-signed. | TestMetadataMACRejectsUnauthenticatedAnchorInjection
+// 验证已认证目录中不能注入仅 CRC 的 v1 锚点作为幸存见证后再签名。
+func TestMetadataMACRejectsUnauthenticatedAnchorInjection(t *testing.T) {
+	key := metadataTestKey(0x5A)
+	dir := t.TempDir()
+	w, err := Open(dir, WithMetadataKey(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Append(context.Background(), Record{Data: []byte("payload")}); err != nil {
+		t.Fatal(err)
+	}
+	walID := w.walID
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	forged := anchorState{
+		generation: 1, walID: walID, createdNano: 1, nextSeq: 1,
+		nextLSN: 1 << 40, firstLSN: 1,
+	}
+	if err := writeAnchorFile(anchorPath(dir), forged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(dir, metaFileName))
+	_ = os.Remove(filepath.Join(dir, metaMirrorName))
+	_ = os.RemoveAll(filepath.Join(dir, manifestDirName))
+	if _, err := Open(dir, WithMetadataKey(key)); !errors.Is(err, ErrAuth) {
+		t.Fatalf("Open with injected v1 anchor err = %v, want ErrAuth", err)
+	}
+	// Even the explicit legacy-upgrade option must not accept a forged high
+	// water that the recovered records cannot prove. | 即使显式允许旧式元数据，
+	// 也不得接受恢复记录无法证明的伪造高水位。
+	if _, err := Open(dir, WithMetadataKey(key), WithAllowUnauthenticatedMetadata(true)); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("explicit upgrade err = %v, want ErrCorrupt for unprovable high water", err)
 	}
 }
 

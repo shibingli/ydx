@@ -4,9 +4,9 @@ package wal
 
 import (
 	"os"
-	"syscall"
 
 	"github.com/shibingli/ydx/errs"
+	"golang.org/x/sys/unix"
 )
 
 // openMetadataRead opens a metadata file without following a symlink target
@@ -16,7 +16,7 @@ import (
 // （FIFO）或指向目录外的符号链接目标，并要求普通文件。O_NONBLOCK 让 FIFO 打开立即
 // 返回而不是等待写端。
 func openMetadataRead(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}

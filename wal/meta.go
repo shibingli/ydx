@@ -194,19 +194,17 @@ func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, erro
 	}
 	version := binary.LittleEndian.Uint16(slot[metaOffVersion:])
 	headerSize := binary.LittleEndian.Uint32(slot[metaOffHeaderSize:])
-	if version > metaVersionMAC {
-		// A CRC-valid future slot must never be reinterpreted or silently
-		// ignored. A torn version byte is expected to be zero or another low
-		// value, not a known future generation. | CRC 有效的未来槽绝不能被重新解释
-		// 或静默忽略；撕裂的版本字节应是零或其它低值，而不是已知的未来代次。
-		return metaState{}, false, errs.Detail(ErrUnsupported, "META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d",
-			version, metaVersionMAC)
-	}
-	// CRC before known-version interpretation: a torn write can persist the magic
-	// and a version byte while the rest of the slot is garbage. |
-	// 在解释已知版本前校验 CRC：撕裂写可能持久化 magic 与版本字节而槽的其余部分是垃圾。
+	// CRC before version interpretation: a single corrupted version bit must not
+	// invalidate an otherwise intact redundant slot. A valid CRC with a future
+	// version is a genuine forward-format slot; a bad CRC is a torn slot. |
+	// 在解释版本前校验 CRC：单个版本位损坏不得让本来完好的冗余槽失效。CRC 有效且
+	// 版本更高才是真正的向前格式槽；CRC 无效属于撕裂槽。
 	if got, want := binary.LittleEndian.Uint32(slot[metaCRCOffset:]), checksum(slot[:metaCRCOffset]); got != want {
 		return metaState{}, false, nil
+	}
+	if version > metaVersionMAC {
+		return metaState{}, false, errs.Detail(ErrUnsupported, "META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d",
+			version, metaVersionMAC)
 	}
 	if (version != metaVersion && version != metaVersionV1 && version != metaVersionMAC) || headerSize != metaHeaderSize {
 		// A CRC-valid slot with an unknown low version is still not a layout this

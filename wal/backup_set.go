@@ -27,11 +27,23 @@ const (
 	// 标记。版本提升让旧读者拒绝快照，而不是静默恢复一个失去回滚检测的 WAL。
 	backupSnapshotVersionHWM    = uint16(3)
 	backupSnapshotVersionHWMMAC = uint16(4)
-	backupSnapshotHeaderSize    = uint32(104)
-	backupSegmentEntrySize      = 80
-	backupGapEntrySize          = 16
-	backupSnapshotTrailer       = 4
-	backupSnapshotMACSize       = metadataMACSize
+	// The tail variants record NextLSN/CommitSeq above the last sealed segment.
+	// A NoSync tail loss or an accepted gap leaves the source high water beyond
+	// the captured segments; restoring only LastLSN+1 would reuse LSNs that were
+	// already acknowledged. Older readers reject these versions instead of
+	// silently restoring an older high water. | tail 变体记录高于最后封段的
+	// NextLSN/CommitSeq。NoSync 尾部丢失或已接受缺口会让源高水位超过已捕获分段；
+	// 只恢复到 LastLSN+1 会复用已确认的 LSN。旧读者拒绝这些版本，而不是静默恢复
+	// 较低的高水位。
+	backupSnapshotVersionTail       = uint16(5)
+	backupSnapshotVersionTailMAC    = uint16(6)
+	backupSnapshotVersionTailHWM    = uint16(7)
+	backupSnapshotVersionTailHWMMAC = uint16(8)
+	backupSnapshotHeaderSize        = uint32(104)
+	backupSegmentEntrySize          = 80
+	backupGapEntrySize              = 16
+	backupSnapshotTrailer           = 4
+	backupSnapshotMACSize           = metadataMACSize
 )
 
 // Backup snapshot header offsets. | 备份快照头字段偏移。
@@ -66,9 +78,12 @@ func validateBackupSet(set BackupSet) error {
 	if set.LastLSN == math.MaxUint64 {
 		return errs.Detail(ErrCorrupt, "backup set LastLSN is exhausted | 备份集 LastLSN 已耗尽")
 	}
-	if set.NextLSN != set.LastLSN+1 {
-		return errs.Detail(ErrCorrupt, "backup set NextLSN %[1]d is not LastLSN+1 (%[2]d) | 备份集 NextLSN %[1]d 不是 LastLSN+1（%[2]d）",
+	if set.NextLSN < set.LastLSN+1 {
+		return errs.Detail(ErrCorrupt, "backup set NextLSN %[1]d is below LastLSN+1 (%[2]d) | 备份集 NextLSN %[1]d 低于 LastLSN+1（%[2]d）",
 			set.NextLSN, set.LastLSN+1)
+	}
+	if set.NextLSN > math.MaxInt64 || set.NextSeq > math.MaxInt64 || set.CommitSeq > math.MaxInt64 {
+		return errs.Detail(ErrCorrupt, "backup set counters exceed the format limit | 备份集计数超过格式上限")
 	}
 	if set.NextSeq == 0 {
 		return errs.Detail(ErrCorrupt, "backup set NextSeq is zero | 备份集 NextSeq 为零")
@@ -95,7 +110,10 @@ func validateBackupSet(set BackupSet) error {
 	// 先校验排序且不重叠的缺口列表，使覆盖检查可以二分查找，而不是每个分段重扫全部缺口。
 	var prevEnd uint64
 	for i, g := range set.Gaps {
-		if g.Start == 0 || g.Start > g.End || g.Start < set.FirstLSN || g.End > set.LastLSN ||
+		// Gaps may extend beyond LastLSN up to NextLSN-1: that tail range is
+		// exactly the high water a restore must preserve. | 缺口可超过 LastLSN
+		// 直到 NextLSN-1：该尾部区间正是恢复必须保留的高水位。
+		if g.Start == 0 || g.Start > g.End || g.Start < set.FirstLSN || g.End >= set.NextLSN ||
 			(i > 0 && g.Start <= prevEnd) {
 			return errs.Detail(ErrCorrupt, "backup gap entry %[1]d is invalid | 备份缺口条目 %[1]d 非法", i)
 		}
@@ -168,6 +186,11 @@ func validateBackupSet(set BackupSet) error {
 				set.NextSeq, maxSeq)
 		}
 	}
+	if set.NextLSN > set.LastLSN+1 && !coversGap(set.LastLSN+1, set.NextLSN-1) {
+		return errs.Detail(ErrCorrupt,
+			"backup tail gap [%[1]d,%[2]d] is not recorded | 备份尾部缺口 [%[1]d,%[2]d] 未记录",
+			set.LastLSN+1, set.NextLSN-1)
+	}
 	return nil
 }
 
@@ -201,7 +224,18 @@ func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
 	mac := len(macKey) > 0
 	trailer := backupSnapshotTrailer
 	version := backupSnapshotVersion
+	tail := set.NextLSN > set.LastLSN+1
 	switch {
+	case tail && set.DurableHighWater && mac:
+		trailer += backupSnapshotMACSize
+		version = backupSnapshotVersionTailHWMMAC
+	case tail && set.DurableHighWater:
+		version = backupSnapshotVersionTailHWM
+	case tail && mac:
+		trailer += backupSnapshotMACSize
+		version = backupSnapshotVersionTailMAC
+	case tail:
+		version = backupSnapshotVersionTail
 	case set.DurableHighWater && mac:
 		trailer += backupSnapshotMACSize
 		version = backupSnapshotVersionHWMMAC
@@ -311,6 +345,16 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 	case backupSnapshotVersionHWM:
 		durableHWM = true
 	case backupSnapshotVersionHWMMAC:
+		durableHWM = true
+		authenticated = true
+		trailer += backupSnapshotMACSize
+	case backupSnapshotVersionTail:
+	case backupSnapshotVersionTailMAC:
+		authenticated = true
+		trailer += backupSnapshotMACSize
+	case backupSnapshotVersionTailHWM:
+		durableHWM = true
+	case backupSnapshotVersionTailHWMMAC:
 		durableHWM = true
 		authenticated = true
 		trailer += backupSnapshotMACSize
@@ -504,26 +548,42 @@ func (w *WAL) captureBackupSet() *BackupSet {
 	sort.Slice(set.Segments, func(i, j int) bool { return set.Segments[i].Seq < set.Segments[j].Seq })
 	if len(set.Segments) == 0 {
 		set.LastLSN = set.FirstLSN - 1
-		set.NextSeq = w.nextSeq
-		if set.NextSeq == 0 {
-			set.NextSeq = 1
-		}
+		set.NextSeq = maxU64(w.nextSeq, 1)
 	} else {
 		set.LastLSN = maxLast
+		// A rotated-but-empty active segment is not captured. Restoring nextSeq
+		// above maxSeq+1 would make recovery demand a segment that the backup
+		// never contained; the next restore append creates maxSeq+1 instead. |
+		// 已轮转但为空的活动段不会被捕获。把 nextSeq 恢复到 maxSeq+1 之上会让恢复
+		// 要求备份中不存在的分段；恢复后的下一次追加会创建 maxSeq+1。
 		set.NextSeq = maxSeq + 1
 	}
-	set.NextLSN = set.LastLSN + 1
+	// Preserve the source high water, not just the captured segment tail. A
+	// NoSync tail loss or an accepted gap can leave nextLSN/commitSeq above the
+	// last sealed record; restoring LastLSN+1 would reuse acknowledged LSNs. |
+	// 保留源高水位，而不只是已捕获分段的尾部。NoSync 尾部丢失或已接受缺口会让
+	// nextLSN/commitSeq 高于最后封段记录；恢复为 LastLSN+1 会复用已确认的 LSN。
+	set.NextLSN = maxU64(w.nextLSN, set.LastLSN+1)
+	set.CommitSeq = maxU64(set.CommitSeq, w.commitSeq)
+	gaps := newGapSet()
 	for _, iv := range w.gaps.snapshot() {
 		start, end := iv.Start, iv.End
 		if start < set.FirstLSN {
 			start = set.FirstLSN
 		}
-		if end > set.LastLSN {
-			end = set.LastLSN
+		if end >= set.NextLSN {
+			end = set.NextLSN - 1
 		}
 		if start <= end {
-			set.Gaps = append(set.Gaps, BackupGap{Start: start, End: end})
+			gaps.add(start, end)
 		}
+	}
+	if set.NextLSN > set.LastLSN+1 {
+		gaps.add(set.LastLSN+1, set.NextLSN-1)
+	}
+	set.Gaps = set.Gaps[:0]
+	for _, iv := range gaps.snapshot() {
+		set.Gaps = append(set.Gaps, BackupGap{Start: iv.Start, End: iv.End})
 	}
 	return set
 }

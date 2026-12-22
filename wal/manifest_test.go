@@ -6,6 +6,26 @@ import (
 	"testing"
 )
 
+// TestManifestReadLimitIndependentOfWriteConfig verifies that the read-side
+// shard bound is the format maximum, so changing WithManifestShardRecords does
+// not make an existing directory unreadable. | TestManifestReadLimitIndependentOfWriteConfig
+// 验证读取侧分片上限使用格式最大值，修改 WithManifestShardRecords 不会让既有目录
+// 无法读取。
+func TestManifestReadLimitIndependentOfWriteConfig(t *testing.T) {
+	for _, records := range []int{1024, 4096, 8192, 16384} {
+		m := &manifest{shardRecords: records}
+		want := int64(maxManifestShardRecords+2) * int64(manifestHeaderSize)
+		if got := m.shardLimit(); got != want {
+			t.Fatalf("shardRecords=%d limit=%d, want %d", records, got, want)
+		}
+	}
+	o := defaultOptions()
+	WithManifestShardRecords(maxManifestShardRecords + 1)(&o)
+	if err := o.normalize(); err == nil {
+		t.Fatal("oversized ManifestShardRecords accepted")
+	}
+}
+
 // TestManifestRejectsShardGap verifies that a missing shard index is treated as
 // corruption instead of reading around the hole and silently dropping the
 // records stored in it. | 验证缺失 shard 索引按损坏处理，而不是绕过缺口读取并

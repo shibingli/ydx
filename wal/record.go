@@ -131,6 +131,17 @@ func parseRecordHeader(h []byte) (recordHeader, error) {
 	rh.codec = h[recOffCodec]
 	rh.keyID = binary.LittleEndian.Uint32(h[recOffKeyID:])
 
+	// Bound the declared size before interpreting the cipher byte. A tail of
+	// repetitive garbage often carries 0xFFFFFFFF here; it must be classified as
+	// a torn tail rather than as an unknown future cipher. | 在解释 cipher 字节前
+	// 先约束声明大小。重复垃圾尾常在这里带 0xFFFFFFFF；必须归类为撕裂尾，而不是未知
+	// 的未来密码套件。
+	if rh.size < uint32(recordHeaderSize) {
+		return recordHeader{}, errs.Detail(ErrCorrupt, "record size %[1]d is below header size %[2]d | 记录大小 %[1]d 小于头长度 %[2]d", rh.size, recordHeaderSize)
+	}
+	if rh.size > formatHardLimit {
+		return recordHeader{}, errs.Detail(ErrTooLarge, "record size %[1]d exceeds the 1 GiB format limit | 记录大小 %[1]d 超过 1 GiB 格式上限", rh.size)
+	}
 	switch rh.cipher {
 	case cipherNone:
 		rh.headerLen = recordHeaderSize
@@ -149,9 +160,6 @@ func parseRecordHeader(h []byte) (recordHeader, error) {
 	if rh.size < uint32(rh.headerLen) {
 		return recordHeader{}, errs.Detail(ErrCorrupt, "record size %[1]d is below header size %[2]d | 记录大小 %[1]d 小于头长度 %[2]d", rh.size, rh.headerLen)
 	}
-	if rh.size > formatHardLimit {
-		return recordHeader{}, errs.Detail(ErrTooLarge, "record size %[1]d exceeds the 1 GiB format limit | 记录大小 %[1]d 超过 1 GiB 格式上限", rh.size)
-	}
 	if uint64(rh.keyLen)+uint64(rh.dataLen) > formatHardLimit {
 		return recordHeader{}, errs.Detail(ErrTooLarge, "keyLen+dataLen exceeds the 1 GiB format limit | keyLen+dataLen 超过 1 GiB 格式上限")
 	}
@@ -165,7 +173,11 @@ func validateRecordHeader(rh recordHeader) error {
 		return errs.Detail(ErrCorrupt, "compressed flag with codec 0 | 压缩标志对应 codec 0")
 	}
 	if rh.codec >= codecReservedLo && rh.codec <= codecReservedHi {
-		return errs.Detail(ErrCorrupt, "reserved codec %[1]d | 保留 codec %[1]d", rh.codec)
+		// A reserved codec is a forward-format marker, not damage. Reporting
+		// ErrUnsupported stops an older reader from truncating a durable record
+		// it does not understand. | 保留 codec 是向前格式标记而非损坏。返回
+		// ErrUnsupported 可阻止旧读者截断其不理解的持久记录。
+		return errs.Detail(ErrUnsupported, "reserved codec %[1]d | 保留 codec %[1]d", rh.codec)
 	}
 	if rh.flags&recordFlagCompressed == 0 && rh.codec != codecNone && rh.codec != codecTxnControl {
 		return errs.Detail(ErrCorrupt, "codec %[1]d without compressed flag | codec %[1]d 未置压缩标志", rh.codec)
