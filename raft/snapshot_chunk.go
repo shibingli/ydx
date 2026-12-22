@@ -979,7 +979,12 @@ func (n *Node) bufferIncomingChunk(inc *incomingSnapshot, offset uint64, data []
 		inc.pending[offset] = pendingSnapshotChunk{size: len(data)}
 		return true
 	}
-	if len(inc.pending) > 0 && inc.pendingBytes+len(data) > snapshotChunkPendingBytes {
+	if inc.pendingBytes+len(data) > snapshotChunkPendingBytes {
+		// The bound is strict even for the first buffered chunk: a leader that
+		// sends a chunk larger than the window budget out of order is asked to
+		// retry contiguously instead of growing receiver memory. | 该上限对首个
+		// 缓存分块同样严格：乱序发送超出窗口预算分块的领导者会被要求按连续偏移重试，
+		// 而不是让接收方增长内存。
 		return false
 	}
 	copied := append([]byte(nil), data...)
