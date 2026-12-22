@@ -58,14 +58,18 @@ func UnmarshalMessage(data []byte) (Message, error) {
 		return Message{}, d.err
 	}
 	if version != protocolVersion {
-		return Message{}, errs.Detail(ErrCorrupt, "wire version %d", version)
+		return Message{}, errs.Detail(ErrUnsupported, "wire version %d, want %d | 线格式版本 %d，期望 %d",
+			version, protocolVersion, version, protocolVersion)
 	}
 	typ := MessageType(d.byte())
 	if d.err != nil || typ < MsgHup || typ > maxMessageType {
 		if d.err != nil {
 			return Message{}, d.err
 		}
-		return Message{}, errs.Detail(ErrCorrupt, "message type %d", typ)
+		if typ > maxMessageType {
+			return Message{}, errs.Detail(ErrUnsupported, "message type %d | 消息类型 %d", typ, typ)
+		}
+		return Message{}, errs.Detail(ErrCorrupt, "message type %d | 消息类型 %d", typ, typ)
 	}
 	flags := d.byte()
 	if d.err != nil {
@@ -250,7 +254,10 @@ func decodeConfChange(data []byte) (ConfChange, error) {
 		if d.err != nil {
 			return ConfChange{}, d.err
 		}
-		return ConfChange{}, errs.Detail(ErrCorrupt, "change type %d", typ)
+		if typ > ConfChangeUpdateNode {
+			return ConfChange{}, errs.Detail(ErrUnsupported, "change type %d | 变更类型 %d", typ, typ)
+		}
+		return ConfChange{}, errs.Detail(ErrCorrupt, "change type %d | 变更类型 %d", typ, typ)
 	}
 	cc := ConfChange{Type: typ, NodeID: NodeID(d.uvarint())}
 	cc.Addr = d.string(maxAddressBytes)
@@ -422,6 +429,10 @@ func (d *decoder) entries() []Entry {
 			return nil
 		}
 		if term == 0 || index == 0 || typ > EntryBootstrap {
+			if typ > EntryBootstrap && term != 0 && index != 0 {
+				d.fail(errs.Detail(ErrUnsupported, "entry type=%d index=%d term=%d | 日志项类型 %d", typ, index, term, typ))
+				return nil
+			}
 			d.fail(errs.Detail(ErrCorrupt, "bad entry index=%d term=%d type=%d", index, term, typ))
 			return nil
 		}

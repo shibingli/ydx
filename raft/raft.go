@@ -100,14 +100,20 @@ type Node struct {
 	preVoteExpandTick uint64
 	pendingReadLimit  int
 
-	id             NodeID
-	group          GroupID
-	termAtomic     atomic.Uint64
-	leaderAtomic   atomic.Uint64
-	commitAtomic   atomic.Uint64
-	applied        atomic.Uint64
-	lastSnapshot   atomic.Uint64
-	remoteReadSeq  atomic.Uint64
+	id            NodeID
+	group         GroupID
+	termAtomic    atomic.Uint64
+	leaderAtomic  atomic.Uint64
+	commitAtomic  atomic.Uint64
+	applied       atomic.Uint64
+	lastSnapshot  atomic.Uint64
+	remoteReadSeq atomic.Uint64
+	// leaseDeadline publishes the current leader lease to client goroutines.
+	// It is nil unless a quorum round has confirmed the latest heartbeat after
+	// the current term committed and no leadership transfer is active. |
+	// leaseDeadline 向客户端协程发布当前领导租约。只有当前任期已提交且没有进行中的
+	// 领导权转移时，法定人数轮次确认最新心跳后才会非 nil。
+	leaseDeadline  atomic.Pointer[time.Time]
 	remoteEpoch    uint64
 	term           uint64
 	vote           NodeID
@@ -149,6 +155,8 @@ type Node struct {
 	leaveIndex          uint64
 	removalIndex        uint64
 	readSeq             uint64
+	readPos             uint64
+	readAckScratch      []uint64
 	tickCount           uint64
 	termStartIndex      uint64
 	appliedTerm         uint64
@@ -219,9 +227,14 @@ type proposal struct {
 	data   []byte
 }
 
-// readRequest asks for a linearizable read index. | readRequest 请求线性一致读索引。
+// readRequest asks for a linearizable read index. The position is assigned when
+// the read enters the leader's event loop; a heartbeat acknowledgement can only
+// satisfy reads whose position it has actually confirmed. |
+// readRequest 请求线性一致读索引。位置在读取进入领导者事件循环时分配；心跳确认只能
+// 满足它真正确认过的位置的读请求。
 type readRequest struct {
 	done chan readResult
+	pos  uint64
 }
 
 // readResult is the outcome of ReadIndex. | readResult 是 ReadIndex 的结果。
@@ -344,6 +357,16 @@ func New(cfg Config) (*Node, error) {
 	// 不可用的多节点传输；否则失败的 New 会留下一个全新的单投票成员引导状态。
 	if cfg.Transport == nil && !cfg.RDMA && len(cfg.Peers) > 1 {
 		return nil, errs.Detail(ErrInvalidConfig, "Transport is required for a multi-node cluster")
+	}
+	if limiter, ok := cfg.Transport.(interface{ FrameLimit() int64 }); ok {
+		if limit := limiter.FrameLimit(); limit > 0 && int64(cfg.MaxBatchBytes) > limit {
+			// One AppendEntries batch larger than a frame can never be encoded;
+			// the leader would retry the same oversized batch forever. | 单批
+			// AppendEntries 超过帧上限时永远无法编码，领导者会永久重试同一超大批次。
+			return nil, errs.Detail(ErrInvalidConfig,
+				"MaxBatchBytes %d exceeds transport frame limit %d | MaxBatchBytes %d 超过传输帧上限 %d",
+				cfg.MaxBatchBytes, limit, cfg.MaxBatchBytes, limit)
+		}
 	}
 	// Build the RDMA transport before Load/recover. Invalid RDMA options must not
 	// leave a freshly bootstrapped log behind. | 在 Load/recover 前构建 RDMA 传输。

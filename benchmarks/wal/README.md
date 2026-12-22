@@ -10,7 +10,7 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
 
 | 实现 | 版本 | 说明 |
 |---|---|---|
-| ydx/wal | v0.2.0 | 本仓库实现；默认 `SyncAlways`，每批一次 fsync |
+| ydx/wal | v0.3.12 | 本仓库实现；默认 `SyncAlways`，每批一次 fsync |
 | `github.com/tidwall/wal` | v1.2.1 | 单文件追加 + 内存段缓存（默认 `SegmentCacheSize=2`） |
 | `github.com/rosedblabs/wal` | v1.3.8 | 分段追加 + 位置句柄式读取 |
 
@@ -28,6 +28,39 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
 - `QueryKeyIndex` / `QueryKeyLinear`：预填 10000 条、每条不同 Key；前者开启
   `WithKeyIndex` 走索引，后者关闭索引走线性扫描。
 - 全部场景 `b.ReportAllocs()`；读写均使用真实文件，不开内存模拟。
+
+## 2026-12-21 Linux 32 核复测（本地源码）
+
+环境：AMD Ryzen AI MAX+ 395（32 逻辑核）、Linux、Go 1.27.5、NVMe、`GOMAXPROCS=32`。
+通过仓库外 `go.work` 直接使用本地 `wal` 源码；每个场景 `-count=5`、固定次数，取
+中位数。
+
+| 场景 | ydx/wal | tidwall/wal | rosedblabs/wal | 说明 |
+|---|---:|---:|---:|---|
+| Append（256 B，显式 Sync） | 1.46 µs | 0.59 µs | 0.49 µs | ydx 0 alloc；后两者 `Sync` 在本平台近似异步/无实际落盘成本，耐久语义不等价 |
+| AppendBatch512（同步） | **74.5 µs（1.76 GB/s）** | 161.5 µs（0.81 GB/s） | 46.0 µs（2.86 GB/s） | ydx **0 allocs**、35 KB/op；tidwall 29 allocs、1.25 MB/op；rosedb 513 allocs |
+| AppendBatch512（NoSync） | 75.1 µs | — | — | 0 allocs |
+| AppendBatch512（NoSync+写缓冲） | 77.2 µs | — | — | 1 alloc；大批次已由引擎暂存合并，写缓冲不再带来收益 |
+| ReadRandom（10000 条） | **686 ns** | — | 919 ns | ydx 1 alloc；rosedb 3 allocs |
+| QueryKey（封段索引） | **860 ns** | — | — | 11 allocs |
+| QueryKey（活动段索引） | **1.61 µs** | — | — | 6 allocs；修复前该路径退化为逐段扫描（约 3.4 ms） |
+| QueryKeyLinear | 1.355 ms | — | — | 与扫描同量级，符合线性回退预期 |
+| Scan10000 | **1.32 ms** | — | 6.90 ms | ydx 11 allocs；rosedb 30075 allocs |
+| Open1000 | 30.3 µs | — | 5.2 µs | ydx 做完整元数据/锚点校验；rosedb 只读自身元数据 |
+
+本轮改动带来的关键变化：
+
+- Linux 多分片批次（≥64 个 part 且 ≤256 KiB）先合并为一次 `pwrite`：`AppendBatch512`
+  从 92–98 µs 降到 71–80 µs，分配从 12 allocs/69 KB 降到 **0 allocs/34 KB**。
+- 活动段 Key 索引直接服务精确查询；修复前 v0.3.12 的活动段查询会退化为逐记录扫描
+  （10000 条约 3.4 ms），现在为 1.4–1.7 µs。
+- 恢复与索引重建改为 256 KiB 缓冲顺序扫描，不再每条记录两次位置读；recovery/I/O
+  错误严格分类，绝不会因瞬时读失败截断已 fsync 数据。
+
+> **耐久性口径**：tidwall 默认 `SyncWrites=false`；rosedb 的 `Sync` 在本机实测接近
+> 零成本。即使基准显式调用其 `Sync`，也无法证明它们与 ydx 默认 `SyncAlways` 一样
+> 在每批返回前完成设备级同步。上表的写吞吐只用于同量级参考；ydx 的数字包含真实
+> `fdatasync`，并保持 0 alloc。
 
 ## 关键结果（2026-11-07 第五轮加固后，i9-10980HK + Windows 11 + Go 1.27.3）
 
@@ -129,7 +162,7 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
 
 ## 运行方式
 
-本模块是运行门禁：`go.mod` 锁定已发布的 `github.com/shibingli/ydx/wal v0.3.2`，
+本模块是运行门禁：`go.mod` 锁定已发布的 `github.com/shibingli/ydx/wal v0.3.12`，
 **不得提交本地 `replace`**。直接运行：
 
 ```bash

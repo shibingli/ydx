@@ -141,6 +141,31 @@ func BenchmarkYdxFileStorageSnapshotRead(b *testing.B) {
 					_ = read.Close()
 					b.Fatalf("snapshot = %+v, want index 1", rec.Snapshot)
 				}
+				// Read and verify the payload inside the timed loop; loading only
+				// metadata would report open throughput, not snapshot read
+				// throughput. | 在计时循环内读取并校验负载；只加载元数据会把“打开
+				// 吞吐”误报成快照读取吞吐。
+				var payload io.ReadCloser
+				if opener, ok := any(rec.Snapshot).(interface {
+					OpenPayload() (io.ReadCloser, error)
+				}); ok {
+					payload, err = opener.OpenPayload()
+				} else if rec.Snapshot.Data != nil {
+					payload = io.NopCloser(bytes.NewReader(rec.Snapshot.Data))
+				} else {
+					err = io.ErrUnexpectedEOF
+				}
+				if err != nil {
+					_ = read.Close()
+					b.Fatal(err)
+				}
+				n, copyErr := io.Copy(io.Discard, payload)
+				closeErr := payload.Close()
+				if copyErr != nil || closeErr != nil || n != int64(size) {
+					_ = read.Close()
+					b.Fatalf("snapshot payload = %d bytes (errors %v/%v), want %d",
+						n, copyErr, closeErr, size)
+				}
 				if err := read.Close(); err != nil {
 					b.Fatal(err)
 				}

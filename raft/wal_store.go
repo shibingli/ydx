@@ -357,8 +357,9 @@ func mapWALOpenError(err error) error {
 		return errs.Wrap(err, ErrInvalidConfig)
 	case errors.Is(err, wal.ErrAuth):
 		return errs.WrapDetail(err, ErrCorrupt, "WAL authentication failed | WAL 认证失败")
-	case errors.Is(err, wal.ErrCorrupt), errors.Is(err, wal.ErrMissingSegment),
-		errors.Is(err, wal.ErrUnsupported):
+	case errors.Is(err, wal.ErrUnsupported):
+		return errs.Wrap(err, ErrUnsupported)
+	case errors.Is(err, wal.ErrCorrupt), errors.Is(err, wal.ErrMissingSegment):
 		return errs.Wrap(err, ErrCorrupt)
 	default:
 		return errs.Wrap(err, ErrStorage)
@@ -382,8 +383,9 @@ func mapWALReadError(err error) error {
 		return errs.Wrap(err, ErrInvalidConfig)
 	case errors.Is(err, wal.ErrAuth):
 		return errs.WrapDetail(err, ErrCorrupt, "WAL authentication failed | WAL 认证失败")
-	case errors.Is(err, wal.ErrCorrupt), errors.Is(err, wal.ErrMissingSegment),
-		errors.Is(err, wal.ErrUnsupported):
+	case errors.Is(err, wal.ErrUnsupported):
+		return errs.Wrap(err, ErrUnsupported)
+	case errors.Is(err, wal.ErrCorrupt), errors.Is(err, wal.ErrMissingSegment):
 		return errs.Wrap(err, ErrCorrupt)
 	default:
 		return errs.Wrap(err, ErrStorage)

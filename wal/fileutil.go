@@ -8,6 +8,61 @@ import (
 	"github.com/shibingli/ydx/errs"
 )
 
+// readFileLimited reads a small metadata file after checking its size, so a
+// corrupt or malicious oversized file cannot force a multi-gigabyte allocation
+// before the format check. Open errors are returned unchanged for os.IsNotExist;
+// an oversized file reports ErrCorrupt. | readFileLimited 先检查大小再读取小型
+// 元数据文件，损坏或恶意超大文件无法在格式校验前触发数 GB 分配。打开错误原样返回
+// 以支持 os.IsNotExist；超大文件返回 ErrCorrupt。
+func readFileLimited(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > max {
+		return nil, errs.Detail(ErrCorrupt, "%s is %d bytes, limit %d | %s 为 %d 字节，超过上限 %d",
+			path, info.Size(), max, path, info.Size(), max)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, errs.Detail(ErrCorrupt, "%s exceeds %d bytes | %s 超过 %d 字节", path, max, path, max)
+	}
+	return data, nil
+}
+
+// sameDirectory reports whether two paths name the same existing directory.
+// It uses filesystem identity rather than string comparison so case-insensitive
+// filesystems, symlinks and junctions cannot disguise one directory as two.
+// A path that does not exist yet is not the same directory. |
+// sameDirectory 报告两个路径是否指向同一个已存在目录。它使用文件系统身份而不是
+// 字符串比较，因此大小写不敏感文件系统、符号链接与 junction 都无法把一个目录
+// 伪装成两个；尚不存在的路径不算同一目录。
+func sameDirectory(a, b string) (bool, error) {
+	ai, err := os.Stat(a)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, errs.WrapDetail(err, ErrStorage, "stat %s | 检查 %s 失败", a, a)
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, errs.WrapDetail(err, ErrStorage, "stat %s | 检查 %s 失败", b, b)
+	}
+	return os.SameFile(ai, bi), nil
+}
+
 // writeFileAtomic writes data to a temporary sibling, synchronizes it, renames
 // it over path, and synchronizes the directory. | writeFileAtomic 把数据写入同目录
 // 临时文件，同步后 rename 覆盖目标，再同步目录。

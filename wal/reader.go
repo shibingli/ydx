@@ -68,8 +68,16 @@ type Reader struct {
 	w    *WAL
 	cond *sync.Cond
 
-	seg     *segment
-	file    *os.File
+	seg  *segment
+	file *os.File
+	// aux is a private handle for positional reads triggered while decoding a
+	// record. On Windows a positional ReadFile with an OVERLAPPED offset also
+	// advances the handle's file cursor; sharing the buffered reader's handle
+	// would corrupt its next refill. It is opened lazily only for dedup
+	// references. | aux 是解码记录时位置读的私有句柄。Windows 上带 OVERLAPPED
+	// 偏移的 ReadFile 会同时推进句柄游标；与缓冲读共享句柄会破坏下一次填充。它仅在
+	// 遇到去重引用时按需打开。
+	aux     *os.File
 	br      *bufio.Reader
 	done    chan struct{}
 	buf     []byte
@@ -77,6 +85,7 @@ type Reader struct {
 	pinned  []*segment
 	from    uint64
 	to      uint64
+	auxSeg  uint64
 	// firstLSN is the snapshot FirstLSN captured at NewReader. Pinned readers
 	// use it instead of the live value so a concurrent Truncate cannot hide
 	// records that were present when the reader was created. | firstLSN 是
@@ -288,7 +297,15 @@ func (r *Reader) NextContext(ctx context.Context) (Record, error) {
 		if r.hasTo && hdr.lsn > r.to {
 			return Record{}, io.EOF
 		}
-		rec, nscratch, err := r.w.resolveRecordView(r.seg, r.file, r.off, hdr, payload, r.scratch, &r.header)
+		posFile := r.file
+		if hdr.flags&recordFlagDedupRef != 0 {
+			pf, err := r.positionalFile(r.seg)
+			if err != nil {
+				return Record{}, err
+			}
+			posFile = pf
+		}
+		rec, nscratch, err := r.w.resolveRecordView(r.seg, posFile, r.off, hdr, payload, r.scratch, &r.header)
 		r.scratch = nscratch
 		if err != nil {
 			return Record{}, err
@@ -296,6 +313,33 @@ func (r *Reader) NextContext(ctx context.Context) (Record, error) {
 		r.lastReturned = rec.LSN
 		return rec, nil
 	}
+}
+
+// positionalFile returns a private handle for positional reads so they cannot
+// disturb the buffered sequential stream's file cursor. It is opened lazily and
+// reused until the Reader switches segments. | positionalFile 返回位置读专用句柄，
+// 避免干扰顺序缓冲流的文件游标；按需打开并在分段切换前复用。
+func (r *Reader) positionalFile(seg *segment) (*os.File, error) {
+	if r.aux != nil && r.auxSeg == seg.seq {
+		return r.aux, nil
+	}
+	if r.aux != nil {
+		_ = r.aux.Close()
+		r.aux, r.auxSeg = nil, 0
+	}
+	f, err := os.Open(seg.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errs.Detail(ErrMissingSegment, "segment %[1]d is missing | 分段 %[1]d 缺失", seg.seq)
+		}
+		return nil, errs.WrapDetail(err, ErrStorage, "open segment %s | 打开分段 %s 失败", seg.path, seg.path)
+	}
+	if err := validateSegmentIdentity(seg, f); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	r.aux, r.auxSeg = f, seg.seq
+	return f, nil
 }
 
 // errNoMoreData is an internal sentinel. | errNoMoreData 是内部哨兵。
@@ -432,12 +476,16 @@ func (r *Reader) advanceSegment(ctx context.Context) (bool, error) {
 		next.release(r.w)
 		return false, errs.WrapDetail(err, ErrStorage, "seek segment %s | 定位分段 %s 失败", next.path, next.path)
 	}
-	oldSeg, oldFile := r.seg, r.file
+	oldSeg, oldFile, oldAux := r.seg, r.file, r.aux
 	r.seg, r.file, r.off = next, f, off
+	r.aux, r.auxSeg = nil, 0
 	r.resetBuffered(f)
 	r.segEnd = r.segmentSize()
 	if oldFile != nil {
 		_ = oldFile.Close()
+	}
+	if oldAux != nil {
+		_ = oldAux.Close()
 	}
 	if oldSeg != nil {
 		oldSeg.release(r.w)
@@ -541,11 +589,16 @@ func (r *Reader) Close() error {
 			r.cond.Wait()
 		}
 		file := r.file
+		aux := r.aux
 		seg := r.seg
 		r.file, r.br, r.seg = nil, nil, nil
+		r.aux, r.auxSeg = nil, 0
 		r.stateMu.Unlock()
 		if file != nil {
 			_ = file.Close()
+		}
+		if aux != nil {
+			_ = aux.Close()
 		}
 		if seg != nil {
 			seg.release(r.w)
@@ -662,15 +715,19 @@ func (w *WAL) ensureDense(ctx context.Context, seg *segment) {
 	}
 	offsets := make([]uint64, 0, int(count))
 	var hdr [recordHeaderSize]byte
+	// A dense rebuild only needs each record's size; a buffered stream skips
+	// payloads instead of issuing one positional read per record. | 稠密索引重建
+	// 只需要每条记录的长度；缓冲流跳过负载，而不是每条记录一次位置读。
+	br := bufio.NewReaderSize(io.NewSectionReader(segmentReaderAt{w: w, f: f}, int64(segmentHeaderSize), size-int64(segmentHeaderSize)), 256<<10)
 	for off := int64(segmentHeaderSize); off < size; {
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		if err := w.readAtFull(f, hdr[:], off); err != nil {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			break
 		}
 		rh, err := parseRecordHeader(hdr[:])
-		if err != nil || off+int64(rh.size) > size {
+		if err != nil || rh.size < recordHeaderSize || off+int64(rh.size) > size {
 			break
 		}
 		if rh.flags&recordFlagCommitMark == 0 && rh.codec != codecTxnControl {
@@ -678,6 +735,9 @@ func (w *WAL) ensureDense(ctx context.Context, seg *segment) {
 			if len(offsets) >= maxDenseRecords {
 				break
 			}
+		}
+		if _, err := br.Discard(int(rh.size) - recordHeaderSize); err != nil {
+			break
 		}
 		off += int64(rh.size)
 	}

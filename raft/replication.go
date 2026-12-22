@@ -489,7 +489,7 @@ func (n *Node) heartbeatRound() {
 	if !started {
 		var context []byte
 		if n.readRound != nil {
-			context = encodeRoundContext(n.readRound.id)
+			context = encodeRoundContext(n.readRound.id, n.readRound.sentPos)
 		}
 		// Commit is capped by each follower's match. A follower may have a
 		// divergent uncommitted suffix beyond match; sending the leader's full

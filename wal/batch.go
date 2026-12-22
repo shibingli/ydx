@@ -662,20 +662,42 @@ plansLoop:
 		}
 		w.occ.apply(plan.txnSeq, plan.req.txn.writeKeys)
 	}
+	var recCount, byteCount, refCount, savedCount, compCount, compIn, compOut uint64
 	for _, p := range userItems {
-		w.counters.records.Add(1)
-		w.counters.bytes.Add(uint64(len(p.key) + len(p.data)))
+		recCount++
+		byteCount += uint64(len(p.key) + len(p.data))
 		if p.isRef {
-			w.counters.dedupRefs.Add(1)
+			refCount++
 			if len(p.data) > dedupRefBlockSize {
-				w.counters.dedupSaved.Add(uint64(len(p.data) - dedupRefBlockSize))
+				savedCount += uint64(len(p.data) - dedupRefBlockSize)
 			}
 		}
 		if p.compressed {
-			w.counters.compressed.Add(1)
-			w.counters.compressedIn.Add(uint64(len(p.key) + len(p.data)))
-			w.counters.compressedOut.Add(uint64(plainPayloadLen(recordHeader{size: uint32(p.size), headerLen: p.headerLen, cipher: p.header[recOffCipher]})))
+			compCount++
+			compIn += uint64(len(p.key) + len(p.data))
+			compOut += uint64(plainPayloadLen(recordHeader{size: uint32(p.size), headerLen: p.headerLen, cipher: p.header[recOffCipher]}))
 		}
+	}
+	// Accumulate per batch and publish once; four atomic RMWs per record are
+	// measurable on the single writer goroutine at multi-million records/s. |
+	// 按批累加后一次发布；在数百万记录/秒时，每条记录四次原子 RMW 在单写协程上
+	// 可测量到明显开销。
+	if recCount > 0 {
+		w.counters.records.Add(recCount)
+	}
+	if byteCount > 0 {
+		w.counters.bytes.Add(byteCount)
+	}
+	if refCount > 0 {
+		w.counters.dedupRefs.Add(refCount)
+	}
+	if savedCount > 0 {
+		w.counters.dedupSaved.Add(savedCount)
+	}
+	if compCount > 0 {
+		w.counters.compressed.Add(compCount)
+		w.counters.compressedIn.Add(compIn)
+		w.counters.compressedOut.Add(compOut)
 	}
 	w.counters.groupBatches.Add(1)
 	w.counters.groupRecords.Add(uint64(len(userItems)))
@@ -860,13 +882,44 @@ func (w *WAL) prepareUserRecord(p *preparedRecord, active *segment, off int64, r
 		}
 		p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], payload, 2
 	} else {
-		if len(rec.Key)+len(rec.Data) >= w.crcCombineMin() {
-			p.segmentCRC = fillRecordCRCParts3(p.header[:headerLen], rec.Key, rec.Data)
-			p.crcReady = true
-		} else {
-			fillRecordCRCParts3Direct(p.header[:headerLen], rec.Key, rec.Data)
+		// Omit empty Key or Data parts entirely. A missing part would otherwise
+		// cost an extra iovec on writev platforms and force compactParts to
+		// rebuild the slice on every batch. | 直接省略空的 Key 或 Data 分片；
+		// 否则在 writev 平台会多一个 iovec，并让 compactParts 每批重建切片。
+		switch {
+		case len(rec.Key) == 0 && len(rec.Data) == 0:
+			if len(rec.Key)+len(rec.Data) >= w.crcCombineMin() {
+				p.segmentCRC = fillRecordCRCParts(p.header[:headerLen], nil)
+				p.crcReady = true
+			} else {
+				fillRecordCRCPartsDirect(p.header[:headerLen], nil)
+			}
+			p.parts[0], p.nparts = p.header[:headerLen], 1
+		case len(rec.Key) == 0:
+			if len(rec.Data) >= w.crcCombineMin() {
+				p.segmentCRC = fillRecordCRCParts(p.header[:headerLen], rec.Data)
+				p.crcReady = true
+			} else {
+				fillRecordCRCPartsDirect(p.header[:headerLen], rec.Data)
+			}
+			p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], rec.Data, 2
+		case len(rec.Data) == 0:
+			if len(rec.Key) >= w.crcCombineMin() {
+				p.segmentCRC = fillRecordCRCParts(p.header[:headerLen], rec.Key)
+				p.crcReady = true
+			} else {
+				fillRecordCRCPartsDirect(p.header[:headerLen], rec.Key)
+			}
+			p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], rec.Key, 2
+		default:
+			if len(rec.Key)+len(rec.Data) >= w.crcCombineMin() {
+				p.segmentCRC = fillRecordCRCParts3(p.header[:headerLen], rec.Key, rec.Data)
+				p.crcReady = true
+			} else {
+				fillRecordCRCParts3Direct(p.header[:headerLen], rec.Key, rec.Data)
+			}
+			p.parts[0], p.parts[1], p.parts[2], p.nparts = p.header[:headerLen], rec.Key, rec.Data, 3
 		}
-		p.parts[0], p.parts[1], p.parts[2], p.nparts = p.header[:headerLen], rec.Key, rec.Data, 3
 	}
 	return p, nil
 }

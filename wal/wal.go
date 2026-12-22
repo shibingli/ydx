@@ -234,14 +234,12 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		b.setCacheTTL(o.backupVerifyCacheTTL)
 	}
 	// A backup target equal to the WAL directory is not a backup: retention
-	// would delete the only copy and verify against the live segment. | 备份目标等于
-	// WAL 目录时不构成备份：保留策略会删除唯一副本，并向活动分段自校验。
-	if b, ok := o.backup.(*dirBackup); ok {
-		if abs, err := filepath.Abs(dir); err == nil && filepath.Clean(abs) == filepath.Clean(b.dir) {
-			return nil, errs.Detail(ErrInvalidOptions,
-				"backup directory must differ from the WAL directory | 备份目录不得与 WAL 目录相同")
-		}
-	}
+	// would delete the only copy and verify against the live segment. Create the
+	// WAL directory first, then compare the two paths with filesystem identity so
+	// case variants, symlinks and junctions cannot bypass the guard. |
+	// 备份目标等于 WAL 目录时不构成备份：保留策略会删除唯一副本，并向活动分段
+	// 自校验。先创建 WAL 目录，再用文件系统身份比较两个路径，大小写变体、符号
+	// 链接与 junction 都无法绕过该守卫。
 	if !o.readOnly {
 		if err := ensureDir(dir, o.dirMode); err != nil {
 			return nil, err
@@ -251,6 +249,16 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 			err = errs.Detail(ErrInvalidOptions, "%s is not a directory | %s 不是目录", dir, dir)
 		}
 		return nil, errs.WrapDetail(err, ErrStorage, "stat directory %s | 检查目录 %s 失败", dir, dir)
+	}
+	if b, ok := o.backup.(*dirBackup); ok {
+		same, err := sameDirectory(dir, b.dir)
+		if err != nil {
+			return nil, err
+		}
+		if same {
+			return nil, errs.Detail(ErrInvalidOptions,
+				"backup directory must differ from the WAL directory | 备份目录不得与 WAL 目录相同")
+		}
 	}
 	lock, err := acquireDirLock(filepath.Join(dir, lockFileName), o.readOnly, o.noLock)
 	if err != nil {
@@ -316,9 +324,22 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		anchorMissing := false
 		if !w.anchorPersisted {
 			if w.meta != nil && w.meta.hasState && w.meta.state.flags&metaFlagAnchor != 0 {
-				w.anchorPersisted = true
+				// A flag or file existence alone does not prove the anchor is
+				// readable; a torn or zeroed file would silently disable the
+				// redundancy that heals a lost META or MANIFEST. | 仅凭标志或文件
+				// 存在不能证明锚点可读；撕裂或全零文件会静默失去在 META 或 MANIFEST
+				// 丢失时自愈的冗余。
+				if anchorFileValid(w.dir) {
+					w.anchorPersisted = true
+				} else {
+					anchorMissing = true
+				}
 			} else if _, statErr := os.Stat(anchorPath(w.dir)); statErr == nil {
-				w.anchorPersisted = true
+				if anchorFileValid(w.dir) {
+					w.anchorPersisted = true
+				} else {
+					anchorMissing = true
+				}
 			} else if os.IsNotExist(statErr) {
 				anchorMissing = true
 			}
@@ -590,6 +611,19 @@ func (w *WAL) EngineInfo() EngineInfo {
 	return info
 }
 
+// checkContext rejects an already-canceled context before a request enters the
+// writer queue. Cancellation after admission remains best-effort: admitting a
+// request that can no longer be canceled would let a canceled Append still
+// consume an LSN and return success. | checkContext 在请求进入写队列前拒绝已取消
+// 的上下文。入队后的取消仍是尽力而为：接受一个已无法取消的请求会让已取消的
+// Append 仍然消耗 LSN 并返回成功。
+func checkContext(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
 // Append writes one record and returns its LSN. It returns after the record
 // reaches the configured durability policy: durable before returning with the
 // default SyncAlways, while SyncInterval and SyncNever return once the writer
@@ -600,6 +634,9 @@ func (w *WAL) EngineInfo() EngineInfo {
 func (w *WAL) Append(ctx context.Context, rec Record) (uint64, error) {
 	if w.opts.readOnly {
 		return 0, ErrReadOnly
+	}
+	if err := checkContext(ctx); err != nil {
+		return 0, err
 	}
 	if err := w.validateUserRecord(rec, false); err != nil {
 		return 0, err
@@ -683,6 +720,9 @@ func (w *WAL) AppendBatch(ctx context.Context, recs []Record) (uint64, error) {
 	if w.opts.readOnly {
 		return 0, ErrReadOnly
 	}
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
 	if len(recs) == 0 {
 		// An empty batch still observes the WAL lifecycle; returning success on a
 		// closed or poisoned WAL would hide a terminal state. | 空批次仍须反映 WAL
@@ -695,9 +735,19 @@ func (w *WAL) AppendBatch(ctx context.Context, recs []Record) (uint64, error) {
 		}
 		return w.LastLSN(), nil
 	}
+	if len(recs) > w.opts.appendBatchMaxRecords {
+		return 0, errs.Detail(ErrTooLarge, "AppendBatch has %[1]d records, limit %[2]d | AppendBatch 记录数 %[1]d 超过上限 %[2]d",
+			len(recs), w.opts.appendBatchMaxRecords)
+	}
+	var batchBytes int64
 	for _, rec := range recs {
 		if err := w.validateUserRecord(rec, false); err != nil {
 			return 0, err
+		}
+		batchBytes += int64(len(rec.Key)) + int64(len(rec.Data))
+		if batchBytes > w.opts.appendBatchMaxBytes {
+			return 0, errs.Detail(ErrTooLarge, "AppendBatch payload exceeds %[1]d bytes | AppendBatch 负载超过 %[1]d 字节",
+				w.opts.appendBatchMaxBytes)
 		}
 	}
 	// The caller's slice is borrowed only for the duration of this call; the
@@ -731,6 +781,9 @@ func (w *WAL) AppendBatch(ctx context.Context, recs []Record) (uint64, error) {
 func (w *WAL) AppendOnce(ctx context.Context, dedupKey []byte, rec Record) (uint64, bool, error) {
 	if w.opts.readOnly {
 		return 0, false, ErrReadOnly
+	}
+	if err := checkContext(ctx); err != nil {
+		return 0, false, err
 	}
 	if !w.opts.idempotencyEnabled {
 		return 0, false, errs.Detail(ErrInvalidOptions, "AppendOnce requires WithIdempotency | AppendOnce 需要 WithIdempotency")

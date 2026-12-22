@@ -16,8 +16,8 @@ github.com/shibingli/ydx/guomi v0.1.7 h1:oMJECMWt7SxS11HWCixVrUe4Vu0dyGxQfxq69Px
 github.com/shibingli/ydx/guomi v0.1.7/go.mod h1:oJlu5GAY6LtNQXJ/fXDtyswCAD300L7O7t/wcAXrJGw=
 github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WLqz8By8=
 github.com/shibingli/ydx/sysinfo v0.1.8/go.mod h1:C7Kf+u1Gn82t6+x2CGUOw94qTcxdiruQb0viOdBKas4=
-github.com/shibingli/ydx/wal v0.3.10 h1:0zmRz3fLqO/OTi8NlD/EaU80ebYrcq/DzS5hC0SRdKw=
-github.com/shibingli/ydx/wal v0.3.10/go.mod h1:O2KYW5yQ/0JZAM3E6R+ourhqH6Al9TuGMxAwM/kyUr0=
+github.com/shibingli/ydx/wal v0.3.12 h1:R9Jt9zueWismdLJbhtMabxdnaih79aSgMk/WLsZQWUo=
+github.com/shibingli/ydx/wal v0.3.12/go.mod h1:avSM+E3kJZ9dETs7AcFJb8qgIU1yf5tgDhq7aZn1arc=
 github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=
 github.com/stretchr/testify v1.9.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
 github.com/tidwall/gjson v1.10.2 h1:APbLGOM0rrEkd8WBw9C24nllro4ajFuJu0Sc9hRz8Bo=

@@ -105,10 +105,18 @@ func (q *proposalQueue) popBatch(n int) []*proposal {
 		if n > len(sh.items) {
 			n = len(sh.items)
 		}
-		out := sh.items[:n]
-		sh.items = sh.items[n:]
-		if len(sh.items) == 0 {
-			sh.items = nil
+		// Copy the batch so the stripe can keep its capacity. Returning a
+		// sub-slice would force the empty path to drop the backing array,
+		// reallocating a fresh stripe on the next burst and costing roughly one
+		// allocation per proposal. | 复制批次，使分片保留容量。返回子切片会迫使
+		// 空分片丢弃底层数组，下一次突发重新分配，约等于每提案一次分配。
+		out := append([]*proposal(nil), sh.items[:n]...)
+		remaining := copy(sh.items, sh.items[n:])
+		for i := remaining; i < len(sh.items); i++ {
+			sh.items[i] = nil
+		}
+		sh.items = sh.items[:remaining]
+		if remaining == 0 {
 			q.ready.And(^(uint64(1) << idx))
 		}
 		sh.mu.Unlock()

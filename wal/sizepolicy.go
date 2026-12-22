@@ -59,10 +59,10 @@ const (
 	minCRCCombineBytes      = 4 << 10
 	maxCRCCombineBytes      = 1 << 20
 	minStagingJoinBytes     = 8 << 10
-	maxStagingJoinBytes     = 256 << 10
+	maxStagingJoinBytes     = 4 << 20
 	minAdaptiveWriteBuffer  = 64 << 10
 	maxAdaptiveWriteBuffer  = 4 << 20
-	defaultStagingJoinBytes = 64 << 10
+	defaultStagingJoinBytes = 1 << 20
 	defaultAdaptiveBuffer   = 256 << 10
 	defaultCRCCombineBytes  = 64 << 10
 	// defaultWriteLatencyNs is the initial per-write cost used until the

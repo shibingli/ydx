@@ -50,6 +50,12 @@ func BenchmarkTidwallAppend(b *testing.B) {
 		if err := l.Write(uint64(i+1), benchPayload); err != nil {
 			b.Fatal(err)
 		}
+		// ydx defaults to SyncAlways; an explicit Sync keeps the comparison
+		// durable for all three implementations. | ydx 默认 SyncAlways；显式 Sync
+		// 使三种实现都按持久语义比较。
+		if err := l.Sync(); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
@@ -64,6 +70,11 @@ func BenchmarkRosedbAppend(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, err := w.Write(benchPayload); err != nil {
+			b.Fatal(err)
+		}
+		// Match ydx's default SyncAlways durability. | 与 ydx 默认 SyncAlways
+		// 持久性对齐。
+		if err := w.Sync(); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -113,6 +124,37 @@ func BenchmarkYdxAppendBatch512NoSync(b *testing.B) {
 	}
 }
 
+// BenchmarkYdxAppendBatch512NoSyncWriteBuf measures the same NoSync path with
+// the userspace write buffer enabled. Without it, every batch pays at least one
+// positional write; the README's NoSync number came from this configuration. |
+// BenchmarkYdxAppendBatch512NoSyncWriteBuf 测量开启用户态写缓冲的同一 NoSync
+// 路径。未开启时每批至少一次位置写；README 的 NoSync 数字来自该配置。
+func BenchmarkYdxAppendBatch512NoSyncWriteBuf(b *testing.B) {
+	dir := b.TempDir()
+	w, err := ydxwal.Open(dir,
+		ydxwal.WithSegmentMaxBytes(1<<30),
+		ydxwal.WithCheckpointBytes(1<<30),
+		ydxwal.WithSyncPolicy(ydxwal.SyncNever()),
+		ydxwal.WithWriteBuffer(-1))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	batch := make([]ydxwal.Record, 512)
+	for i := range batch {
+		batch[i] = ydxwal.Record{Data: benchPayload}
+	}
+	b.SetBytes(int64(len(benchPayload) * len(batch)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := w.AppendBatch(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkTidwallWriteBatch512(b *testing.B) {
 	dir := b.TempDir()
 	l, err := tidwal.Open(dir, &tidwal.Options{SegmentSize: 1 << 30})
@@ -131,6 +173,10 @@ func BenchmarkTidwallWriteBatch512(b *testing.B) {
 			index++
 		}
 		if err := l.WriteBatch(&batch); err != nil {
+			b.Fatal(err)
+		}
+		// Match ydx's per-batch durability. | 与 ydx 每批持久化对齐。
+		if err := l.Sync(); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -311,9 +357,29 @@ func prefilledYdxKeyed(b *testing.B, count int, keyIndex bool) *ydxwal.WAL {
 	return w
 }
 
+func BenchmarkYdxQueryKeyIndexActive(b *testing.B) {
+	w := prefilledYdxKeyed(b, 10000, true)
+	defer w.Close()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		count, err := w.Query(ctx, ydxwal.Query{Key: []byte("k05000")}, nil)
+		if err != nil || count != 1 {
+			b.Fatalf("count=%d err=%v", count, err)
+		}
+	}
+}
+
 func BenchmarkYdxQueryKeyIndex(b *testing.B) {
 	w := prefilledYdxKeyed(b, 10000, true)
 	defer w.Close()
+	// Seal the segment so the query exercises the on-disk Key index instead of
+	// the active-segment in-memory index. | 封段，使查询走磁盘 Key 索引而不是
+	// 活动段内存索引。
+	if err := w.Rotate(); err != nil {
+		b.Fatal(err)
+	}
 	ctx := context.Background()
 	b.ReportAllocs()
 	b.ResetTimer()

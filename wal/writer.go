@@ -267,8 +267,14 @@ func (w *WAL) finishWriter() {
 			w.setWriterErr(err)
 		}
 		if w.active != nil {
-			if err := w.engine.Sync(w.active.f); err != nil {
-				w.setWriterErr(err)
+			// A failed rotation can leave the active segment with its writer
+			// already closed; syncing a nil handle reports EBADF/EINVAL and would
+			// mask the real poison error. | 轮转失败可能让活动段的写句柄已关闭；
+			// 同步 nil 句柄会返回 EBADF/EINVAL 并掩盖真正的 poison 错误。
+			if w.active.f != nil {
+				if err := w.engine.Sync(w.active.f); err != nil {
+					w.setWriterErr(err)
+				}
 			}
 			w.active.closeWriter()
 			w.active = nil
@@ -332,6 +338,13 @@ func (w *WAL) flushPendingSync() error {
 		return err
 	}
 	if !w.pendingSync {
+		return nil
+	}
+	if w.active.f == nil {
+		// The segment was already sealed by a failed rotation; there is no live
+		// handle left to sync. Reporting EBADF/EINVAL here would hide the failure
+		// that actually poisoned the WAL. | 分段已被失败的轮转封存，没有可同步的
+		// 活句柄；此处报告 EBADF/EINVAL 会掩盖真正 poison WAL 的错误。
 		return nil
 	}
 	if err := w.engine.Sync(w.active.f); err != nil {

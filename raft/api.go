@@ -105,6 +105,16 @@ func (n *Node) ReadIndex(ctx context.Context) (uint64, error) {
 	if n.State() != StateLeader {
 		return n.forwardReadIndex(ctx)
 	}
+	// A valid leader lease proves that no other leader can be elected before it
+	// expires, so the committed index at this instant is already linearizable
+	// with the call. Serving it directly keeps the hot read path off the event
+	// loop; the lease is published only after a quorum round and is cleared on
+	// step-down or transfer start. | 有效领导租约证明到期前不会选出其它领导者，
+	// 因此此刻的已提交索引与调用线性一致。直接返回使热读路径离开事件循环；租约只在
+	// 法定人数轮次后发布，并在降级或转移开始时清除。
+	if index, ok := n.leaseReadFast(); ok {
+		return index, nil
+	}
 	req := &readRequest{done: make(chan readResult, 1)}
 	select {
 	case n.readCh <- req:

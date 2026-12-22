@@ -314,7 +314,8 @@ func (d *manifestData) apply(r manifestRecord, dir string) error {
 		s.idxCRC = r.idxCRC
 		s.commitSeq = r.commitSeq
 		s.createdNano = r.createdNano
-		s.syncedSeal = r.kind == manifestKindCheckpoint || r.flags&manifestFlagDataSynced != 0
+		s.syncedSeal = r.kind == manifestKindSegment && r.flags&manifestFlagDataSynced != 0
+		s.prefixSynced = r.kind == manifestKindCheckpoint && r.flags&manifestFlagDataSynced != 0
 		s.metaMu.Unlock()
 		if r.kind == manifestKindSegment {
 			s.setState(segmentSealed)

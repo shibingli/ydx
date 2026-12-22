@@ -31,7 +31,19 @@ func (e *defaultEngine) initPlatform() {
 func (e *defaultEngine) WriteAt(f *os.File, parts [][]byte, off int64, syncData bool) error {
 	total, _ := totalParts(parts)
 	if total > 0 {
-		if limit := e.stagingJoinMax.Load(); limit > 0 && len(parts) > 1 && total <= limit {
+		limit := e.stagingJoinMax.Load()
+		join := limit > 0 && len(parts) > 1 && total <= limit
+		// A batch of many small records has one part per field, so the per-part
+		// WriteFile calls dominate by orders of magnitude. Join those up to the
+		// ceiling even when the learned window is smaller; a handful of large
+		// records (few parts) keeps the direct path to avoid a full copy. |
+		// 多条小记录会为每个字段产生一个分片，逐 part 的 WriteFile 调用代价高几个
+		// 数量级。这类批次即使超过学习窗口也在上限内合并；少量大记录（分片少）仍走
+		// 直接路径，避免整批复制。
+		if !join && len(parts) >= 64 && total <= maxStagingJoinBytes {
+			join = true
+		}
+		if join {
 			buf := buffpool.Get(int(total))
 			buf = buf[:total]
 			pos := 0

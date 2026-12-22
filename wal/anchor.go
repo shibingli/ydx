@@ -2,6 +2,7 @@ package wal
 
 import (
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -438,19 +439,33 @@ type anchorStore struct {
 	has   bool
 }
 
+// anchorFileValid reports whether the anchor file exists and contains at least
+// one decodable slot. A clean open that only infers presence from META or stat
+// uses this to avoid advertising an anchor that is actually torn or zeroed. |
+// anchorFileValid 报告锚点文件是否存在且至少有一个可解码槽。仅凭 META 或 stat
+// 推断存在性的干净打开用它避免声明一个实际撕裂或全零的锚点。
+func anchorFileValid(dir string) bool {
+	st, err := openAnchorStore(anchorPath(dir), 0)
+	return err == nil && st.has
+}
+
 // openAnchorStore reads both anchor slots. A missing file is an empty store. |
 // openAnchorStore 读取两个锚点槽；文件缺失时返回空存储。
 func openAnchorStore(path string, mode os.FileMode) (*anchorStore, error) {
 	s := &anchorStore{path: path, mode: mode, slot: -1}
-	data, err := os.ReadFile(path)
+	data, err := readFileLimited(path, int64(anchorFileSize))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return s, nil
 		}
+		if errors.Is(err, ErrCorrupt) {
+			// The anchor is a redundant copy; an oversized or structurally
+			// unusable file is rebuilt from META/MANIFEST instead of blocking Open. |
+			// 锚点是冗余副本；超大或结构不可用的文件会从 META/MANIFEST 重建，而不是
+			// 阻塞 Open。
+			return s, nil
+		}
 		return nil, errs.WrapDetail(err, ErrStorage, "read recovery anchor | 读取恢复锚点失败")
-	}
-	if len(data) > anchorFileSize {
-		data = data[:anchorFileSize]
 	}
 	for slot := 0; slot < 2; slot++ {
 		off := slot * anchorSlotMaxSize

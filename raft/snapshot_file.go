@@ -368,7 +368,7 @@ func readSnapshotFile(path string, cipher *dataCipher, retain bool) (*Snapshot, 
 	case snapshotVersionLegacySHA, snapshotVersionLegacyCRC, snapshotVersion,
 		snapshotVersionEncryptedLegacy, snapshotVersionEncrypted:
 	default:
-		return nil, errs.Detail(ErrCorrupt, "snapshot version %d", version)
+		return nil, errs.Detail(ErrUnsupported, "snapshot version %d", version)
 	}
 	encrypted := version == snapshotVersionEncryptedLegacy || version == snapshotVersionEncrypted
 	if !encrypted && cipher != nil && cipher.encrypts(EncryptSnapshots) && !cipher.allowPlaintextFiles {

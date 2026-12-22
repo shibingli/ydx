@@ -39,8 +39,8 @@ func decodeHardStateFile(data []byte) (HardState, error) {
 		return HardState{}, errs.Detail(ErrCorrupt, "bad hard state magic | 硬状态魔数错误")
 	}
 	if data[8] != hardStateVersion {
-		return HardState{}, errs.Detail(ErrCorrupt,
-			"hard state version %d | 硬状态版本 %d", data[8], data[8])
+		return HardState{}, errs.Detail(ErrUnsupported,
+			"hard state version %d, want %d | 硬状态版本 %d，期望 %d", data[8], hardStateVersion, data[8], hardStateVersion)
 	}
 	if crc32.Checksum(data[:33], castagnoli) != binary.LittleEndian.Uint32(data[33:37]) {
 		return HardState{}, errs.Detail(ErrCorrupt, "hard state CRC mismatch | 硬状态 CRC 不匹配")

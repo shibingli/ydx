@@ -147,7 +147,11 @@ func compactParts(parts [][]byte) [][]byte {
 	if !hasEmpty {
 		return parts
 	}
-	out := make([][]byte, 0, len(parts))
+	// Compact in place: the caller owns parts and only reads it afterwards, so
+	// no new slice (and no per-batch allocation on writev platforms) is needed. |
+	// 原地压缩：调用方拥有 parts 且之后只读，因此无需新切片，也不会在 writev
+	// 平台产生每批分配。
+	out := parts[:0]
 	for _, p := range parts {
 		if len(p) > 0 {
 			out = append(out, p)

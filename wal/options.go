@@ -10,11 +10,18 @@ import (
 
 // Default configuration values. | 默认配置值。
 const (
-	defaultSegmentMaxBytes                   = int64(64 << 20)
-	defaultMaxRecordBytes                    = 16 << 20
-	defaultQueueSize                         = 4096
-	defaultMaxBatchRecords                   = 512
-	defaultMaxBatchBytes                     = 4 << 20
+	defaultSegmentMaxBytes = int64(64 << 20)
+	defaultMaxRecordBytes  = 16 << 20
+	defaultQueueSize       = 4096
+	defaultMaxBatchRecords = 512
+	defaultMaxBatchBytes   = 4 << 20
+	// A single AppendBatch request buffers its own arena before the writer can
+	// group it. Bound that request independently of the grouping limits so a
+	// caller handing over a network-sized batch cannot allocate unbounded memory. |
+	// 单个 AppendBatch 请求在写入方分组前就分配自己的 arena。用独立于分组上限的
+	// 请求上限约束它，避免调用方直接传入网络级大批次导致无界内存分配。
+	defaultAppendBatchMaxRecords             = 1 << 20
+	defaultAppendBatchMaxBytes               = int64(64 << 20)
 	defaultMaxWritevParts                    = 512
 	defaultIndexIntervalBytes                = 32 << 10
 	defaultIndexRecordsPerEntry              = 64
@@ -70,6 +77,8 @@ type options struct {
 	queueSize              int
 	maxBatchRecords        int
 	maxBatchBytes          int
+	appendBatchMaxRecords  int
+	appendBatchMaxBytes    int64
 	maxWritevParts         int
 	writeBufferBytes       int
 	sizePolicy             SizePolicy
@@ -129,6 +138,8 @@ func defaultOptions() options {
 		queueSize:              defaultQueueSize,
 		maxBatchRecords:        defaultMaxBatchRecords,
 		maxBatchBytes:          defaultMaxBatchBytes,
+		appendBatchMaxRecords:  defaultAppendBatchMaxRecords,
+		appendBatchMaxBytes:    defaultAppendBatchMaxBytes,
 		maxWritevParts:         defaultMaxWritevParts,
 		indexIntervalBytes:     defaultIndexIntervalBytes,
 		checkpointBytes:        defaultCheckpointBytes,
@@ -189,6 +200,20 @@ func WithMaxBatchRecords(n int) Option { return func(o *options) { o.maxBatchRec
 
 // WithMaxBatchBytes sets the group-commit byte limit. | WithMaxBatchBytes 设置组提交的字节数上限。
 func WithMaxBatchBytes(n int) Option { return func(o *options) { o.maxBatchBytes = n } }
+
+// WithAppendBatchLimit bounds one AppendBatch request by record count and by
+// the sum of Key+Data bytes. It is a memory-safety guard, separate from the
+// group-commit limits, and defaults to 1,048,576 records / 64 MiB. A request
+// above the limit fails with ErrTooLarge before any arena is allocated. |
+// WithAppendBatchLimit 按记录数与 Key+Data 字节总数限制单次 AppendBatch 请求。
+// 它是独立于组提交上限的内存安全守卫，默认 1,048,576 条 / 64 MiB；超过上限的请求
+// 在分配任何 arena 前返回 ErrTooLarge。
+func WithAppendBatchLimit(maxRecords int, maxBytes int64) Option {
+	return func(o *options) {
+		o.appendBatchMaxRecords = maxRecords
+		o.appendBatchMaxBytes = maxBytes
+	}
+}
 
 // WithMaxWritevParts sets the maximum iovec parts per write call. | WithMaxWritevParts 设置单次写入的 iovec 分片上限。
 func WithMaxWritevParts(n int) Option { return func(o *options) { o.maxWritevParts = n } }
@@ -499,6 +524,12 @@ func (o *options) normalize() error {
 	}
 	if o.maxBatchBytes <= 0 {
 		o.maxBatchBytes = defaultMaxBatchBytes
+	}
+	if o.appendBatchMaxRecords <= 0 {
+		o.appendBatchMaxRecords = defaultAppendBatchMaxRecords
+	}
+	if o.appendBatchMaxBytes <= 0 {
+		o.appendBatchMaxBytes = defaultAppendBatchMaxBytes
 	}
 	if o.maxWritevParts <= 0 {
 		o.maxWritevParts = defaultMaxWritevParts

@@ -137,6 +137,9 @@ func (w *WAL) Begin(ctx context.Context, opts ...TxnOption) (*Tx, error) {
 	if w.isClosed() {
 		return nil, ErrClosed
 	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
 	to := txnOptions{isolation: w.opts.defaultIsolation}
 	for _, fn := range opts {
 		if fn != nil {
@@ -146,7 +149,6 @@ func (w *WAL) Begin(ctx context.Context, opts ...TxnOption) (*Tx, error) {
 	if to.isolation > IsolationSerializable {
 		return nil, errs.Detail(ErrInvalidOptions, "unknown isolation level %[1]d | 未知隔离级别 %[1]d", to.isolation)
 	}
-	_ = ctx
 	tx := &Tx{
 		w:         w,
 		isolation: to.isolation,

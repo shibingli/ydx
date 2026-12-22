@@ -383,6 +383,7 @@ func (n *Node) becomeLeader() {
 	n.removalIndex = 0
 	n.pendingRemoval = nil
 	n.leaseUntil = time.Time{}
+	n.publishLease()
 	n.readRound = nil
 	n.progress = make(map[NodeID]*progress, len(n.conf.voters)+len(n.conf.learners)+len(n.conf.votersOut)+len(n.conf.learnersOut))
 	last := n.log.lastIndex
@@ -474,6 +475,7 @@ func (n *Node) becomeFollower(term uint64, leader NodeID, persist bool) uint64 {
 	n.pendingRemoval = nil
 	n.removalIndex = 0
 	n.leaseUntil = time.Time{}
+	n.publishLease()
 	n.remoteReads.failAll(ErrLeadershipLost)
 	n.termStartIndex = 0
 	var seq uint64
@@ -643,7 +645,10 @@ func (n *Node) handleCampaignRequest(req *campaignRequest) {
 	}
 	n.campaignWaiters = append(n.campaignWaiters, req.done)
 	if n.state != StateCandidate && n.state != StatePreCandidate {
-		n.campaign(false)
+		// A forced campaign must still honor pre-vote when it is enabled:
+		// skipping it can depose a healthy leader whose lease is still valid. |
+		// 强制竞选在启用预投票时仍须遵守预投票：跳过它可能罢免租约仍有效的健康领导者。
+		n.campaign(!n.cfg.DisablePreVote)
 	}
 }
 

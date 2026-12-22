@@ -59,6 +59,7 @@ func (n *Node) run() {
 		worked = n.drainTick() || worked
 		worked = n.drainElectionTimer() || worked
 		worked = n.drainLocalRequests() || worked
+		n.advanceReadRound()
 		n.flushOutbound()
 		if worked {
 			continue
@@ -107,6 +108,7 @@ func (n *Node) run() {
 		case reply := <-n.statusCh:
 			reply <- n.buildStatus()
 		}
+		n.advanceReadRound()
 		n.flushOutbound()
 	}
 }
@@ -191,11 +193,17 @@ func (n *Node) drainElectionTimer() bool {
 // 很少，因此每轮各轮询一次。
 func (n *Node) drainLocalRequests() bool {
 	worked := false
-	select {
-	case r := <-n.readCh:
-		n.handleRead(r)
-		worked = true
-	default:
+	// Drain a bounded burst of reads so one heartbeat broadcast covers all of
+	// them instead of one broadcast per read. | 有界排空一批读，使一次心跳广播覆盖
+	// 全部读，而不是每读广播一次。
+	for i := 0; i < fastDrainBatch; i++ {
+		select {
+		case r := <-n.readCh:
+			n.handleRead(r)
+			worked = true
+		default:
+			i = fastDrainBatch
+		}
 	}
 	select {
 	case req := <-n.campaignCh:

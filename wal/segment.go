@@ -13,10 +13,15 @@ import (
 
 // Segment format constants. | 分段格式常量。
 const (
-	segmentMagic      = "YDXWAL01"
-	segmentVersion    = uint16(1)
-	segmentHeaderSize = uint32(64)
-	segmentCRCOffset  = 60
+	segmentMagic = "YDXWAL01"
+	// legacySegmentMagic is the pre-YDXWAL01 raft WAL segment marker. It exists
+	// only so upgrades fail with a clear migration error instead of "corrupt". |
+	// legacySegmentMagic 是 YDXWAL01 之前的 raft WAL 分段标记；仅用于升级时给出
+	// 明确的迁移错误，而不是误报“损坏”。
+	legacySegmentMagic = "YDRWAL01"
+	segmentVersion     = uint16(1)
+	segmentHeaderSize  = uint32(64)
+	segmentCRCOffset   = 60
 )
 
 // Segment header offsets. | 分段头字段偏移。
@@ -77,6 +82,10 @@ func decodeSegmentHeader(p []byte) (segmentHeader, error) {
 		return segmentHeader{}, errs.Detail(ErrCorrupt, "segment header has %[1]d bytes | 分段头仅 %[1]d 字节", len(p))
 	}
 	if string(p[segOffMagic:segOffMagic+8]) != segmentMagic {
+		if string(p[segOffMagic:segOffMagic+8]) == legacySegmentMagic {
+			return segmentHeader{}, errs.Detail(ErrUnsupported,
+				"legacy YDRWAL01 segment format is not readable; export with the old version and import into a new directory | 旧 YDRWAL01 分段格式不可读取；请用旧版本导出后导入新目录")
+		}
 		return segmentHeader{}, errs.Detail(ErrCorrupt, "bad segment magic | 分段 magic 非法")
 	}
 	version := binary.LittleEndian.Uint16(p[segOffVersion:])
@@ -155,6 +164,12 @@ type segment struct {
 	// syncedSeal 记录该分段字节在写封段元数据前已同步的持久证据；NoSync 恢复会
 	// 重新扫描缺少该证据的封段，而不是信任元数据。
 	syncedSeal bool
+	// prefixSynced records durable proof that the checkpoint prefix up to size
+	// was synchronized. It is weaker than syncedSeal: bytes after the prefix may
+	// still be unsynced and must be rescanned. | prefixSynced 记录检查点前缀
+	// （截至 size）已同步的持久证据。它弱于 syncedSeal：前缀之后的字节可能仍未同步，
+	// 必须重新扫描。
+	prefixSynced bool
 	// missSidecar negatively caches an absent or unusable sidecar so random reads
 	// do not repeat open/stat/decode on every access. It is cleared whenever a
 	// sidecar is written for the segment. | missSidecar 负缓存缺失或不可用的侧车，
@@ -384,7 +399,7 @@ func (s *segment) cloneSummary() *segment {
 		size: s.size, minTime: s.minTime, maxTime: s.maxTime, crc: s.crc,
 		idxCRC: s.idxCRC, commitSeq: s.commitSeq, createdNano: s.createdNano, walID: s.walID,
 		missing: s.missing, retired: s.retired, dedupRefs: s.dedupRefs, compressed: s.compressed,
-		syncedSeal: s.syncedSeal, missSidecar: s.missSidecar,
+		syncedSeal: s.syncedSeal, prefixSynced: s.prefixSynced, missSidecar: s.missSidecar,
 		path: s.path, idxPath: s.idxPath, bakPath: s.bakPath,
 	}
 	s.metaMu.RUnlock()

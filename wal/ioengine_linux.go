@@ -7,11 +7,42 @@ import (
 	"io"
 	"os"
 
+	"github.com/shibingli/ydx/buffpool"
 	"github.com/shibingli/ydx/errs"
 	"golang.org/x/sys/unix"
 )
 
 const maxIovecs = 1024
+
+// Staging thresholds for many-part batches. A single copy of up to 256 KiB is
+// cheaper than rebuilding a large iovec array and issuing multiple pwritev
+// calls; above that, the copy cost dominates and the zero-copy path wins. |
+// 多分片批次的暂存阈值。合并至多 256 KiB 的复制比重建大 iovec 数组并多次
+// pwritev 更便宜；超过后复制成本占主导，零拷贝路径更优。
+const (
+	stagingPartsMin  = 64
+	stagingJoinBytes = 256 << 10
+)
+
+// pwriteAll writes p at off with a single-buffer positional write. | pwriteAll
+// 使用单缓冲位置写在 off 处写出 p。
+func pwriteAll(fd int, p []byte, off int64) error {
+	for len(p) > 0 {
+		n, err := unix.Pwrite(fd, p, off)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		p = p[n:]
+		off += int64(n)
+	}
+	return nil
+}
 
 // initPlatform enables the Linux fast path. | initPlatform 启用 Linux 快路径。
 func (e *defaultEngine) initPlatform() {
@@ -41,6 +72,38 @@ func (e *defaultEngine) writeAt(f *os.File, parts [][]byte, off int64, syncData 
 	}
 	fd := int(f.Fd())
 	limit := e.maxIovecs
+	// A batch of many small records produces one iovec per field. x/sys/unix
+	// rebuilds that iovec array on every Pwritev call, so 512 keyed records cost
+	// ~36 KiB of allocation per batch plus two syscalls. For batches small enough
+	// that one copy is cheaper than that bookkeeping, stage the bytes and issue a
+	// single pwrite (plus fdatasync when durability was requested). |
+	// 多条小记录会为每个字段产生一个 iovec。x/sys/unix 每次 Pwritev 都重建该数组，
+	// 512 条带 Key 记录每批约 36 KiB 分配加两次系统调用。对小到一次复制比这套记账
+	// 更便宜的批次，先合并字节再一次 pwrite（要求持久化时再 fdatasync）。
+	if len(bufs) >= stagingPartsMin {
+		total := lenParts(bufs)
+		// Stage only when parts are small on average. A batch of a few large
+		// records has few iovecs but copies the whole payload, which is slower
+		// than the zero-copy path. | 仅在分片平均较小时暂存。少量大记录的批次
+		// iovec 很少却要复制整个负载，比零拷贝路径更慢。
+		if total <= stagingJoinBytes && (len(bufs) >= 1024 || len(bufs)*256 >= total) {
+			buf := buffpool.Get(total)
+			buf = buf[:total]
+			pos := 0
+			for _, p := range bufs {
+				pos += copy(buf[pos:], p)
+			}
+			err := pwriteAll(fd, buf, off)
+			buffpool.Put(buf[:0])
+			if err != nil {
+				return err
+			}
+			if syncData {
+				return syncDataFile(f, e.macFullFsync)
+			}
+			return nil
+		}
+	}
 	if e.pwritev2.Load() && len(bufs) <= limit {
 		n, err := pwritev2All(fd, bufs, off, syncData)
 		if err == nil {
@@ -60,7 +123,7 @@ func (e *defaultEngine) writeAt(f *os.File, parts [][]byte, off int64, syncData 
 			}
 			return nil
 		}
-		if !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS) {
+		if !fastPathUnsupported(err) {
 			return err
 		}
 		e.pwritev2.Store(false)
@@ -74,9 +137,30 @@ func (e *defaultEngine) writeAt(f *os.File, parts [][]byte, off int64, syncData 
 	return nil
 }
 
-// syncDataFile synchronizes file data. | syncDataFile 同步文件数据。
+// fastPathUnsupported reports errors that mean the pwritev2/RWF_DSYNC fast path
+// is unavailable. EPERM and ENOTTY appear under seccomp, FUSE and some network
+// filesystems where the portable pwritev/fsync path still works; treating them
+// as storage failures would poison a WAL that could otherwise make progress. |
+// fastPathUnsupported 报告表示 pwritev2/RWF_DSYNC 快路径不可用的错误。seccomp、
+// FUSE 与部分网络文件系统会返回 EPERM/ENOTTY，而可移植的 pwritev/fsync 路径仍可
+// 工作；把它们当作存储失败会让本可推进的 WAL 直接 poison。
+func fastPathUnsupported(err error) bool {
+	return errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EINVAL) ||
+		errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENOTTY)
+}
+
+// syncDataFile synchronizes file data, falling back to fsync when the
+// filesystem does not implement fdatasync. | syncDataFile 同步文件数据；文件系统
+// 不实现 fdatasync 时回退到 fsync。
 func syncDataFile(f *os.File, fullFsync bool) error {
-	return unix.Fdatasync(int(f.Fd()))
+	err := unix.Fdatasync(int(f.Fd()))
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOTTY) {
+		return f.Sync()
+	}
+	return err
 }
 
 // syncMetaFile synchronizes file data and metadata. | syncMetaFile 同步文件数据与元数据。

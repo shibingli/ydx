@@ -166,6 +166,81 @@ func BenchmarkYdxThreeNodeParallel(b *testing.B) {
 		st.Proposals, st.ProposalBatches, st.Applies, st.ApplyBatches, st.PersistBatches, st.MessagesIn, st.MessagesOut)
 }
 
+// runYdxRead measures linearizable reads (ReadIndex plus WaitApplied) on the
+// leader or through follower forwarding. | runYdxRead 在领导者上或通过跟随者
+// 转发测量线性一致读（ReadIndex + WaitApplied）。
+func runYdxRead(b *testing.B, nodes int, follower bool) {
+	b.StopTimer()
+	c, leader := newYdxCluster(b, nodes)
+	defer c.close()
+	reader := leader
+	if follower {
+		for _, node := range c.nodes {
+			if node != leader {
+				reader = node
+				break
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	// Warm up one read to establish the lease/leader mapping before timing. |
+	// 预热一次读，在计时前建立租约与领导者映射。
+	if idx, err := reader.ReadIndex(ctx); err != nil {
+		b.Fatalf("warm read: %v", err)
+	} else if err := reader.WaitApplied(ctx, idx); err != nil {
+		b.Fatalf("warm wait: %v", err)
+	}
+	b.ReportAllocs()
+	b.StartTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			idx, err := reader.ReadIndex(ctx)
+			if err != nil {
+				b.Errorf("read: %v", err)
+				return
+			}
+			if err := reader.WaitApplied(ctx, idx); err != nil {
+				b.Errorf("wait applied: %v", err)
+				return
+			}
+		}
+	})
+}
+
+// BenchmarkYdxSingleNodeLeaseRead measures the lock-free leader lease path. |
+// BenchmarkYdxSingleNodeLeaseRead 测量无锁领导租约路径。
+func BenchmarkYdxSingleNodeLeaseRead(b *testing.B) {
+	runYdxRead(b, 1, false)
+}
+
+// BenchmarkYdxThreeNodeLeaseRead measures leader reads on a three-node group. |
+// BenchmarkYdxThreeNodeLeaseRead 测量三节点组上的领导者读。
+func BenchmarkYdxThreeNodeLeaseRead(b *testing.B) {
+	runYdxRead(b, 3, false)
+}
+
+// BenchmarkYdxThreeNodeFollowerRead measures linearizable reads forwarded to
+// the leader, which pay one extra network round trip. |
+// BenchmarkYdxThreeNodeFollowerRead 测量转发给领导者的线性一致读，需额外一次网络往返。
+func BenchmarkYdxThreeNodeFollowerRead(b *testing.B) {
+	runYdxRead(b, 3, true)
+}
+
+// BenchmarkYdxFiveNodeParallel measures proposal throughput on a five-node
+// group. | BenchmarkYdxFiveNodeParallel 测量五节点组的提案吞吐。
+func BenchmarkYdxFiveNodeParallel(b *testing.B) {
+	b.StopTimer()
+	c, leader := newYdxCluster(b, 5)
+	defer c.close()
+	b.StartTimer()
+	runParallel(b, &ydxProposer{node: leader})
+	b.StopTimer()
+	st := leader.Stats()
+	b.Logf("proposals=%d proposal_batches=%d applies=%d msgs_in=%d msgs_out=%d",
+		st.Proposals, st.ProposalBatches, st.Applies, st.MessagesIn, st.MessagesOut)
+}
+
 // BenchmarkYdxThreeNodePipelined measures a high-throughput client that keeps
 // pipelineDepth proposals in flight per worker. | BenchmarkYdxThreeNodePipelined
 // 测量每个 worker 保持 pipelineDepth 个在途提案的高吞吐客户端。

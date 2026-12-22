@@ -67,7 +67,7 @@ func TestForwardedReadBound(t *testing.T) {
 		cfg:              Config{DisableLeaseRead: true, DisableCheckQuorum: true},
 		metrics:          newMetrics(),
 		pendingReadLimit: 1,
-		readRound:        &readRound{id: 7, acks: map[NodeID]bool{}},
+		readRound:        &readRound{id: 7, acks: map[NodeID]uint64{}},
 		progress:         map[NodeID]*progress{},
 	}
 	n.answerForwardedRead(2, encodeRemoteReadContext(1, 1))

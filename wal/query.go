@@ -286,6 +286,14 @@ func (w *WAL) Query(ctx context.Context, q Query, fn func(Record) error) (int, e
 	if to > snap.LastLSN {
 		to = snap.LastLSN
 	}
+	// Truncate/retention removes records below FirstLSN. Apply the same floor to
+	// every query shape, including the exact-Key index path, so deleted records
+	// cannot be returned through a narrower entry point. | Truncate/保留策略会删除
+	// FirstLSN 以下的记录。所有查询形态（包括精确 Key 索引路径）都必须应用同一
+	// 下限，已删除记录不能从更窄的入口返回。
+	if first := w.FirstLSN(); from < first {
+		from = first
+	}
 	if from > to || (!q.Since.IsZero() && !q.Until.IsZero() && q.Since.After(q.Until)) {
 		return 0, nil
 	}
@@ -395,7 +403,8 @@ func (w *WAL) queryKeyIndex(ctx context.Context, q Query, from, to uint64, fn fu
 			return count, true, err
 		}
 		seg.metaMu.RLock()
-		complete := seg.keyIndexLoaded && seg.keyIndexComplete && !seg.keyIndexOverflow && seg.keyIndex != nil
+		complete := seg.keyIndexComplete && !seg.keyIndexOverflow &&
+			(seg.keyIndex != nil || seg.recordCount == 0)
 		seg.metaMu.RUnlock()
 		release := func() {}
 		// resume is the first LSN not yet processed. An index eviction between
@@ -404,7 +413,8 @@ func (w *WAL) queryKeyIndex(ctx context.Context, q Query, from, to uint64, fn fu
 		// 之间索引被淘汰时必须从这里继续，而不是从 from 重新开始，否则已投递的
 		// 命中会再次交给 fn。
 		resume := from
-		if seg.currentState() == segmentSealed {
+		sealed := seg.currentState() == segmentSealed
+		if sealed {
 			// Prefer a complete on-disk sidecar; only scan when it is missing,
 			// stale, or was written by an old format. | 优先加载完整侧车；只有
 			// 侧车缺失、陈旧或旧格式时才扫描。
@@ -457,6 +467,21 @@ func (w *WAL) queryKeyIndex(ctx context.Context, q Query, from, to uint64, fn fu
 					}
 				}
 			}
+		} else if complete {
+			// The active segment keeps its Key index in memory as records are
+			// committed, so use it directly. Scanning a large active segment on
+			// every query is orders of magnitude slower than a few positional
+			// reads. | 活动段的 Key 索引随记录提交保存在内存中，可直接使用。
+			// 每次查询都扫描大活动段比少量位置读慢几个数量级。
+			n, next, ok, err := w.readIndexedKey(ctx, seg, key, q.Key, resume, to, q.Limit-count, fn)
+			count += n
+			resume = next
+			if err != nil {
+				return count, true, err
+			}
+			if ok {
+				continue
+			}
 		}
 		release()
 		n, err := w.scanSegmentForKey(ctx, seg, q.Key, resume, to, q.Limit-count, fn)
@@ -487,7 +512,16 @@ type keyHit struct {
 func (w *WAL) keyHitsWindow(seg *segment, key string, from, to uint64) ([]keyHit, bool) {
 	seg.metaMu.RLock()
 	defer seg.metaMu.RUnlock()
-	if !seg.keyIndexLoaded || !seg.keyIndexComplete || seg.keyIndexOverflow || seg.keyIndex == nil {
+	if !seg.keyIndexComplete || seg.keyIndexOverflow {
+		return nil, false
+	}
+	if seg.keyIndex == nil {
+		// A complete index over zero records is legitimately empty; a missing
+		// index over live records means it was evicted or never loaded. |
+		// 零记录上的完整索引本就应该为空；仍有记录却没有索引说明它被淘汰或尚未加载。
+		if seg.recordCount == 0 {
+			return nil, true
+		}
 		return nil, false
 	}
 	lsns := seg.keyIndex[key]
@@ -528,6 +562,9 @@ func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, k
 		return 0, from, false, err
 	}
 	defer w.endRead()
+	if first := w.FirstLSN(); from < first {
+		from = first
+	}
 	fd, err := w.fdcache.acquire(seg.seq)
 	if err != nil {
 		return 0, from, false, err
@@ -547,6 +584,12 @@ func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, k
 	for {
 		if err := ctx.Err(); err != nil {
 			return count, cursor, true, err
+		}
+		// A concurrent Truncate may advance FirstLSN past the snapshot floor.
+		// Never hand back a record the WAL has already retired. | 并发 Truncate
+		// 可能把 FirstLSN 推过快照下限；绝不能返回已退休的记录。
+		if first := w.FirstLSN(); cursor < first {
+			cursor = first
 		}
 		hits, ok := w.keyHitsWindow(seg, keyStr, cursor, to)
 		if !ok {

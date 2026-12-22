@@ -179,6 +179,10 @@ func NewFileStorage(opts FileStorageOptions) (*FileStorage, error) {
 		cipher:           cipher,
 		stagedImages:     make(map[string]struct{}),
 	}
+	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
+		cipher.wipe()
+		return nil, errs.Wrap(err, ErrStorage)
+	}
 	if err := os.MkdirAll(s.walDir, 0o700); err != nil {
 		cipher.wipe()
 		return nil, errs.Wrap(err, ErrStorage)

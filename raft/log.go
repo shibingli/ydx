@@ -301,7 +301,30 @@ func (l *raftLog) compact(index, catchUp uint64) error {
 		keepFrom = l.firstIndex
 	}
 	cut := int(keepFrom - l.firstIndex)
-	keep := append([]Entry(nil), l.entries[cut:]...)
+	keepLen := len(l.entries) - cut
+	// Reusing an exact-size slice after every compaction forces the next
+	// snapshot window to grow from a few hundred entries again, copying the log
+	// repeatedly. Reserve headroom once, bounded so a large catch-up window
+	// cannot inflate idle memory. | 每次压缩后都复用精确容量的切片，会让下一个快照
+	// 窗口再次从几百条开始增长并反复复制日志。一次性预留余量，并设上限，避免大
+	// 追赶窗口抬高空闲内存。
+	capacity := keepLen
+	if catchUp > 0 && catchUp < 1<<20 {
+		// Reserve room for the next few catch-up windows without inflating idle
+		// memory for tiny groups. | 为后续几个追赶窗口预留容量，同时避免给小型
+		// 组抬高空闲内存。
+		if target := keepLen + 3*int(catchUp); target > capacity {
+			capacity = target
+		}
+	}
+	if capacity > 65536 {
+		capacity = 65536
+	}
+	if capacity < keepLen {
+		capacity = keepLen
+	}
+	keep := make([]Entry, keepLen, capacity)
+	copy(keep, l.entries[cut:])
 	l.entries = keep
 	l.snapshotIndex = index
 	l.snapshotTerm = term

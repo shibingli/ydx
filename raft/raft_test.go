@@ -330,7 +330,7 @@ func TestCodecRoundTrip(t *testing.T) {
 				{Index: 11, Term: 9, Type: EntryNormal, Data: []byte("hello")},
 				{Index: 12, Term: 9, Type: EntryNoop},
 			}},
-		{Type: MsgHeartbeat, From: 1, To: 3, Term: 9, Commit: 12, Context: encodeRoundContext(42)},
+		{Type: MsgHeartbeat, From: 1, To: 3, Term: 9, Commit: 12, Context: encodeRoundContext(42, 0)},
 		{Type: MsgSnap, From: 1, To: 3, Term: 9, Snapshot: &Snapshot{
 			Index: 20, Term: 9,
 			ConfState: ConfState{Voters: []NodeID{1, 2, 3}, Addresses: []Peer{{ID: 1, Addr: "a"}}},

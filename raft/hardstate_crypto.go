@@ -88,7 +88,7 @@ func (s *FileStorage) decodeHardState(data []byte) (HardState, error) {
 		return decodeHardStateFile(data)
 	}
 	if version != hardStateVersionEncrypted && version != hardStateVersionEncryptedLegacy {
-		return HardState{}, errs.Detail(ErrCorrupt,
+		return HardState{}, errs.Detail(ErrUnsupported,
 			"hard state version %d | 硬状态版本 %d", version, version)
 	}
 	headerSize := hardStateEncryptedHeaderSize

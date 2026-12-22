@@ -89,6 +89,7 @@ func decodeRemoteReadContext(ctx []byte) (epoch, id uint64, ok bool) {
 type remoteReadResponse struct {
 	context []byte
 	from    NodeID
+	pos     uint64
 }
 
 // handleReadIndexMessage answers a forwarded ReadIndex request. A leader with a
@@ -140,7 +141,11 @@ func (n *Node) answerForwardedRead(from NodeID, context []byte) {
 			Index: n.committed, Context: context})
 		return
 	}
+	n.readPos++
+	pos := n.readPos
 	if n.readRound == nil {
+		// startReadRound carries this position in the heartbeat it emits. |
+		// startReadRound 会在其发出的心跳中携带该位置。
 		n.startReadRound()
 	}
 	if n.readRound == nil {
@@ -150,17 +155,22 @@ func (n *Node) answerForwardedRead(from NodeID, context []byte) {
 			Index: n.committed, Context: context})
 		return
 	}
-	// A forwarded context attached to an active round is held until the round
-	// completes. Bound it by the same parked-read limit so one follower cannot
-	// park an unbounded number of 16-byte contexts between two heartbeats. |
-	// 附加到活动轮次的转发上下文会保留到轮次完成。用与暂存读相同的上限约束它，
-	// 避免单个跟随者在两次心跳之间挂起无界数量的 16 字节上下文。
+	// A forwarded context attached to an active round is held until a quorum
+	// acknowledges at least its position. Bound it by the same parked-read limit
+	// so one follower cannot park an unbounded number of 16-byte contexts
+	// between two heartbeats. | 附加到活动轮次的转发上下文会保留到法定人数至少
+	// 确认其位置。用与暂存读相同的上限约束它，避免单个跟随者在两次心跳之间挂起无界
+	// 数量的 16 字节上下文。
 	if n.pendingReadLimit > 0 && len(n.readRound.remote) >= n.pendingReadLimit {
 		n.send(Message{Type: MsgReadIndexResp, To: from, Term: n.term, Reject: true,
 			Index: uint64(n.leader), Context: context})
 		return
 	}
-	n.readRound.remote = append(n.readRound.remote, remoteReadResponse{from: from, context: context})
+	n.readRound.remote = append(n.readRound.remote,
+		remoteReadResponse{from: from, context: context, pos: pos})
+	if pos > n.readRound.pendingPos {
+		n.readRound.pendingPos = pos
+	}
 }
 
 // handleReadIndexResp completes a forwarded read. | handleReadIndexResp 完成转发读。

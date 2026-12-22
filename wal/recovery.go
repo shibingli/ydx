@@ -1,9 +1,12 @@
 package wal
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -710,23 +713,29 @@ func (w *WAL) recover() error {
 					state.nextLSN, observedNext)
 			}
 			// Rotation without syncing writes metadata from the in-memory high-water, so
-			// a crash can leave META advertising bytes that never reached the disk. NoSync
-			// already accepts losing that unsynced tail; resume from the durable prefix
-			// instead of refusing to open the WAL. | 未同步的轮转按内存高水位写元数据，
-			// 掉电后 META 可能声明了从未落盘的字节。NoSync 本就接受丢失未同步尾部，因此
-			// 从持久前缀继续，而不是拒绝打开 WAL。
-			state.nextLSN = observedNext
+			// a crash can leave META advertising bytes that never reached the disk.
+			// NoSync already accepts losing that unsynced tail, but the advertised
+			// LSNs may already have been returned to callers. Never reuse them:
+			// keep the high-water and record the hole as an accepted gap. |
+			// 未同步轮转按内存高水位写元数据，掉电后 META 可能声明了从未落盘的字节。
+			// NoSync 本就接受丢失未同步尾部，但这些 LSN 可能已经返回给调用方，绝不能
+			// 复用：保留高水位并把空洞记录为已接受缺口。
+			if state.nextLSN > observedNext {
+				if w.gaps.add(observedNext, state.nextLSN-1) {
+					if end := w.gaps.maxEnd(); end > state.gapFloor {
+						state.gapFloor = end
+					}
+				}
+			}
 		}
 	}
-	// The commit watermark has the same tail-loss semantics as nextLSN: an
-	// unsynchronized rotation may persist a commit sequence whose records never
-	// reached the disk. NoSync accepts losing those commits, so the recovered
-	// segments' watermark is authoritative. | 提交水位与 nextLSN 有相同的尾丢失语义：
-	// 未同步轮转可能持久化了记录从未落盘的提交序号。NoSync 接受丢失这些提交，因此以恢复出的
-	// 分段水位为准。
-	if !w.opts.syncOnRotate && stateTrusted && state.commitSeq > observedCommit {
-		state.commitSeq = observedCommit
-	}
+	// The commit watermark follows the same rule: an unsynchronized rotation may
+	// persist a commit sequence whose records never reached the disk. Callers
+	// may already have observed that sequence, so keep the persisted high-water
+	// instead of lowering it; a higher watermark only makes older snapshots
+	// invalid, which is conservative. | 提交水位遵循同一规则：未同步轮转可能持久化了
+	// 记录从未落盘的提交序号。调用方可能已观察到该序号，因此保留已持久化的高水位
+	// 而不是降低它；更高的水位只会使较旧快照失效，属于保守方向。
 	state.nextLSN = maxU64(state.nextLSN, observedNext)
 	state.nextLSN = maxU64(state.nextLSN, state.firstLSN)
 	if maxSeq == 0 {
@@ -946,7 +955,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// the disk, so the segment must be scanned and CRC-validated. | 轮转在写元数据前
 	// 已同步数据时，已封且大小匹配的最后分段无需打开。禁用 syncOnRotate 后该前提不成立：
 	// 元数据可能描述了从未落盘的字节，必须扫描并校验 CRC。
-	if stateTrusted && (w.opts.syncOnRotate || seg.syncedSeal) && seg.currentState() == segmentSealed && seg.size > int64(segmentHeaderSize) {
+	if stateTrusted && seg.syncedSeal && seg.currentState() == segmentSealed && seg.size > int64(segmentHeaderSize) {
 		info, statErr := os.Stat(seg.path)
 		switch {
 		case statErr == nil && info.Size() == seg.size:
@@ -1034,40 +1043,43 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	}
 	seg.validated.Store(true)
 	start := int64(segmentHeaderSize)
-	// Durable coverage for commit-marker corroboration. Only a synced seal (or
-	// the default sync-on-rotate protocol backed by META) proves that records in
-	// this segment were acknowledged. | 提交标记佐证使用的持久覆盖范围。只有已同步
-	// 封印（或默认轮转同步协议加上 META 佐证）才能证明本分段记录已确认。
+	// Durable coverage for commit-marker corroboration. A full synced seal proves
+	// every byte through size was acknowledged. A checkpoint proves only its
+	// prefix; bytes after it may be unsynced and must remain truncatable. When no
+	// persisted sync evidence exists, the opener's syncOnRotate is a fail-safe
+	// that prefers keeping markers over truncating possibly acknowledged data,
+	// but it never lets the summary skip validation. | 提交标记佐证的持久覆盖范围。
+	// 完整同步封印证明 size 之前的每个字节都已确认；检查点只证明其前缀，之后的字节
+	// 可能未同步、必须仍可截断。没有持久同步证据时，打开方的 syncOnRotate 只是
+	// 宁可保留标记也不截断可能已确认数据的失败安全策略，绝不能让摘要跳过校验。
 	var confirmedLast uint64
 	var confirmedEnd int64
-	// Fail-safe corroboration: when the opener expects rotation-time syncing
-	// (the default) or this segment carries durable synced-at-seal evidence,
-	// every self-consistent commit marker in the file is acknowledged. META's
-	// nextLSN is only written at Open/rotate/truncate/Close, so it is stale for
-	// the active segment and must not be used to treat fsynced batches as a torn
-	// tail. Only an explicit NoSync (!syncOnRotate) segment without seal evidence
-	// may use META coverage and truncate uncovered markers. |
-	// 失败安全的佐证：打开方要求轮转同步（默认）或本分段带有持久“封印已同步”证据时，
-	// 文件中任何自洽的提交标记都属于已确认数据。META.nextLSN 只在 Open/轮转/截断/
-	// Close 时写入，对活动段是陈旧的，绝不能据此把已 fsync 的批次当作撕裂尾。只有
-	// 显式 NoSync（!syncOnRotate）且无封印证据的分段才使用 META 覆盖范围，并允许
-	// 截断未覆盖的标记。
-	if w.opts.syncOnRotate || seg.syncedSeal {
+	switch {
+	case seg.syncedSeal && seg.size >= fileSize:
 		confirmedLast = math.MaxUint64
 		confirmedEnd = fileSize
-	} else if stateTrusted {
+	case seg.syncedSeal:
+		confirmedLast = seg.lastLSN + 1
+		confirmedEnd = seg.size
+	case seg.prefixSynced && seg.size > 0:
+		confirmedLast = seg.lastLSN + 1
+		confirmedEnd = seg.size
+	case w.opts.syncOnRotate:
+		confirmedLast = math.MaxUint64
+		confirmedEnd = fileSize
+	case stateTrusted:
 		confirmedLast = state.nextLSN
 		confirmedEnd = fileSize
 	}
 	base := scanBase{lastLSN: seg.baseLSN - 1, atHeader: true, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd}
 	trusted := false
-	// Use the MANIFEST summary as a trusted full description or a checkpoint prefix
-	// when the sidecar is missing and rotation synchronized the data. Without
-	// syncOnRotate the summary may describe unsynced bytes, so it is only a hint and
-	// the scan starts at the header. | 侧车缺失且轮转已同步数据时，MANIFEST 摘要可
-	// 作为完整描述或检查点前缀。禁用 syncOnRotate 时摘要可能描述未同步字节，只能作为
-	// 提示，扫描从段头开始。
-	if stateTrusted && (w.opts.syncOnRotate || seg.syncedSeal) {
+	// Use persisted evidence as a trusted full description or checkpoint prefix.
+	// Without persisted evidence the summary may describe bytes that never
+	// reached the disk, so it is only a hint and the scan starts at the header. |
+	// 只有持久证据可作为可信完整描述或检查点前缀；没有持久证据时摘要可能描述从未
+	// 落盘的字节，只能作为提示，扫描从段头开始。
+	durablePrefix := seg.syncedSeal || seg.prefixSynced
+	if stateTrusted && durablePrefix {
 		if seg.size > fileSize && seg.size > int64(segmentHeaderSize) {
 			_ = f.Close()
 			return nil, 0, state.commitSeq, state.firstLSN, errs.Detail(ErrCorrupt, "MANIFEST segmentBytes exceeds the file | MANIFEST segmentBytes 超过文件大小")
@@ -1090,10 +1102,15 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		}
 	}
 	staleSidecar := false
-	// A sidecar written before an unsynchronized seal describes the same
-	// unverified bytes, so it is not trusted as a prefix in that mode either. |
-	// 未同步封段之前写入的侧车描述同样的未校验字节，因此该模式下也不把它当作可信前缀。
-	if sc, err := loadSidecar(seg.idxPath); err == nil && stateTrusted && (w.opts.syncOnRotate || seg.syncedSeal) && sc.seq == seg.seq && sc.baseLSN == h.baseLSN && sc.walID == walID {
+	// A sidecar is usable only when its own decoded state says its bytes were
+	// synchronized (dataSynced). The flag is persisted inside the CRC-protected
+	// sidecar and is independent of the opener's options and of MANIFEST
+	// availability, so a sidecar written after an unsynced seal is never
+	// promoted to evidence by a later strict open. | 只有侧车自身解码出的
+	// dataSynced 表明其字节已同步时才可使用。该标志位于受 CRC 保护的侧车内，独立于
+	// 打开方选项与 MANIFEST 可用性；未同步封段写下的侧车不会被之后的严格打开提升为
+	// 证据。
+	if sc, err := loadSidecar(seg.idxPath); err == nil && sc.seq == seg.seq && sc.baseLSN == h.baseLSN && sc.walID == walID {
 		if sc.segmentBytes > uint64(fileSize) {
 			// B5: a crash before the sidecar invalidation can leave a sidecar that
 			// claims bytes past the current file end. Do not trust it as a prefix;
@@ -1104,7 +1121,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 			// （或 MANIFEST 前缀）扫描，仅当已提交水位到达文件末尾时接受，随后正常的
 			// 非空路径会重写侧车。
 			staleSidecar = true
-		} else if !sc.checkpoint && sc.segmentBytes == uint64(fileSize) {
+		} else if sc.dataSynced && !sc.checkpoint && sc.segmentBytes == uint64(fileSize) {
 			seg.metaMu.Lock()
 			seg.lastLSN = sc.lastLSN
 			seg.recordCount = sc.recordCount
@@ -1113,7 +1130,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 			seg.maxTime = sc.maxTime
 			seg.crc = sc.segmentCRC
 			seg.commitSeq = sc.commitSeq
-			seg.syncedSeal = sc.dataSynced
+			seg.syncedSeal = true
 			seg.metaMu.Unlock()
 			seg.setState(segmentSealed)
 			_ = f.Close()
@@ -1121,13 +1138,27 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 				w.enqueueBackup(seg)
 			}
 			return nil, 0, sc.commitSeq, state.firstLSN, nil
-		}
-		if !staleSidecar {
-			// The sidecar prefix carries the sparse/key index and commitSeq. It is at
-			// least as new as the MANIFEST summary and keeps the indexes complete, so
-			// prefer it. | 侧车前缀携带稀疏/Key 索引与 commitSeq，不旧于 MANIFEST 摘要
-			// 且能保持索引完整，因此优先使用。
+		} else if sc.dataSynced {
+			// The sidecar prefix carries the sparse/key index and commitSeq. It is
+			// at least as new as the MANIFEST summary and keeps the indexes complete,
+			// so prefer it. A checkpoint sidecar proves only its prefix, never the
+			// tail. | 侧车前缀携带稀疏/Key 索引与 commitSeq，不旧于 MANIFEST 摘要且
+			// 能保持索引完整，因此优先使用。检查点侧车只证明其前缀，绝不证明尾部。
+			if sc.checkpoint {
+				seg.metaMu.Lock()
+				seg.prefixSynced = true
+				seg.metaMu.Unlock()
+			}
 			start = int64(sc.segmentBytes)
+			// The sidecar is durable evidence for its own prefix; extend the
+			// corroboration window to cover it. | 侧车是其前缀的持久证据；把佐证
+			// 窗口扩展到覆盖该前缀。
+			if sc.lastLSN+1 > confirmedLast {
+				confirmedLast = sc.lastLSN + 1
+			}
+			if int64(sc.segmentBytes) > confirmedEnd {
+				confirmedEnd = int64(sc.segmentBytes)
+			}
 			base = scanBase{
 				lastLSN: sc.lastLSN, recordCount: sc.recordCount, crc: sc.segmentCRC,
 				commitSeq: sc.commitSeq, minTime: sc.minTime, maxTime: sc.maxTime,
@@ -1304,16 +1335,21 @@ func (w *WAL) applyScan(seg *segment, out scanOutcome, last bool) {
 	seg.sparse = out.sparse
 	seg.sparseLoaded = true
 	seg.sparseComplete = out.sparseComplete
-	if out.offsetsComplete {
+	// denseLoaded means "a complete dense table is installed". A partial scan
+	// that only saw the tail must leave it false so ensureDense can still build
+	// the full table; marking it true with nil offsets permanently disabled the
+	// fast random-read path after every checkpoint-prefix recovery. |
+	// denseLoaded 表示“已安装完整稠密表”。只看到尾部的部分扫描必须保持 false，
+	// 以便 ensureDense 仍可构建完整表；若置 true 却 offsets 为 nil，每次检查点前缀
+	// 恢复后都会永久关闭快速随机读路径。
+	denseComplete := out.offsetsComplete && len(out.offsets) == int(out.recordCount) &&
+		out.recordCount <= maxDenseRecords
+	if denseComplete {
 		seg.offsets = out.offsets
 	} else {
-		// A partial scan only saw the tail. Never expose such offsets as an
-		// LSN-indexed dense table; the sparse index (when complete) or a lazy
-		// full scan governs random reads. | 部分扫描只看到尾部，绝不能把尾部偏移
-		// 当作按 LSN 索引的稠密表；随机读使用完整稀疏索引或按需全段扫描。
 		seg.offsets = nil
 	}
-	seg.denseLoaded = true
+	seg.denseLoaded = denseComplete
 	if out.keyIndex != nil {
 		seg.keyIndex = out.keyIndex
 		seg.keyIndexLoaded = true
@@ -1601,10 +1637,9 @@ func (w *WAL) lastNonEmptyKeyID(live []*segment) (uint32, error) {
 			return 0, errs.WrapDetail(err, ErrStorage, "open segment %d for key scan | 为密钥扫描打开分段 %d 失败", seg.seq, seg.seq)
 		}
 		var id uint32
-		var buf []byte
+		br := bufio.NewReaderSize(io.NewSectionReader(segmentReaderAt{w: w, f: f}, start, size-start), 256<<10)
 		for off := start; off < size; {
-			hdr, _, _, newBuf, err := w.readRawRecord(f, off, size, buf)
-			buf = newBuf
+			hdr, err := w.readRecordHeaderBuffered(br, off, size)
 			if err != nil {
 				_ = f.Close()
 				// An unreadable live segment cannot prove the active key. |
@@ -1734,8 +1769,9 @@ func (w *WAL) rebuildOCC(live []*segment) error {
 func (w *WAL) scanTxnControls(f *os.File, seg *segment, start, limit int64, budget *int64) ([]txnEvidence, error) {
 	var out []txnEvidence
 	var buf []byte
+	br := bufio.NewReaderSize(io.NewSectionReader(segmentReaderAt{w: w, f: f}, start, limit-start), 256<<10)
 	for off := start; off < limit; {
-		hdr, rawHeader, payload, newBuf, err := w.readRawRecord(f, off, limit, buf)
+		hdr, rawHeader, payload, newBuf, err := w.readRawRecordBuffered(br, off, limit, buf)
 		buf = newBuf
 		if err != nil {
 			// An unreadable record in a live segment makes the conflict window
@@ -2099,7 +2135,7 @@ func (w *WAL) plainControl(seg *segment, off int64, hdr recordHeader, rawHeader,
 func (w *WAL) readRawRecord(f *os.File, off, limit int64, buf []byte) (recordHeader, [recordHeaderSizeEncrypted]byte, []byte, []byte, error) {
 	var raw [recordHeaderSizeEncrypted]byte
 	if err := w.readAtFull(f, raw[:recordHeaderSize], off); err != nil {
-		return recordHeader{}, raw, nil, buf, err
+		return recordHeader{}, raw, nil, buf, classifyRecordReadError(err)
 	}
 	hdr, err := parseRecordHeader(raw[:recordHeaderSize])
 	if err != nil {
@@ -2107,7 +2143,7 @@ func (w *WAL) readRawRecord(f *os.File, off, limit int64, buf []byte) (recordHea
 	}
 	if hdr.headerLen == recordHeaderSizeEncrypted {
 		if err := w.readAtFull(f, raw[recordHeaderSize:recordHeaderSizeEncrypted], off+recordHeaderSize); err != nil {
-			return recordHeader{}, raw, nil, buf, err
+			return recordHeader{}, raw, nil, buf, classifyRecordReadError(err)
 		}
 	}
 	if off < 0 || int64(hdr.size) > limit-off {
@@ -2126,7 +2162,7 @@ func (w *WAL) readRawRecord(f *os.File, off, limit int64, buf []byte) (recordHea
 	buf = ensureCap(buf, payloadLen)
 	if payloadLen > 0 {
 		if err := w.readAtFull(f, buf[:payloadLen], off+int64(hdr.headerLen)); err != nil {
-			return recordHeader{}, raw, nil, buf, err
+			return recordHeader{}, raw, nil, buf, classifyRecordReadError(err)
 		}
 	}
 	crc := checksum(raw[recOffSize:hdr.headerLen])
@@ -2135,6 +2171,125 @@ func (w *WAL) readRawRecord(f *os.File, off, limit int64, buf []byte) (recordHea
 		return recordHeader{}, raw, nil, buf, errs.Detail(ErrCorrupt, "record CRC mismatch at %[1]d | 偏移 %[1]d 的记录 CRC 不匹配", off)
 	}
 	return hdr, raw, buf[:payloadLen], buf, nil
+}
+
+// classifyRecordReadError separates a short tail (a normal torn write) from an
+// I/O failure. A torn tail may be truncated during recovery; a storage error
+// must abort recovery so a transient EIO or driver retry can never be mistaken
+// for the end of confirmed data and silently truncate an fsynced prefix. |
+// classifyRecordReadError 区分短尾（正常的撕裂写）与 I/O 故障。撕裂尾可在恢复时
+// 截断；存储错误必须中止恢复，瞬时 EIO 或驱动重试绝不能被当成已确认数据的结尾而
+// 静默截断已 fsync 的前缀。
+func classifyRecordReadError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, ErrCorrupt) || errors.Is(err, ErrStorage) {
+		return err
+	}
+	return errs.Wrap(err, ErrStorage)
+}
+
+// segmentReaderAt adapts a segment file to io.ReaderAt through the configured
+// IOEngine. Buffered scans use this adapter so an io_uring or custom backend
+// still serves recovery reads instead of being bypassed by a direct ReadAt. |
+// segmentReaderAt 通过配置的 IOEngine 把分段文件适配为 io.ReaderAt。缓冲扫描
+// 使用该适配器，使 io_uring 或自定义后端仍能服务恢复读取，而不是被直接 ReadAt 绕过。
+type segmentReaderAt struct {
+	w *WAL
+	f *os.File
+}
+
+// ReadAt implements io.ReaderAt. | ReadAt 实现 io.ReaderAt。
+func (r segmentReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if err := r.w.readAtFull(r.f, p, off); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// readRawRecordBuffered reads one record from a forward-only buffered reader.
+// Recovery scans are strictly sequential, so one buffered stream replaces the
+// two positional reads per record that dominate a large-segment rescan. |
+// readRawRecordBuffered 从只向前的缓冲读取器读取一条记录。恢复扫描严格顺序，
+// 一个缓冲流即可替代每条记录两次位置读——后者是大分段重扫的主要成本。
+func (w *WAL) readRawRecordBuffered(br *bufio.Reader, off, limit int64, buf []byte) (recordHeader, [recordHeaderSizeEncrypted]byte, []byte, []byte, error) {
+	var raw [recordHeaderSizeEncrypted]byte
+	if _, err := io.ReadFull(br, raw[:recordHeaderSize]); err != nil {
+		return recordHeader{}, raw, nil, buf, classifyRecordReadError(err)
+	}
+	hdr, err := parseRecordHeader(raw[:recordHeaderSize])
+	if err != nil {
+		return recordHeader{}, raw, nil, buf, err
+	}
+	if hdr.headerLen == recordHeaderSizeEncrypted {
+		if _, err := io.ReadFull(br, raw[recordHeaderSize:recordHeaderSizeEncrypted]); err != nil {
+			return recordHeader{}, raw, nil, buf, classifyRecordReadError(err)
+		}
+	}
+	if off < 0 || int64(hdr.size) > limit-off {
+		return recordHeader{}, raw, nil, buf, errs.Detail(ErrCorrupt, "record at %[1]d exceeds limit | 偏移 %[1]d 的记录超出上限", off)
+	}
+	if err := validateRecordHeader(hdr); err != nil {
+		return recordHeader{}, raw, nil, buf, err
+	}
+	if err := validatePayloadLength(hdr); err != nil {
+		return recordHeader{}, raw, nil, buf, err
+	}
+	if err := w.checkDecodedRecordLimit(hdr); err != nil {
+		return recordHeader{}, raw, nil, buf, err
+	}
+	payloadLen := int(hdr.size) - hdr.headerLen
+	buf = ensureCap(buf, payloadLen)
+	if payloadLen > 0 {
+		if _, err := io.ReadFull(br, buf[:payloadLen]); err != nil {
+			return recordHeader{}, raw, nil, buf, classifyRecordReadError(err)
+		}
+	}
+	crc := checksum(raw[recOffSize:hdr.headerLen])
+	crc = appendCRC(crc, buf[:payloadLen])
+	if got := binary.LittleEndian.Uint32(raw[recOffCRC:]); got != crc {
+		return recordHeader{}, raw, nil, buf, errs.Detail(ErrCorrupt, "record CRC mismatch at %[1]d | 偏移 %[1]d 的记录 CRC 不匹配", off)
+	}
+	return hdr, raw, buf[:payloadLen], buf, nil
+}
+
+// readRecordHeaderBuffered reads one record header from a forward-only stream
+// and discards its payload. Header-only scans (for example finding the last
+// encrypted key ID) then run at buffered sequential speed instead of one
+// positional read per record. | readRecordHeaderBuffered 从只向前的流读取一条
+// 记录头并丢弃负载。只扫描头部的路径（例如查找最后一个加密密钥 ID）因此按缓冲
+// 顺序读速度运行，而不是每条记录一次位置读。
+func (w *WAL) readRecordHeaderBuffered(br *bufio.Reader, off, limit int64) (recordHeader, error) {
+	var raw [recordHeaderSizeEncrypted]byte
+	if _, err := io.ReadFull(br, raw[:recordHeaderSize]); err != nil {
+		return recordHeader{}, classifyRecordReadError(err)
+	}
+	hdr, err := parseRecordHeader(raw[:recordHeaderSize])
+	if err != nil {
+		return recordHeader{}, err
+	}
+	if hdr.headerLen == recordHeaderSizeEncrypted {
+		if _, err := io.ReadFull(br, raw[recordHeaderSize:recordHeaderSizeEncrypted]); err != nil {
+			return recordHeader{}, classifyRecordReadError(err)
+		}
+	}
+	if off < 0 || int64(hdr.size) > limit-off {
+		return recordHeader{}, errs.Detail(ErrCorrupt, "record at %[1]d exceeds limit | 偏移 %[1]d 的记录超出上限", off)
+	}
+	if err := validateRecordHeader(hdr); err != nil {
+		return recordHeader{}, err
+	}
+	if err := validatePayloadLength(hdr); err != nil {
+		return recordHeader{}, err
+	}
+	if payloadLen := int(hdr.size) - hdr.headerLen; payloadLen > 0 {
+		if _, err := br.Discard(payloadLen); err != nil {
+			return recordHeader{}, classifyRecordReadError(err)
+		}
+	}
+	return hdr, nil
 }
 
 // scanSegment verifies records and markers from start to limit. base carries a
@@ -2174,13 +2329,26 @@ func (w *WAL) scanSegment(ctx context.Context, seg *segment, f *os.File, start, 
 	var pending txnPending
 	var corruptOff, corruptEnd int64
 	firstUser := base.recordCount == 0
+	// The scan is forward-only; a 256 KiB read-ahead turns two positional reads
+	// per record into one buffered stream per segment. | 扫描只向前；256 KiB 预读
+	// 把每条记录两次位置读变成每个分段一个缓冲流。
+	br := bufio.NewReaderSize(io.NewSectionReader(segmentReaderAt{w: w, f: f}, start, limit-start), 256<<10)
 	for off := start; off < limit; {
 		if err := ctx.Err(); err != nil {
 			return out, err
 		}
-		hdr, raw, payload, newBuf, err := w.readRawRecord(f, off, limit, buf)
+		hdr, raw, payload, newBuf, err := w.readRawRecordBuffered(br, off, limit, buf)
 		buf = newBuf
 		if err != nil {
+			// A storage failure is not evidence about the file's contents. Abort
+			// recovery instead of treating it as a torn or corrupt tail: the
+			// caller may truncate on that path, which would discard confirmed
+			// records after a transient read error. | 存储故障不是关于文件内容的
+			// 证据。中止恢复而不是当作撕裂/损坏尾：调用方可能在该路径截断，从而
+			// 在瞬时读错误后丢弃已确认记录。
+			if errors.Is(err, ErrStorage) {
+				return out, err
+			}
 			// A corrupt record followed by a self-CRC-valid commit marker means
 			// an acknowledged batch sits after the damage. Truncating would
 			// silently discard confirmed data; report corruption instead. A
@@ -2405,6 +2573,9 @@ func (w *WAL) verifyCheckpointPrefix(ctx context.Context, seg *segment, f *os.Fi
 	out, err := w.scanSegment(ctx, seg, f, int64(segmentHeaderSize), start,
 		scanBase{lastLSN: seg.baseLSN - 1, atHeader: true}, false)
 	if err != nil {
+		if errors.Is(err, ErrStorage) {
+			return err
+		}
 		return errs.WrapDetail(err, ErrCorrupt, "trusted checkpoint prefix is unreadable | 可信检查点前缀不可读")
 	}
 	if out.corrupt || out.truncated || out.truncateTo != start ||
@@ -2469,7 +2640,16 @@ func (w *WAL) hasValidCommitMarkerAfter(ctx context.Context, seg *segment, f *os
 				continue
 			}
 			hdr, raw, payload, _, err := w.readRawRecord(f, start, limit, nil)
-			if err != nil || hdr.flags&recordFlagCommitMark == 0 {
+			if err != nil {
+				// A read failure says nothing about whether a marker exists; do not
+				// let it turn into "no marker" and authorize truncation. | 读失败
+				// 无法证明标记是否存在；不得让它变成“没有标记”而授权截断。
+				if errors.Is(err, ErrStorage) {
+					return false, err
+				}
+				continue
+			}
+			if hdr.flags&recordFlagCommitMark == 0 {
 				continue
 			}
 			plain, err := w.plainControl(seg, start, hdr, raw[:hdr.headerLen], payload)

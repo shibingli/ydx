@@ -22,6 +22,11 @@ type faultEngine struct {
 	readCalls  atomic.Int64
 	failWrite  atomic.Int64
 	failSync   atomic.Int64
+	// failReadOff injects one storage error at this exact offset. It is set
+	// before Open and never mutated afterwards. | failReadOff 在该精确偏移注入一次
+	// 存储错误；在 Open 前设置，之后不再修改。
+	failReadOff int64
+	readFaulted atomic.Bool
 }
 
 func (e *faultEngine) take(calls, failAt *atomic.Int64) bool {
@@ -52,6 +57,10 @@ func (e *faultEngine) Sync(f *os.File) error {
 
 func (e *faultEngine) ReadAt(f *os.File, dst []byte, off int64) (int, error) {
 	e.readCalls.Add(1)
+	if e.failReadOff > 0 && off <= e.failReadOff && e.failReadOff < off+int64(len(dst)) &&
+		e.readFaulted.CompareAndSwap(false, true) {
+		return 0, errs.Wrap(errors.New("injected read fault"), ErrStorage)
+	}
 	total := 0
 	for total < len(dst) {
 		n, err := readAtOnce(f, dst[total:], off+int64(total))
@@ -252,5 +261,70 @@ func TestFaultConcurrentAppendsNoDeadlock(t *testing.T) {
 	defer w2.Close()
 	if err := w2.Verify(ctx); err != nil {
 		t.Fatalf("verify: %v", err)
+	}
+}
+
+// TestTransientReadErrorDoesNotTruncate verifies a recovered storage error is
+// never mistaken for a torn tail. Before this guard, Open would truncate the
+// file at the last commit marker and silently discard records that had already
+// been acknowledged and fsynced. |
+// TestTransientReadErrorDoesNotTruncate 验证恢复中的存储错误绝不会被当作撕裂尾。
+// 在此守卫之前，Open 会在最后一个提交标记处截断文件，静默丢弃已确认并 fsync 的记录。
+func TestTransientReadErrorDoesNotTruncate(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir, WithIOEngine(&faultEngine{}), WithSyncPolicy(SyncNever()), WithManifest(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := w.Append(ctx, Record{Key: []byte("k"), Data: []byte("value")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Drop the trusted full sidecar so recovery must read every record. |
+	// 删除可信完整侧车，迫使恢复读取每条记录。
+	if err := os.Remove(sidecarPath(dir, 1)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(segmentPath(dir, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pick the second user record, not a commit marker. | 选择第二条用户记录而非提交标记。
+	off := int64(segmentHeaderSize)
+	users := 0
+	failAt := int64(0)
+	for off+int64(recordHeaderSize) <= int64(len(data)) {
+		hdr, err := parseRecordHeader(data[off : off+int64(recordHeaderSize)])
+		if err != nil || hdr.size < recordHeaderSize || off+int64(hdr.size) > int64(len(data)) {
+			break
+		}
+		if hdr.flags&recordFlagCommitMark == 0 {
+			users++
+			if users == 2 {
+				failAt = off
+				break
+			}
+		}
+		off += int64(hdr.size)
+	}
+	if failAt == 0 {
+		t.Fatal("second user record not found")
+	}
+	before := int64(len(data))
+	engine := &faultEngine{failReadOff: failAt}
+	if _, err := Open(dir, WithIOEngine(engine), WithManifest(false)); !errors.Is(err, ErrStorage) {
+		t.Fatalf("Open err = %v, want ErrStorage", err)
+	}
+	after, err := os.Stat(segmentPath(dir, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Size() != before {
+		t.Fatalf("transient read error truncated segment from %d to %d bytes", before, after.Size())
 	}
 }

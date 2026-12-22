@@ -72,6 +72,89 @@ func TestQueryKeyIndex(t *testing.T) {
 	}
 }
 
+// TestQueryActiveSegmentUsesKeyIndex verifies an exact-Key query on the active
+// segment uses its in-memory index instead of scanning every record. The active
+// segment maintains the index under the same lock that publishes committed
+// records, so this is safe as well as fast. | TestQueryActiveSegmentUsesKeyIndex
+// 验证活动段的精确 Key 查询使用内存索引而不是逐记录扫描。活动段在同一把锁下维护
+// 索引并发布已提交记录，因此既安全又快速。
+func TestQueryActiveSegmentUsesKeyIndex(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir, WithKeyIndex(true), WithSegmentMaxBytes(1<<30), WithSyncPolicy(SyncNever()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	const records = 500
+	for i := 0; i < records; i++ {
+		key := []byte("hot")
+		if i%10 != 0 {
+			key = []byte("cold")
+		}
+		if _, err := w.Append(ctx, Record{Key: key, Data: []byte("payload")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := w.Stats().KeyIndexScans
+	count, err := w.Query(ctx, Query{Key: []byte("hot")}, nil)
+	if err != nil {
+		t.Fatalf("query hot: %v", err)
+	}
+	if count != records/10 {
+		t.Fatalf("hot count=%d want=%d", count, records/10)
+	}
+	if got := w.Stats().KeyIndexScans; got != before {
+		t.Fatalf("active key query scanned %d segments, want 0", got-before)
+	}
+	count, err = w.Query(ctx, Query{Key: []byte("missing")}, nil)
+	if err != nil || count != 0 {
+		t.Fatalf("missing count=%d err=%v", count, err)
+	}
+	if got := w.Stats().KeyIndexScans; got != before {
+		t.Fatalf("missing key query scanned %d segments, want 0", got-before)
+	}
+}
+
+// TestQueryKeyIndexRespectsFirstLSN verifies the indexed Key path applies the
+// same truncation floor as the linear path. Truncated records must never be
+// returned through the narrower exact-Key entry point. |
+// TestQueryKeyIndexRespectsFirstLSN 验证 Key 索引路径与线性路径应用同一截断下限；
+// 已截断记录绝不能从更窄的精确 Key 入口返回。
+func TestQueryKeyIndexRespectsFirstLSN(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	w, err := Open(dir, WithKeyIndex(true), WithSegmentMaxBytes(1<<30), WithSyncPolicy(SyncNever()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for i := 0; i < 10; i++ {
+		if _, err := w.Append(ctx, Record{Key: []byte("k"), Data: []byte("payload")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Truncate(6); err != nil {
+		t.Fatal(err)
+	}
+	var got []uint64
+	count, err := w.Query(ctx, Query{Key: []byte("k"), From: 1, To: 10}, func(rec Record) error {
+		got = append(got, rec.LSN)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if count != 5 || len(got) != 5 {
+		t.Fatalf("count=%d lsn=%v, want 5 records at or above FirstLSN", count, got)
+	}
+	for i, lsn := range got {
+		if want := uint64(6 + i); lsn != want {
+			t.Fatalf("lsn[%d]=%d, want %d", i, lsn, want)
+		}
+	}
+}
+
 func TestQueryKeyIndexWithEviction(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

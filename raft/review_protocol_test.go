@@ -44,7 +44,7 @@ func TestHeartbeatCommitCappedPerPeer(t *testing.T) {
 	}
 
 	n.outBuf = n.outBuf[:0]
-	n.heartbeatVoters(42)
+	n.heartbeatVoters(&readRound{id: 42})
 	if len(n.outBuf) != 2 {
 		t.Fatalf("round heartbeats = %d, want 2", len(n.outBuf))
 	}
@@ -56,7 +56,7 @@ func TestHeartbeatCommitCappedPerPeer(t *testing.T) {
 		if m.Commit != want {
 			t.Fatalf("peer %d commit = %d, want %d", m.To, m.Commit, want)
 		}
-		if id, ok := decodeRoundContext(m.Context); !ok || id != 42 {
+		if id, _, ok := decodeRoundContext(m.Context); !ok || id != 42 {
 			t.Fatalf("peer %d round context = %v", m.To, m.Context)
 		}
 	}
@@ -737,17 +737,18 @@ func TestEncryptedSnapshotFinalizeOffEventLoop(t *testing.T) {
 // 并从轮次开始时刻起算。
 func TestLeaseBoundUsesMinimumElectionTimeout(t *testing.T) {
 	n := &Node{
-		state:         StateLeader,
-		term:          2,
-		committed:     10,
-		electionTicks: 10,
-		tickInterval:  time.Millisecond,
-		metrics:       newMetrics(),
+		state:          StateLeader,
+		term:           2,
+		committed:      10,
+		termStartIndex: 1,
+		electionTicks:  10,
+		tickInterval:   time.Millisecond,
+		metrics:        newMetrics(),
 	}
 	started := time.Now().Add(-time.Second)
-	r := &readRound{id: 1, index: 10, startedAt: started, acks: map[NodeID]bool{1: true}}
+	r := &readRound{id: 1, index: 10, startedAt: started, acks: map[NodeID]uint64{1: ^uint64(0)}}
 	n.readRound = r
-	n.completeReadRound(r)
+	n.confirmReadRound(r, ^uint64(0))
 	want := started.Add(9 * time.Millisecond)
 	if !n.leaseUntil.Equal(want) {
 		t.Fatalf("leaseUntil = %v, want %v", n.leaseUntil, want)
@@ -778,7 +779,7 @@ func TestStepDownFailsActiveReadRound(t *testing.T) {
 		log:           &raftLog{firstIndex: 1},
 	}
 	done := make(chan readResult, 1)
-	r := &readRound{id: 7, index: 3, startedAt: time.Now(), acks: map[NodeID]bool{1: true},
+	r := &readRound{id: 7, index: 3, startedAt: time.Now(), acks: map[NodeID]uint64{1: ^uint64(0)},
 		reads: []*readRequest{{done: done}}}
 	n.readRound = r
 	n.becomeFollower(6, 0, false)
