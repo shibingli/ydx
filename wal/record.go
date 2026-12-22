@@ -385,13 +385,8 @@ type dedupRef struct {
 
 // encodeDedupRefPayload builds key || ref in one buffer. | encodeDedupRefPayload 在一个缓冲中构建 key || ref。
 func encodeDedupRefPayload(key []byte, ref dedupRef) []byte {
-	buf := make([]byte, len(key)+dedupRefBlockSize)
-	copy(buf, key)
-	off := len(key)
-	binary.LittleEndian.PutUint64(buf[off:], ref.offset)
-	buf[off+8] = ref.hashAlg
-	copy(buf[off+16:], ref.digest[:])
-	return buf
+	buf := make([]byte, 0, len(key)+dedupRefBlockSize)
+	return encodeDedupRefPayloadInto(buf, key, ref)
 }
 
 // parseDedupRefPayload decodes the reference block after a key. | parseDedupRefPayload 解码 Key 之后的引用块。

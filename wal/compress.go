@@ -102,10 +102,33 @@ func codecName(id byte) string {
 	}
 }
 
+// flateAppendWriter appends flate output to a caller buffer. Pooling the writer
+// avoids one bytes.Buffer allocation per compressed record. | flateAppendWriter
+// 把 flate 输出追加到调用方缓冲。池化该写入器可省去每条压缩记录的
+// bytes.Buffer 分配。
+type flateAppendWriter struct {
+	buf []byte
+}
+
+// Write appends p and reports success. | Write 追加 p 并报告成功。
+func (w *flateAppendWriter) Write(p []byte) (int, error) {
+	w.buf = append(w.buf, p...)
+	return len(p), nil
+}
+
+// flateReader is one pooled decompression reader and its byte source. |
+// flateReader 是一个池化解压读取器及其字节来源。
+type flateReader struct {
+	r  io.ReadCloser
+	br *bytes.Reader
+}
+
 // flateCodec is the built-in stdlib flate codec. | flateCodec 是内置的 stdlib flate 算法。
 type flateCodec struct {
-	pool  sync.Pool
-	level int
+	writers sync.Pool // *flate.Writer
+	readers sync.Pool // *flateReader
+	appends sync.Pool // *flateAppendWriter
+	level   int
 }
 
 // FlateCodec returns the built-in flate codec with the given level. Levels
@@ -125,30 +148,40 @@ func (c *flateCodec) ID() byte { return codecFlate }
 func (c *flateCodec) Compress(dst, src []byte) ([]byte, error) {
 	// Honor the Codec contract: append the compressed bytes to dst. | 遵守 Codec
 	// 约定：把压缩结果追加到 dst。
-	buf := bytes.NewBuffer(dst)
-	if extra := cap(dst) - len(dst); extra > 0 {
-		buf.Grow(extra)
+	aw, _ := c.appends.Get().(*flateAppendWriter)
+	if aw == nil {
+		aw = &flateAppendWriter{}
 	}
-	w, _ := c.pool.Get().(*flate.Writer)
+	aw.buf = dst
+	w, _ := c.writers.Get().(*flate.Writer)
 	if w == nil {
 		var err error
-		w, err = flate.NewWriter(buf, c.level)
+		w, err = flate.NewWriter(aw, c.level)
 		if err != nil {
+			aw.buf = nil
+			c.appends.Put(aw)
 			return nil, errs.Wrap(err, ErrCodecFailure)
 		}
 	} else {
-		w.Reset(buf)
+		w.Reset(aw)
 	}
 	if _, err := w.Write(src); err != nil {
-		c.pool.Put(w)
+		c.writers.Put(w)
+		aw.buf = nil
+		c.appends.Put(aw)
 		return nil, errs.Wrap(err, ErrCodecFailure)
 	}
 	if err := w.Close(); err != nil {
-		c.pool.Put(w)
+		c.writers.Put(w)
+		aw.buf = nil
+		c.appends.Put(aw)
 		return nil, errs.Wrap(err, ErrCodecFailure)
 	}
-	c.pool.Put(w)
-	return buf.Bytes(), nil
+	c.writers.Put(w)
+	out := aw.buf
+	aw.buf = nil
+	c.appends.Put(aw)
+	return out, nil
 }
 
 // Decompress writes exactly cap(dst) bytes into dst. | Decompress 向 dst 精确写入 cap(dst) 字节。
@@ -158,21 +191,36 @@ func (c *flateCodec) Decompress(dst, src []byte) ([]byte, error) {
 		expected = len(dst)
 	}
 	out := dst[:expected]
-	r := flate.NewReader(bytes.NewReader(src))
-	_, err := io.ReadFull(r, out)
+	fr, _ := c.readers.Get().(*flateReader)
+	if fr == nil {
+		fr = &flateReader{br: bytes.NewReader(nil)}
+	}
+	fr.br.Reset(src)
+	if fr.r == nil {
+		fr.r = flate.NewReader(fr.br)
+	} else if resetter, ok := fr.r.(flate.Resetter); ok {
+		if err := resetter.Reset(fr.br, nil); err != nil {
+			c.readers.Put(fr)
+			return nil, errs.Wrap(err, ErrCodecFailure)
+		}
+	} else {
+		_ = fr.r.Close()
+		fr.r = flate.NewReader(fr.br)
+	}
+	_, err := io.ReadFull(fr.r, out)
 	if err != nil {
-		_ = r.Close()
+		c.readers.Put(fr)
 		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return nil, errs.Detail(ErrCorrupt, "decompressed output is shorter than %[1]d | 解压输出短于 %[1]d", expected)
 		}
 		return nil, errs.Wrap(err, ErrCodecFailure)
 	}
 	var one [1]byte
-	if _, err := io.ReadFull(r, one[:]); err != io.EOF {
-		_ = r.Close()
+	if _, err := io.ReadFull(fr.r, one[:]); err != io.EOF {
+		c.readers.Put(fr)
 		return nil, errs.Detail(ErrCorrupt, "decompressed output is longer than %[1]d | 解压输出长于 %[1]d", expected)
 	}
-	_ = r.Close()
+	c.readers.Put(fr)
 	return out, nil
 }
 

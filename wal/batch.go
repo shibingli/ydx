@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"encoding/binary"
 	"errors"
 	"math"
 	"time"
@@ -92,7 +91,7 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		w.completeAll(reqs, appendResult{err: err})
 		return
 	}
-	now := time.Now().UnixNano()
+	now := commitClock().UnixNano()
 	if cap(w.planArena) < len(reqs) {
 		w.planArena = make([]reqPlan, len(reqs))
 	}
@@ -344,6 +343,15 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		w.completeAll(reqs, appendResult{err: err})
 		return
 	}
+	// Plan the batch-wide encoding resources before allocating record slots. |
+	// 在分配记录槽位前规划整批编码资源。
+	writeCtx, err := w.newBatchWriteCtx(plans, totalRecords, totalControls)
+	if err != nil {
+		w.setPoison(err)
+		w.completeAll(reqs, appendResult{err: err})
+		return
+	}
+	defer writeCtx.release(w.encrypted)
 	if cap(w.preparedArena) < totalRecords+totalControls {
 		w.preparedArena = make([]preparedRecord, totalRecords+totalControls)
 	}
@@ -403,11 +411,13 @@ plansLoop:
 		itemsBefore, userBefore := len(items), len(userItems)
 		userCountBefore, lastUserBefore := userCount, lastUserLSN
 		minTimeBefore, maxTimeBefore, haveTimeBefore := minTime, maxTime, haveTime
+		stagedBefore := writeCtx.stagedLen()
 		isolate := func(err error) bool {
-			if !errors.Is(err, ErrCodecFailure) {
+			if !errors.Is(err, ErrCodecFailure) && !errors.Is(err, errBatchArenaExhausted) {
 				return false
 			}
 			off, crc, nextLSN, slot = offBefore, crcBefore, nextLSNBefore, slotBefore
+			writeCtx.truncateStaged(stagedBefore)
 			for i := itemsBefore; i < len(items); i++ {
 				items[i] = nil
 			}
@@ -440,7 +450,7 @@ plansLoop:
 				if i < len(plan.timestamps) {
 					rec.Timestamp = plan.timestamps[i]
 				}
-				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, 0)
+				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, 0, writeCtx)
 				if err != nil {
 					if isolate(err) {
 						continue plansLoop
@@ -452,7 +462,9 @@ plansLoop:
 				items = append(items, p)
 				userItems = append(userItems, p)
 				off += int64(p.size)
-				crc = appendPreparedCRC(crc, p)
+				if !writeCtx.staged {
+					crc = appendPreparedCRC(crc, p)
+				}
 				if plan.writeFirst == 0 {
 					plan.writeFirst = lsn
 				}
@@ -479,7 +491,7 @@ plansLoop:
 				nextLSN++
 				rec := tx.records[i].rec
 				rec.Timestamp = tx.timestamps[i]
-				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, plan.txnSeq)
+				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, plan.txnSeq, writeCtx)
 				if err != nil {
 					if isolate(err) {
 						continue plansLoop
@@ -491,7 +503,9 @@ plansLoop:
 				items = append(items, p)
 				userItems = append(userItems, p)
 				off += int64(p.size)
-				crc = appendPreparedCRC(crc, p)
+				if !writeCtx.staged {
+					crc = appendPreparedCRC(crc, p)
+				}
 				if plan.writeFirst == 0 {
 					plan.writeFirst = lsn
 				}
@@ -518,7 +532,7 @@ plansLoop:
 				recordCount: uint64(len(tx.records)), bytes: uint64(tx.payloadBytes),
 				writeKeys: keys,
 			})
-			p, err := w.prepareControlRecord(takePrepared(arena, &slot), active, off, 0, plan.txnSeq, 0, codecTxnControl, 0, 0, ctrlPayload, now)
+			p, err := w.prepareControlRecord(takePrepared(arena, &slot), active, off, 0, plan.txnSeq, 0, codecTxnControl, 0, 0, ctrlPayload, now, writeCtx)
 			if err != nil {
 				w.setPoison(err)
 				w.completeAll(reqs, appendResult{err: err})
@@ -526,7 +540,9 @@ plansLoop:
 			}
 			items = append(items, p)
 			off += int64(p.size)
-			crc = appendPreparedCRC(crc, p)
+			if !writeCtx.staged {
+				crc = appendPreparedCRC(crc, p)
+			}
 			plan.txnInfo = TxnInfo{
 				TxnID: plan.txnSeq, CommitSeq: plan.txnSeq,
 				FirstLSN: plan.writeFirst, LastLSN: plan.writeLast,
@@ -560,8 +576,15 @@ plansLoop:
 	// 提交标记；负载放在已准备记录复用区中，稳态路径不分配堆缓冲。
 	markerOffset := off
 	marker := takePrepared(arena, &slot)
+	stagedBeforeMarker := writeCtx.stagedLen()
+	if writeCtx.staged {
+		// One checksum covers every staged byte before the marker; the marker
+		// then extends that checksum with its own bytes. | 一次校验覆盖标记前的
+		// 全部暂存字节；随后用标记自身字节扩展该校验。
+		crc = appendCRC(crc, writeCtx.stagedBytes())
+	}
 	encodeCommitMarkerPayloadInto(marker.inlinePayload[:], uint64(markerOffset), lastUserLSN, active.recordCount+userCount, crc)
-	marker, err := w.prepareControlRecord(marker, active, markerOffset, 0, 0, recordFlagCommitMark, codecNone, 0, 0, marker.inlinePayload[:], now)
+	marker, err = w.prepareControlRecord(marker, active, markerOffset, 0, 0, recordFlagCommitMark, codecNone, 0, 0, marker.inlinePayload[:], now, writeCtx)
 	if err != nil {
 		w.setPoison(err)
 		w.completeAll(reqs, appendResult{err: err})
@@ -569,19 +592,34 @@ plansLoop:
 	}
 	items = append(items, marker)
 	off += int64(marker.size)
-	crc = appendPreparedCRC(crc, marker)
+	if writeCtx.staged {
+		crc = appendCRC(crc, writeCtx.stagedBytes()[stagedBeforeMarker:])
+	} else {
+		crc = appendPreparedCRC(crc, marker)
+	}
 
-	nparts := 0
-	for _, p := range items {
-		nparts += p.nparts
-	}
-	if cap(w.partBuf) < nparts {
-		w.partBuf = make([][]byte, 0, nparts)
-	}
-	parts := w.partBuf[:0]
-	for _, p := range items {
-		for i := 0; i < p.nparts; i++ {
-			parts = append(parts, p.parts[i])
+	var parts [][]byte
+	if writeCtx.staged {
+		// A staged batch is already one contiguous byte stream, so it reaches
+		// the engine as a single part regardless of record count. | 暂存批次本
+		// 就是一段连续字节流，因此无论记录数多少都以单个分片交给引擎。
+		if cap(w.partBuf) < 1 {
+			w.partBuf = make([][]byte, 0, 1)
+		}
+		parts = append(w.partBuf[:0], writeCtx.stagedBytes())
+	} else {
+		nparts := 0
+		for _, p := range items {
+			nparts += p.nparts
+		}
+		if cap(w.partBuf) < nparts {
+			w.partBuf = make([][]byte, 0, nparts)
+		}
+		parts = w.partBuf[:0]
+		for _, p := range items {
+			for i := 0; i < p.nparts; i++ {
+				parts = append(parts, p.parts[i])
+			}
 		}
 	}
 	defer func() {
@@ -783,215 +821,6 @@ func appendPreparedCRC(crc uint32, p *preparedRecord) uint32 {
 	return crc
 }
 
-// prepareUserRecord encodes one user record. | prepareUserRecord 编码一条用户记录。
-// The caller must have validated rec already; commitBatch performs that check
-// once per request before any LSN is allocated. | 调用方必须已校验 rec；
-// commitBatch 在分配任何 LSN 之前按请求完成该检查。
-func (w *WAL) prepareUserRecord(p *preparedRecord, active *segment, off int64, rec Record, lsn, txnID uint64) (*preparedRecord, error) {
-	p.offset, p.lsn, p.txnID, p.timestamp = off, lsn, txnID, rec.Timestamp
-	p.key, p.data = rec.Key, rec.Data
-	headerFlags := recordHeaderFlags(rec.Flags)
-	keyLen, dataLen := uint32(len(rec.Key)), uint32(len(rec.Data))
-	var plain []byte
-	compressed := false
-	codec := codecNone
-	isRef := false
-	var refOffset uint64
-	if w.opts.dedupEnabled && len(rec.Data) >= w.opts.dedup.MinBytes && len(rec.Data) > dedupRefBlockSize {
-		p.digest = digestKeyData(w.hashAlg, rec.Key, rec.Data)
-		p.hasDigest = true
-		// Dedup references are forbidden inside transactions by the v1 format;
-		// store transaction records normally so they remain readable by older
-		// readers. Their digest is still recorded so later non-transaction
-		// records may reference them. | v1 格式禁止事务内的去重引用；事务记录按
-		// 普通记录存储以保持旧读者可读，同时记录摘要供之后的非事务记录引用。
-		if txnID == 0 {
-			if target, ok := w.dedup.lookup(p.digest); ok && target.offset < uint64(active.size) &&
-				target.keyLen == keyLen && target.dataLen == dataLen {
-				refPayload := encodeDedupRefPayload(rec.Key, dedupRef{offset: target.offset, hashAlg: byte(w.hashAlg), digest: p.digest})
-				plain = refPayload
-				isRef = true
-				refOffset = target.offset
-				headerFlags |= recordFlagDedupRef
-			} else {
-				p.ordinary = true
-			}
-		} else {
-			p.ordinary = true
-		}
-	} else {
-		p.ordinary = true
-	}
-	if !isRef && w.opts.compression.enabled() && len(rec.Key)+len(rec.Data) >= w.opts.compression.MinBytes {
-		if codecImpl, err := w.opts.compression.lookup(w.opts.compression.Active); err == nil && codecImpl != nil {
-			plain = append(plain, rec.Key...)
-			plain = append(plain, rec.Data...)
-			out, err := safeCompress(codecImpl, nil, plain)
-			if err != nil {
-				// Any codec error is isolated to the affected request; it must
-				// never poison the WAL before any byte is written. | 任何 codec
-				// 错误都只影响该请求；在写入任何字节前绝不能 poison WAL。
-				return nil, errs.Wrap(err, ErrCodecFailure)
-			}
-			if len(out) < len(plain) {
-				plain = out
-				compressed = true
-				codec = codecImpl.ID()
-				headerFlags |= recordFlagCompressed
-			}
-		}
-	}
-	if !isRef && !compressed {
-		if w.encrypted {
-			plain = make([]byte, 0, len(rec.Key)+len(rec.Data))
-			plain = append(plain, rec.Key...)
-			plain = append(plain, rec.Data...)
-		}
-	}
-	p.isRef = isRef
-	p.refOffset = refOffset
-	p.compressed = compressed
-	p.codec = codec
-	p.ordinary = p.ordinary && !isRef
-
-	var payload []byte
-	headerLen := recordHeaderSize
-	cipher := cipherNone
-	var keyID uint32
-	if w.encrypted {
-		bk, err := w.bound.key(w.activeKeyID)
-		if err != nil {
-			return nil, err
-		}
-		n, err := w.nonce.next()
-		if err != nil {
-			return nil, err
-		}
-		p.nonce = n
-		headerLen = recordHeaderSizeEncrypted
-		headerFlags |= recordFlagEncrypted
-		cipher = diskCipher(bk.suite)
-		keyID = bk.id
-		if plain == nil {
-			plain = make([]byte, 0, len(rec.Key)+len(rec.Data))
-			plain = append(plain, rec.Key...)
-			plain = append(plain, rec.Data...)
-		}
-		p.headerLen = headerLen
-		binaryPutHeader(p.header[:], uint32(headerLen+len(plain)+aeadTagSize), lsn, rec.Timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
-		copy(p.header[recOffNonce:], p.nonce[:])
-		aad := buildAAD(w.aadScratch[:0], w.walID, active.seq, off, p.header[4:headerLen])
-		payload = bk.aead.Seal(nil, p.nonce[:], plain, aad)
-		headerLen = recordHeaderSizeEncrypted
-	} else {
-		p.headerLen = recordHeaderSize
-		if plain != nil {
-			binaryPutHeader(p.header[:], uint32(recordHeaderSize+len(plain)), lsn, rec.Timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
-			payload = plain
-		} else {
-			binaryPutHeader(p.header[:], uint32(recordHeaderSize+len(rec.Key)+len(rec.Data)), lsn, rec.Timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
-		}
-	}
-	p.size = int(binary.LittleEndian.Uint32(p.header[recOffSize:]))
-	p.headerLen = headerLen
-	p.payload = payload
-	if payload != nil {
-		if len(payload) >= w.crcCombineMin() {
-			p.segmentCRC = fillRecordCRCParts(p.header[:headerLen], payload)
-			p.crcReady = true
-		} else {
-			fillRecordCRCPartsDirect(p.header[:headerLen], payload)
-		}
-		p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], payload, 2
-	} else {
-		// Omit empty Key or Data parts entirely. A missing part would otherwise
-		// cost an extra iovec on writev platforms and force compactParts to
-		// rebuild the slice on every batch. | 直接省略空的 Key 或 Data 分片；
-		// 否则在 writev 平台会多一个 iovec，并让 compactParts 每批重建切片。
-		switch {
-		case len(rec.Key) == 0 && len(rec.Data) == 0:
-			if len(rec.Key)+len(rec.Data) >= w.crcCombineMin() {
-				p.segmentCRC = fillRecordCRCParts(p.header[:headerLen], nil)
-				p.crcReady = true
-			} else {
-				fillRecordCRCPartsDirect(p.header[:headerLen], nil)
-			}
-			p.parts[0], p.nparts = p.header[:headerLen], 1
-		case len(rec.Key) == 0:
-			if len(rec.Data) >= w.crcCombineMin() {
-				p.segmentCRC = fillRecordCRCParts(p.header[:headerLen], rec.Data)
-				p.crcReady = true
-			} else {
-				fillRecordCRCPartsDirect(p.header[:headerLen], rec.Data)
-			}
-			p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], rec.Data, 2
-		case len(rec.Data) == 0:
-			if len(rec.Key) >= w.crcCombineMin() {
-				p.segmentCRC = fillRecordCRCParts(p.header[:headerLen], rec.Key)
-				p.crcReady = true
-			} else {
-				fillRecordCRCPartsDirect(p.header[:headerLen], rec.Key)
-			}
-			p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], rec.Key, 2
-		default:
-			if len(rec.Key)+len(rec.Data) >= w.crcCombineMin() {
-				p.segmentCRC = fillRecordCRCParts3(p.header[:headerLen], rec.Key, rec.Data)
-				p.crcReady = true
-			} else {
-				fillRecordCRCParts3Direct(p.header[:headerLen], rec.Key, rec.Data)
-			}
-			p.parts[0], p.parts[1], p.parts[2], p.nparts = p.header[:headerLen], rec.Key, rec.Data, 3
-		}
-	}
-	return p, nil
-}
-
-// prepareControlRecord encodes one control record. | prepareControlRecord 编码一条控制记录。
-func (w *WAL) prepareControlRecord(p *preparedRecord, active *segment, off int64, lsn, txnID uint64, headerFlags uint16, codec byte, keyLen, dataLen uint32, payload []byte, timestamp int64) (*preparedRecord, error) {
-	if len(payload) <= len(p.inlinePayload) {
-		// Keep small control payloads (the commit marker) inside the arena. | 把
-		// 小控制负载（提交标记）保存在复用区内。
-		copy(p.inlinePayload[:], payload)
-		payload = p.inlinePayload[:len(payload)]
-	}
-	p.offset, p.lsn, p.txnID, p.timestamp, p.payload = off, lsn, txnID, timestamp, payload
-	headerLen := recordHeaderSize
-	cipher := cipherNone
-	var keyID uint32
-	var out []byte
-	if w.encrypted {
-		bk, err := w.bound.key(w.activeKeyID)
-		if err != nil {
-			return nil, err
-		}
-		n, err := w.nonce.next()
-		if err != nil {
-			return nil, err
-		}
-		p.nonce = n
-		headerLen = recordHeaderSizeEncrypted
-		headerFlags |= recordFlagEncrypted
-		cipher = diskCipher(bk.suite)
-		keyID = bk.id
-		p.headerLen = headerLen
-		binaryPutHeader(p.header[:], uint32(headerLen+len(payload)+aeadTagSize), lsn, timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
-		copy(p.header[recOffNonce:], p.nonce[:])
-		aad := buildAAD(w.aadScratch[:0], w.walID, active.seq, off, p.header[4:headerLen])
-		out = bk.aead.Seal(nil, p.nonce[:], payload, aad)
-	} else {
-		p.headerLen = recordHeaderSize
-		binaryPutHeader(p.header[:], uint32(recordHeaderSize+len(payload)), lsn, timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
-		out = payload
-	}
-	p.size = int(binary.LittleEndian.Uint32(p.header[recOffSize:]))
-	p.payload = out
-	// Control payloads are tiny; a direct scan is cheaper than CRC combination. |
-	// 控制负载很小，直接扫描比 CRC 合并更便宜。
-	fillRecordCRCPartsDirect(p.header[:headerLen], out)
-	p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], out, 2
-	return p, nil
-}
-
 // headerSize returns the encoded record size. | headerSize 返回编码记录大小。
 func (p *preparedRecord) headerSize() uint32 {
 	return uint32(p.headerLen) + uint32(len(p.payload))
@@ -1019,35 +848,6 @@ func fillRecordCRCParts3Direct(header, key, data []byte) {
 	crc = appendCRC(crc, key)
 	crc = appendCRC(crc, data)
 	binaryPutU32(header[recOffCRC:], crc)
-}
-
-// fillRecordCRCParts computes CRC over header[4:] and one payload, stores the
-// record CRC in the header, and returns the CRC of the final record bytes. The
-// payload is scanned once; the segment contribution reuses that checksum via
-// crc32Combine. | fillRecordCRCParts 计算 header[4:] 与单个负载的 CRC，写入头部，
-// 并返回最终记录字节的 CRC。负载只扫描一次；分段贡献通过 crc32Combine 复用该校验。
-func fillRecordCRCParts(header, payload []byte) uint32 {
-	headerCRC := checksum(header[recOffSize:])
-	payloadCRC := checksum(payload)
-	payloadLen := int64(len(payload))
-	binaryPutU32(header[recOffCRC:], crc32Combine(headerCRC, payloadCRC, payloadLen))
-	// The segment checksum covers the final header including its CRC field. |
-	// 分段校验覆盖包含 CRC 字段的最终头部。
-	return crc32Combine(checksum(header), payloadCRC, payloadLen)
-}
-
-// fillRecordCRCParts3 computes CRC over header[4:], key and data, stores the
-// record CRC in the header, and returns the CRC of the final record bytes. |
-// fillRecordCRCParts3 计算 header[4:]、key 与 data 的 CRC，写入头部，并返回最终
-// 记录字节的 CRC。
-func fillRecordCRCParts3(header, key, data []byte) uint32 {
-	headerCRC := checksum(header[recOffSize:])
-	payloadCRC := crc32Combine(checksum(key), checksum(data), int64(len(data)))
-	payloadLen := int64(len(key) + len(data))
-	binaryPutU32(header[recOffCRC:], crc32Combine(headerCRC, payloadCRC, payloadLen))
-	// The segment checksum covers the final header including its CRC field. |
-	// 分段校验覆盖包含 CRC 字段的最终头部。
-	return crc32Combine(checksum(header), payloadCRC, payloadLen)
 }
 
 // binaryPutU32 writes a little-endian uint32. | binaryPutU32 写入小端 uint32。

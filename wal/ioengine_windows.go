@@ -18,6 +18,17 @@ import (
 // 按分片顺序写出：省去整条负载复制只多一两次 WriteAt，对大记录更划算。大小策略
 // 根据观测到的写延迟与复制带宽设置它。
 
+// Windows staging limits. maxStagingJoinBytes comes from the size policy; a
+// larger batch with many small parts is copied through a bounded chunk buffer
+// so the syscall count stays proportional to bytes instead of parts. |
+// Windows 暂存上限。maxStagingJoinBytes 来自大小策略；分片很多且分片较小的更大
+// 批次通过有界分块缓冲合并写出，使系统调用数随字节数而非分片数增长。
+const (
+	writeChunkJoinBytes   = 256 << 10
+	chunkJoinMinParts     = 512
+	chunkJoinMaxPartBytes = 4 << 10
+)
+
 // initPlatform records Windows capabilities. | initPlatform 记录 Windows 能力。
 func (e *defaultEngine) initPlatform() {
 	e.dirSyncDurable = false
@@ -40,10 +51,11 @@ func (e *defaultEngine) WriteAt(f *os.File, parts [][]byte, off int64, syncData 
 		// 多条小记录会为每个字段产生一个分片，逐 part 的 WriteFile 调用代价高几个
 		// 数量级。这类批次即使超过学习窗口也在上限内合并；少量大记录（分片少）仍走
 		// 直接路径，避免整批复制。
-		if !join && len(parts) >= 64 && total <= maxStagingJoinBytes {
-			join = true
+		if !join && len(parts) >= 64 {
+			join = total <= maxStagingJoinBytes
 		}
-		if join {
+		switch {
+		case join:
 			buf := buffpool.Get(int(total))
 			buf = buf[:total]
 			pos := 0
@@ -55,8 +67,19 @@ func (e *defaultEngine) WriteAt(f *os.File, parts [][]byte, off int64, syncData 
 			if err != nil {
 				return wrapStorage("WriteAt", err)
 			}
-		} else if err := writePartsPositional(f, parts, off); err != nil {
-			return wrapStorage("WriteAt", err)
+		case len(parts) >= chunkJoinMinParts && total <= int64(len(parts))*chunkJoinMaxPartBytes:
+			// Too large for one staging copy, but still many small parts: stream
+			// them through a bounded chunk buffer. A batch with large average
+			// parts keeps the direct path to avoid copying the whole payload. |
+			// 对单次暂存复制过大、但仍是大量小分片的批次：经有界分块缓冲顺序
+			// 写出。平均分片较大的批次保留直接路径，避免复制整个负载。
+			if err := writePartsChunkJoined(f, parts, off); err != nil {
+				return wrapStorage("WriteAt", err)
+			}
+		default:
+			if err := writePartsPositional(f, parts, off); err != nil {
+				return wrapStorage("WriteAt", err)
+			}
 		}
 	}
 	if syncData {
@@ -64,6 +87,44 @@ func (e *defaultEngine) WriteAt(f *os.File, parts [][]byte, off int64, syncData 
 			return wrapStorage("FlushFileBuffers", err)
 		}
 	}
+	return nil
+}
+
+// writePartsChunkJoined writes parts through a bounded staging buffer, flushing
+// one WriteFile per chunk. Chunk boundaries may fall inside a part; the running
+// explicit offset keeps every byte at its final position. | writePartsChunkJoined
+// 通过有界暂存缓冲写出分片，每块一次 WriteFile。块边界可能落在分片内部；递增的
+// 显式偏移保证每个字节落在最终位置。
+func writePartsChunkJoined(f *os.File, parts [][]byte, off int64) error {
+	buf := buffpool.Get(writeChunkJoinBytes)
+	chunk := cap(buf)
+	if chunk == 0 {
+		chunk = writeChunkJoinBytes
+		buf = make([]byte, 0, chunk)
+	}
+	pos := 0
+	for _, p := range parts {
+		for len(p) > 0 {
+			if pos == chunk {
+				if err := writeFullAtRaw(f, buf[:pos], off); err != nil {
+					buffpool.Put(buf[:0])
+					return err
+				}
+				off += int64(pos)
+				pos = 0
+			}
+			n := copy(buf[pos:chunk], p)
+			pos += n
+			p = p[n:]
+		}
+	}
+	if pos > 0 {
+		if err := writeFullAtRaw(f, buf[:pos], off); err != nil {
+			buffpool.Put(buf[:0])
+			return err
+		}
+	}
+	buffpool.Put(buf[:0])
 	return nil
 }
 
