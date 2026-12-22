@@ -12,6 +12,71 @@ import (
 	tidwal "github.com/tidwall/wal"
 )
 
+// BenchmarkYdxAppendBatch512Encrypted measures the encrypted direct path,
+// including the in-place AEAD seal. | BenchmarkYdxAppendBatch512Encrypted 测量
+// 加密直写路径，包括就地 AEAD 封装。
+func BenchmarkYdxAppendBatch512Encrypted(b *testing.B) {
+	dir := b.TempDir()
+	ring, err := ydxwal.NewKeyRing(1, ydxwal.Key{
+		ID: 1, Suite: ydxwal.SuiteAESGCM, Bytes: make([]byte, 32),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	w, err := ydxwal.Open(dir, ydxwal.WithSegmentMaxBytes(1<<30),
+		ydxwal.WithCheckpointBytes(1<<30), ydxwal.WithEncryption(ring))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	batch := make([]ydxwal.Record, 512)
+	for i := range batch {
+		batch[i] = ydxwal.Record{Data: benchPayload}
+	}
+	b.SetBytes(int64(len(benchPayload) * len(batch)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := w.AppendBatch(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkYdxAppendBatch512EncryptedNoSync measures the same encrypted path
+// without per-batch fsync. | BenchmarkYdxAppendBatch512EncryptedNoSync 测量同一
+// 加密路径但每批不做 fsync。
+func BenchmarkYdxAppendBatch512EncryptedNoSync(b *testing.B) {
+	dir := b.TempDir()
+	ring, err := ydxwal.NewKeyRing(1, ydxwal.Key{
+		ID: 1, Suite: ydxwal.SuiteAESGCM, Bytes: make([]byte, 32),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	w, err := ydxwal.Open(dir, ydxwal.WithSegmentMaxBytes(1<<30),
+		ydxwal.WithCheckpointBytes(1<<30), ydxwal.WithEncryption(ring),
+		ydxwal.WithSyncPolicy(ydxwal.SyncNever()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	batch := make([]ydxwal.Record, 512)
+	for i := range batch {
+		batch[i] = ydxwal.Record{Data: benchPayload}
+	}
+	b.SetBytes(int64(len(benchPayload) * len(batch)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := w.AppendBatch(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 var benchPayload = make([]byte, 256)
 
 func init() {
