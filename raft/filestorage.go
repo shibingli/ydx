@@ -104,6 +104,22 @@ type FileStorageOptions struct {
 	// tests where crash durability is not under test. | NoSync 关闭 fsync，仅用于
 	// 不测试崩溃持久性的临时基准与测试。
 	NoSync bool
+	// DurableHighWater enables the WAL's independent two-slot high-water file.
+	// It detects an external truncation to a commit-marker boundary or a stale
+	// copy rollback and refuses to reuse acknowledged LSNs. Every SyncAlways WAL
+	// group commit pays one extra small fsync; leave it off only when the
+	// directory is trusted and throughput dominates. | DurableHighWater 启用 WAL
+	// 独立双槽高水位文件，可检测把目录外部截断到提交标记边界或旧副本回滚，并拒绝复用
+	// 已确认 LSN。每个 SyncAlways WAL 组提交额外付一次小型 fsync；仅在目录可信且吞吐
+	// 优先时关闭。
+	DurableHighWater bool
+	// MetadataMAC authenticates META, the recovery anchor, the durable high-water
+	// file and BACKUP.snap with HMAC-SHA256 derived from the encryption keys. It
+	// requires Encryption and writes the new authenticated metadata versions, so
+	// older binaries cannot read the directory afterwards. | MetadataMAC 使用由
+	// 加密密钥派生的 HMAC-SHA256 认证 META、恢复锚点、持久高水位文件与 BACKUP.snap。
+	// 它要求启用加密并写入新的认证元数据版本，旧二进制之后无法读取该目录。
+	MetadataMAC bool
 	// SnapshotChecksum selects the integrity check for new snapshot images.
 	// Existing v1/v2 plaintext and v3 encrypted files remain readable; new
 	// plaintext files use v4 with a header digest, and encrypted files use v5 with
@@ -134,6 +150,8 @@ type FileStorage struct {
 	hsMu             sync.Mutex
 	snapshotChecksum SnapshotChecksum
 	noSync           bool
+	durableHighWater bool
+	metadataMAC      bool
 	loaded           bool
 	closed           bool
 	hsClosed         bool
@@ -158,6 +176,16 @@ func NewFileStorage(opts FileStorageOptions) (*FileStorage, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opts.MetadataMAC && len(opts.Encryption.Keys) == 0 {
+		cipher.wipe()
+		return nil, errs.Detail(ErrInvalidConfig,
+			"MetadataMAC requires FileStorageOptions.Encryption | MetadataMAC 要求启用 FileStorageOptions.Encryption")
+	}
+	if opts.MetadataMAC && opts.Encryption.Targets != 0 && opts.Encryption.Targets&EncryptWAL == 0 {
+		cipher.wipe()
+		return nil, errs.Detail(ErrInvalidConfig,
+			"MetadataMAC requires the WAL encryption target | MetadataMAC 要求启用 WAL 加密目标")
+	}
 	walDir := opts.WALDir
 	if walDir == "" {
 		walDir = filepath.Join(opts.Dir, walDirName)
@@ -172,6 +200,8 @@ func NewFileStorage(opts FileStorageOptions) (*FileStorage, error) {
 		snapDir:          snapDir,
 		hsPath:           filepath.Join(opts.Dir, hardStateFileName),
 		noSync:           opts.NoSync,
+		durableHighWater: opts.DurableHighWater,
+		metadataMAC:      opts.MetadataMAC,
 		segmentSize:      opts.SegmentSize,
 		sizePolicy:       opts.SizePolicy,
 		snapshotKeep:     opts.SnapshotKeep,
@@ -318,7 +348,8 @@ func (s *FileStorage) Load() (Recovery, error) {
 // loadLocked opens the snapshot referenced by the WAL and replays segments.
 // | loadLocked 打开 WAL 引用的快照并重放分段。
 func (s *FileStorage) loadLocked() (Recovery, error) {
-	w, rec, marker, err := openWALStore(s.walDir, s.noSync, s.segmentSize, s.sizePolicy, s.cipher)
+	w, rec, marker, err := openWALStore(s.walDir, s.noSync, s.segmentSize, s.sizePolicy,
+		s.cipher, s.durableHighWater, s.metadataMAC)
 	if err != nil {
 		return Recovery{}, err
 	}

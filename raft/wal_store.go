@@ -82,7 +82,7 @@ type walStore struct {
 // openWALStore opens the ydx/wal directory and replays every committed record.
 // | openWALStore 打开 ydx/wal 目录并重放全部已提交记录。
 func openWALStore(dir string, noSync bool, segmentSize int64, policy wal.SizePolicy,
-	cipher *dataCipher) (*walStore, walRecovery, snapshotMarker, error) {
+	cipher *dataCipher, durableHighWater, metadataMAC bool) (*walStore, walRecovery, snapshotMarker, error) {
 	opts := []wal.Option{
 		wal.WithSegmentMaxBytes(segmentSize),
 		wal.WithSizePolicy(policy),
@@ -103,6 +103,17 @@ func openWALStore(dir string, noSync bool, segmentSize int64, policy wal.SizePol
 		if cipher.allowPlaintextWAL {
 			opts = append(opts, wal.WithAllowPlaintext(true))
 		}
+		if metadataMAC {
+			// Derive the metadata key from every master key in the ring. The
+			// authenticated metadata versions make an older raft binary refuse the
+			// directory instead of silently ignoring the tags. | 从密钥环中的每个主密钥
+			// 派生元数据密钥。认证元数据版本会让旧 raft 二进制拒绝目录，而不是静默忽略
+			// 标签。
+			opts = append(opts, wal.WithMetadataMAC(true))
+		}
+	}
+	if durableHighWater {
+		opts = append(opts, wal.WithDurableHighWater(true))
 	}
 	if noSync {
 		// NoSync explicitly trades durability for throughput; flushing a whole
