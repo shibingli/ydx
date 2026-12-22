@@ -29,7 +29,7 @@ func RestoreDir(ctx context.Context, backupDir, walDir string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	data, err := os.ReadFile(filepath.Join(backupDir, backupSnapshotName))
+	data, err := readFileLimited(filepath.Join(backupDir, backupSnapshotName), maxBackupSnapshotBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return errs.Detail(ErrNotFound, "backup snapshot is missing in %s | 备份目录 %s 缺少 BACKUP.snap", backupDir, backupDir)
@@ -213,7 +213,7 @@ func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta) erro
 // copyBackupIndex copies an optional sidecar and verifies its CRC. | copyBackupIndex
 // 复制可选侧车并校验其 CRC。
 func copyBackupIndex(ctx context.Context, src, dst string, wantCRC uint32) error {
-	data, err := os.ReadFile(src)
+	data, err := readFileLimited(src, maxSidecarBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil

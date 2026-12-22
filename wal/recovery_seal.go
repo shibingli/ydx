@@ -102,13 +102,18 @@ func (w *WAL) reconcileSealedSegments(segs map[uint64]*segment, retired *retired
 			accepted = true
 			continue
 		}
-		// A sealed segment is rescanned when its bytes were never proven
-		// durable, or when the file no longer matches its summary. |
-		// 封段字节从未证明持久化，或文件已与摘要不一致时必须重扫。
+		// A sealed segment is rescanned unless durable metadata proves its bytes
+		// were synchronized at seal. Matching the file size is not proof: a WAL
+		// created with NoSync can be reopened by an opener whose default is
+		// sync-on-rotate, and trusting the opener's option would silently accept
+		// bytes that never reached stable storage. | 除非持久元数据证明封段字节在
+		// 封印时已同步，否则必须重扫。文件大小一致不是证据：以 NoSync 创建的 WAL
+		// 可能被默认轮转同步的打开方重开，信任打开方选项会静默接受从未到达稳定存储
+		// 的字节。
 		seg.metaMu.RLock()
 		synced := seg.syncedSeal
 		seg.metaMu.RUnlock()
-		if info.Size() == seg.size && (synced || w.opts.syncOnRotate) {
+		if info.Size() == seg.size && synced {
 			continue
 		}
 		// Strictness follows the opener's durability expectation: a NoSync
@@ -118,7 +123,7 @@ func (w *WAL) reconcileSealedSegments(segs map[uint64]*segment, retired *retired
 		// 打开方的持久性预期：NoSync 部署仍接受尾丢失，默认轮转同步配置则拒绝
 		// 静默丢弃封段字节。提交标记佐证在 NoSync 下仍使用已同步标记。
 		strictLoss := w.opts.syncOnRotate
-		confirmedEvidence := synced || w.opts.syncOnRotate
+		confirmedEvidence := synced
 		protected, err := w.rescanSealedSegment(seg, info.Size(), state, strictLoss, confirmedEvidence, walID, manifestRecovered)
 		if err != nil {
 			return accepted, err
@@ -221,12 +226,13 @@ func (w *WAL) rescanSealedSegment(seg *segment, fileSize int64, state *metaState
 	seg.metaMu.RUnlock()
 	var confirmedLast uint64
 	var confirmedEnd int64
-	// A synced seal, or the default sync-on-rotate protocol, means every marker
-	// within the durable seal size is acknowledged; a self-consistent marker
-	// after damage is then confirmed corruption. Explicit NoSync segments
-	// without seal evidence keep truncating unconfirmed tails. |
-	// 已同步封印或默认轮转同步协议意味着封印大小内的每个标记都已确认；损坏后的
-	// 自洽标记因此属于已确认损坏。无封印证据的显式 NoSync 分段仍截断未确认尾部。
+	// Only a persisted synced seal means every marker within the durable seal
+	// size is acknowledged; a self-consistent marker after damage is then
+	// confirmed corruption. Segments without that evidence keep truncating
+	// unconfirmed tails, even when the opener default would sync on rotation. |
+	// 只有持久化的已同步封印才意味着封印大小内的每个标记都已确认；损坏后的自洽标记
+	// 因此属于已确认损坏。没有该证据的分段仍截断未确认尾部，即使打开方默认在轮转时
+	// 同步。
 	if confirmedEvidence {
 		confirmedLast = math.MaxUint64
 		confirmedEnd = oldSize

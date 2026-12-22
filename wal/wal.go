@@ -1235,7 +1235,16 @@ func (w *WAL) beginRead() error {
 		w.readersActive.Add(-1)
 		w.readMu.Lock()
 		w.readLeases--
+		// A concurrent Close may have marked the reader closed while this lease
+		// was held. Mirror endRead's idle check, otherwise the directory lock and
+		// a custom IOEngine would stay open until finalization. | 并发 Close 可能在
+		// 该租约持有期间标记读取关闭。这里必须与 endRead 一样检查空闲，否则目录锁与
+		// 自定义 IOEngine 会一直保持到终结器运行。
+		idle := w.readClosed && w.readLeases == 0
 		w.readMu.Unlock()
+		if idle {
+			w.closeEngine()
+		}
 		return err
 	}
 	return nil

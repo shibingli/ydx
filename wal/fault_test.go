@@ -27,6 +27,10 @@ type faultEngine struct {
 	// 存储错误；在 Open 前设置，之后不再修改。
 	failReadOff int64
 	readFaulted atomic.Bool
+	// partialBytes makes the injected write failure leave a prefix on disk, as a
+	// full disk does. Zero fails before writing. | partialBytes 让注入的写失败像
+	// 磁盘写满一样先在磁盘留下一个前缀。零表示写入前失败。
+	partialBytes int
 }
 
 func (e *faultEngine) take(calls, failAt *atomic.Int64) bool {
@@ -37,6 +41,25 @@ func (e *faultEngine) take(calls, failAt *atomic.Int64) bool {
 
 func (e *faultEngine) WriteAt(f *os.File, parts [][]byte, off int64, syncData bool) error {
 	if e.take(&e.writeCalls, &e.failWrite) {
+		if e.partialBytes > 0 {
+			// A full device accepts part of the write before reporting ENOSPC. |
+			// 写满的设备会在报告 ENOSPC 前接受部分写入。
+			remain := e.partialBytes
+			at := off
+			for _, p := range parts {
+				if remain <= 0 {
+					break
+				}
+				if remain < len(p) {
+					p = p[:remain]
+				}
+				if _, err := f.WriteAt(p, at); err != nil {
+					break
+				}
+				at += int64(len(p))
+				remain -= len(p)
+			}
+		}
 		return errs.Wrap(errors.New("injected write fault"), ErrStorage)
 	}
 	if err := writePartsSequential(f, parts, off); err != nil {

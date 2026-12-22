@@ -15,6 +15,19 @@ import (
 // 复用区，避免长期占用峰值内存。
 const preparedArenaKeep = 4096
 
+// Pooled batch slices are retained only up to these sizes. A single huge batch
+// must not make every later batch clear a peak-sized backing array; beyond the
+// limit the slice is dropped so the GC can reclaim it. Within the limit only the
+// used range is cleared, because the unused tail was already cleared when it was
+// last used. | 复用批次切片只保留到这些上限。单次超大批次不得让后续每批都清零一块
+// 峰值大小的底层数组；超过上限直接丢弃，由 GC 回收。未超限时只清零已用区间，因为
+// 未用尾部在上次使用时已经清零。
+const (
+	planArenaKeep = 4096
+	itemBufKeep   = 1 << 14
+	partBufKeep   = 1 << 16
+)
+
 // takePrepared returns one zeroed record slot from the writer arena. | takePrepared
 // 从写入复用区取一个清零的记录槽位。
 func takePrepared(arena []preparedRecord, slot *int) *preparedRecord {
@@ -94,10 +107,19 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		reqs[i].plan = plans[i]
 	}
 	defer func() {
-		// Do not keep recycled request pointers in the unused arena tail. | 不
-		// 在复用区尾部保留已归还请求的指针。
-		for i := len(reqs); i < len(w.planArena); i++ {
-			w.planArena[i] = reqPlan{}
+		// Clear only what this batch used; the retained tail was cleared when it
+		// was last used, and over-limit buffers are dropped instead of being
+		// wiped on every later batch. | 只清零本批使用的部分；保留的尾部在上次
+		// 使用时已清零，超限缓冲直接丢弃，而不是让后续每批都清零。
+		clear(plans)
+		w.planPtrs = plans[:0]
+		if cap(plans) > planArenaKeep {
+			w.planPtrs = nil
+		}
+		clear(planValues)
+		w.planArena = planValues[:0]
+		if cap(planValues) > planArenaKeep {
+			w.planArena = nil
 		}
 	}()
 	// Validate every record before allocating an LSN. A malformed request fails
@@ -563,25 +585,25 @@ plansLoop:
 		}
 	}
 	defer func() {
-		// Clear the full capacity, not just the used length: reslicing to zero
-		// keeps the tail reachable and would pin caller Key/Data or arena
-		// pointers across batches. | 清空整个容量而非已用长度：reslice 到零长度
-		// 后尾部仍可达，会在批次之间钉住调用方 Key/Data 或 arena 指针。
-		fullParts := parts[:cap(parts)]
-		for i := range fullParts {
-			fullParts[i] = nil
-		}
-		fullItems := items[:cap(items)]
-		for i := range fullItems {
-			fullItems[i] = nil
-		}
-		fullUser := userItems[:cap(userItems)]
-		for i := range fullUser {
-			fullUser[i] = nil
-		}
+		// Clear the used ranges only. Retained buffers keep a nil tail because it
+		// was cleared when last used; peak-sized buffers are dropped instead of
+		// being wiped on every subsequent batch. | 只清零已用区间。保留缓冲的尾部在
+		// 上次使用时已清零；峰值大小的缓冲直接丢弃，而不是让后续每批都清零。
+		clear(parts)
+		clear(items)
+		clear(userItems)
 		w.partBuf = parts[:0]
+		if cap(parts) > partBufKeep {
+			w.partBuf = nil
+		}
 		w.itemBuf = items[:0]
+		if cap(items) > itemBufKeep {
+			w.itemBuf = nil
+		}
 		w.userItemBuf = userItems[:0]
+		if cap(userItems) > itemBufKeep {
+			w.userItemBuf = nil
+		}
 	}()
 	syncNow := w.opts.syncPolicy.Mode == SyncModeAlways
 	if err := w.writeParts(active.f, parts, baseOff, int(off-baseOff), syncNow); err != nil {

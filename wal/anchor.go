@@ -377,7 +377,15 @@ func decodeAnchor(data []byte) (anchorState, bool, error) {
 		activeKeyKCV: binary.LittleEndian.Uint64(data[ancOffActiveKCV:]),
 	}
 	copy(a.walID[:], data[ancOffWalID:])
-	if a.flags&^metaKnownFlags != 0 || a.generation == 0 || a.nextSeq == 0 ||
+	if a.flags&^metaKnownFlags != 0 {
+		// Unknown flag bits mean the anchor was written by a newer binary. Fail
+		// closed instead of silently discarding the only surviving copy when META
+		// and MANIFEST are later lost. | 未知标志位表示锚点由更新版本写入。失败关闭，
+		// 而不是在 META 与 MANIFEST 之后丢失时静默丢弃唯一存活的副本。
+		return anchorState{}, false, errs.Detail(ErrUnsupported,
+			"recovery anchor flags 0x%[1]04x | 恢复锚点 flags 0x%[1]04x", a.flags)
+	}
+	if a.generation == 0 || a.nextSeq == 0 ||
 		a.firstLSN == 0 || a.nextLSN < a.firstLSN || a.walID == ([16]byte{}) {
 		return anchorState{}, false, nil
 	}
@@ -460,9 +468,27 @@ func openAnchorStore(path string, mode os.FileMode) (*anchorStore, error) {
 		}
 		if errors.Is(err, ErrCorrupt) {
 			// The anchor is a redundant copy; an oversized or structurally
-			// unusable file is rebuilt from META/MANIFEST instead of blocking Open. |
-			// 锚点是冗余副本；超大或结构不可用的文件会从 META/MANIFEST 重建，而不是
-			// 阻塞 Open。
+			// unusable file is rebuilt from META/MANIFEST instead of blocking Open.
+			// Writable opens also shrink it so it can accept the next generation;
+			// otherwise the file would stay unreadable forever while META keeps
+			// claiming an anchor exists. | 锚点是冗余副本；超大或结构不可用的文件会从
+			// META/MANIFEST 重建，而不是阻塞 Open。可写打开还会收缩该文件，使其能接受
+			// 下一代；否则 META 一直声称存在锚点，而文件永远不可读。
+			if mode != 0 {
+				f, openErr := os.OpenFile(path, os.O_RDWR, mode)
+				if openErr != nil {
+					return nil, errs.WrapDetail(openErr, ErrStorage, "open oversized recovery anchor | 打开超大恢复锚点失败")
+				}
+				truncErr := f.Truncate(int64(anchorFileSize))
+				if truncErr == nil {
+					truncErr = f.Sync()
+				}
+				_ = f.Close()
+				if truncErr != nil {
+					return nil, errs.WrapDetail(truncErr, ErrStorage, "shrink oversized recovery anchor | 收缩超大恢复锚点失败")
+				}
+				return s, nil
+			}
 			return s, nil
 		}
 		return nil, errs.WrapDetail(err, ErrStorage, "read recovery anchor | 读取恢复锚点失败")
@@ -512,6 +538,15 @@ func (s *anchorStore) write(st anchorState) error {
 		if err := s.f.Truncate(int64(anchorFileSize)); err != nil {
 			return errs.WrapDetail(err, ErrStorage, "size recovery anchor | 扩展恢复锚点失败")
 		}
+	} else if info.Size() > int64(anchorFileSize) {
+		// A previous version or external writer left an oversized file. Shrink it
+		// before the in-place slot write so the next open can decode it again. |
+		// 旧版本或外部写入方留下了超大文件。在写入槽前收缩，使下次打开能再次解码。
+		if err := s.f.Truncate(int64(anchorFileSize)); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "shrink recovery anchor | 收缩恢复锚点失败")
+		}
+		s.has = false
+		s.slot = -1
 	}
 	slot := 0
 	if s.has {

@@ -134,7 +134,7 @@ func decodeManifestRecord(p []byte) (manifestRecord, error) {
 	switch r.kind {
 	case manifestKindSegment, manifestKindRetire, manifestKindCheckpoint, manifestKindTruncate, manifestKindCreated:
 	default:
-		return manifestRecord{}, errs.Detail(ErrCorrupt, "unknown manifest kind %[1]d | 未知 MANIFEST 类型 %[1]d", r.kind)
+		return manifestRecord{}, errs.Detail(ErrUnsupported, "unknown manifest kind %[1]d | 未知 MANIFEST 类型 %[1]d", r.kind)
 	}
 	if r.walID == ([16]byte{}) {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "manifest walID is zero | MANIFEST walID 为零")
@@ -444,7 +444,7 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 	shardBytes := make([]int64, 0, len(names))
 	for _, name := range names {
 		path := filepath.Join(m.dir, name)
-		data, err := os.ReadFile(path)
+		data, err := readFileLimited(path, m.shardLimit())
 		if err != nil {
 			return nil, false, false, errs.WrapDetail(err, ErrStorage, "read %s | 读取 %s 失败", path, path)
 		}
@@ -660,10 +660,25 @@ func (m *manifest) closeCurrentLocked() error {
 	return nil
 }
 
+// shardLimit bounds one manifest shard by its configured record count. A shard
+// holds only fixed-size headers, so anything beyond the limit is corruption or
+// tampering and must not be read into memory. | shardLimit 按配置的记录数限制单个
+// manifest 分片。分片只包含定长头部，超过上限的文件属于损坏或篡改，绝不能读入内存。
+func (m *manifest) shardLimit() int64 {
+	records := int64(m.shardRecords)
+	if records < 1 {
+		records = 1
+	}
+	// Two extra records absorb a rotation that creates the next shard just after
+	// the threshold was checked. | 额外两条记录用于吸收在阈值检查后立即切换到下一
+	// 分片的边界情况。
+	return (records + 2) * int64(manifestHeaderSize)
+}
+
 // staleRatio estimates the stale ratio of a closed shard. | staleRatio 估算已关闭 shard 的陈旧比例。
 func (m *manifest) staleRatio(index int) float64 {
 	path := filepath.Join(m.dir, manifestShardName(index))
-	data, err := os.ReadFile(path)
+	data, err := readFileLimited(path, m.shardLimit())
 	if err != nil || len(data) == 0 {
 		return 0
 	}
@@ -718,7 +733,7 @@ func (m *manifest) liveRecordCount(index int, data []byte) int {
 // 只保留 live 记录重写一个已关闭 shard。
 func (m *manifest) compactShardLocked(index int) error {
 	path := filepath.Join(m.dir, manifestShardName(index))
-	data, err := os.ReadFile(path)
+	data, err := readFileLimited(path, m.shardLimit())
 	if err != nil {
 		return err
 	}

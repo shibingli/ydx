@@ -578,7 +578,13 @@ const (
 	backupMagic      = "YDXBAK01"
 	backupVersion    = uint16(1)
 	backupHeaderSize = uint32(80)
-	backupCRCOffset  = 76
+	// maxBackupSnapshotBytes bounds BACKUP.snap. The file lists segments and
+	// sidecar metadata, so a legitimate snapshot is far smaller; reading an
+	// unbounded file from an untrusted backup directory could exhaust memory. |
+	// maxBackupSnapshotBytes 限制 BACKUP.snap。该文件只列出分段与侧车元数据，正规
+	// 快照远小于该值；从不可信备份目录读取无上限文件可能耗尽内存。
+	maxBackupSnapshotBytes = int64(64 << 20)
+	backupCRCOffset        = 76
 )
 
 // backupTargetID hashes a stable target string. | backupTargetID 对稳定目标字符串做哈希。
@@ -607,7 +613,7 @@ func writeBackupMarker(path string, targetID [16]byte, meta SegmentMeta, mode os
 // validBackupMarker reports whether path holds a marker for meta. | validBackupMarker
 // 返回 path 是否保存了 meta 的有效标记。
 func validBackupMarker(path string, targetID [16]byte, meta SegmentMeta) bool {
-	data, err := os.ReadFile(path)
+	data, err := readFileLimited(path, int64(backupHeaderSize))
 	if err != nil || len(data) != int(backupHeaderSize) {
 		return false
 	}
@@ -853,7 +859,7 @@ func (b *dirBackup) Backup(ctx context.Context, bundle SegmentBundle) error {
 	if bundle.Index != nil {
 		idxPath := filepath.Join(b.dir, fmt.Sprintf(indexNameFormat, bundle.Meta.Seq))
 		copyIdx := true
-		if data, err := os.ReadFile(idxPath); err == nil && bundle.Meta.IdxCRC != 0 && checksum(data) == bundle.Meta.IdxCRC {
+		if data, err := readFileLimited(idxPath, maxSidecarBytes); err == nil && bundle.Meta.IdxCRC != 0 && checksum(data) == bundle.Meta.IdxCRC {
 			copyIdx = false
 		}
 		if copyIdx {
@@ -899,7 +905,7 @@ func (b *dirBackup) BackupSnapshot(ctx context.Context, set BackupSet) error {
 		}
 		if m.IdxCRC != 0 {
 			idxPath := filepath.Join(b.dir, fmt.Sprintf(indexNameFormat, m.Seq))
-			if data, err := os.ReadFile(idxPath); err == nil && checksum(data) != m.IdxCRC {
+			if data, err := readFileLimited(idxPath, maxSidecarBytes); err == nil && checksum(data) != m.IdxCRC {
 				return errs.Detail(ErrBackup, "backup sidecar %[1]d CRC mismatch | 备份侧车 %[1]d CRC 不匹配", m.Seq)
 			}
 		}

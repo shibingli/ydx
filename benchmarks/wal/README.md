@@ -29,6 +29,27 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
   `WithKeyIndex` 走索引，后者关闭索引走线性扫描。
 - 全部场景 `b.ReportAllocs()`；读写均使用真实文件，不开内存模拟。
 
+## 2026-12-22 真实 NVMe fsync 复测（同一台 32 核 AMD 主机）
+
+上一轮把临时目录放在 `/tmp`（tmpfs）时 `fdatasync` 近乎免费，数字主要反映用户态
+CPU。本轮把 `TMPDIR` 放到 `/data`（NVMe），每组 `-count=5`、`-benchtime=2s`，取
+中位数，写路径包含真实设备同步：
+
+| 场景 | ydx/wal | tidwall/wal | rosedblabs/wal | 备注 |
+|---|---:|---:|---:|---|
+| Append（256 B，显式 Sync） | 1.25 ms | — | — | 单条一 fsync |
+| AppendBatch512（同步） | **1.34 ms（98 MB/s）** | 2.33 ms（56 MB/s） | 1.27 ms（103 MB/s） | ydx/tidwall 0 alloc；rosedb 513 allocs |
+| AppendBatch512（NoSync） | 102 µs（1.29 GB/s） | — | — | 0 alloc |
+| AppendParallel8 | 61–67 µs | — | — | 8 协程组提交合并 fsync |
+| ReadRandom（10000 条） | 507 ns | — | — | 1 alloc |
+| QueryKey（活动段索引） | 531 ns | — | — | 1 alloc；本轮修复后活动段直接使用精确偏移 |
+| QueryKey（封段索引） | 546 ns | — | — | 1 alloc |
+| Scan10000 | 1.31 ms | — | — | 11 allocs |
+| Open1000 | 31 µs | — | — | 145 allocs |
+
+结论：真实 fsync 主导时 ydx 与 rosedb 同量级并明显快于 tidwall；NoSync/读路径仍是
+微秒级。跨主机对比必须固定 `TMPDIR` 与存储设备，否则 fsync 成本差异会淹没实现差异。
+
 ## 2026-12-21 Linux 32 核复测（本地源码）
 
 环境：AMD Ryzen AI MAX+ 395（32 逻辑核）、Linux、Go 1.27.5、NVMe、`GOMAXPROCS=32`。

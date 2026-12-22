@@ -137,7 +137,11 @@ func parseRecordHeader(h []byte) (recordHeader, error) {
 	case cipherAESGCM, cipherSM4GCM:
 		rh.headerLen = recordHeaderSizeEncrypted
 	default:
-		return recordHeader{}, errs.Detail(ErrCorrupt, "unknown cipher %[1]d | 未知密码套件 %[1]d", rh.cipher)
+		// Unknown ciphers come from a newer writer, not from damage; reporting
+		// ErrUnsupported keeps an older binary from treating forward-compatible
+		// records as corruption and truncating them. | 未知密码套件来自更新的写入方
+		// 而非损坏；返回 ErrUnsupported 避免旧二进制把向前兼容记录当作损坏并截断。
+		return recordHeader{}, errs.Detail(ErrUnsupported, "unknown cipher %[1]d | 未知密码套件 %[1]d", rh.cipher)
 	}
 	if (rh.flags&recordFlagEncrypted != 0) != (rh.cipher != cipherNone) {
 		return recordHeader{}, errs.Detail(ErrCorrupt, "encrypted flag and cipher disagree | 加密标志与密码套件不一致")

@@ -248,7 +248,7 @@ func DecodeBackupSet(data []byte) (BackupSet, error) {
 	}
 	flags := binary.LittleEndian.Uint16(data[bsOffFlags:])
 	if flags&^metaKnownFlags != 0 {
-		return BackupSet{}, errs.Detail(ErrCorrupt, "unknown backup snapshot flags 0x%[1]04x | 未知备份快照 flags 0x%[1]04x", flags)
+		return BackupSet{}, errs.Detail(ErrUnsupported, "unknown backup snapshot flags 0x%[1]04x | 未知备份快照 flags 0x%[1]04x", flags)
 	}
 	set := BackupSet{
 		CreatedNano:   int64(binary.LittleEndian.Uint64(data[bsOffCreatedNano:])),

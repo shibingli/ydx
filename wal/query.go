@@ -465,6 +465,18 @@ func (w *WAL) queryKeyIndex(ctx context.Context, q Query, from, to uint64, fn fu
 					if ok {
 						continue
 					}
+					// The rebuilt index became incomplete while reading. Scan the
+					// remaining range here: falling through would release the same
+					// index lease a second time and could clear another query's
+					// cached index. | 重建后的索引在读取期间变得不完整。在此扫描剩余
+					// 区间；若继续下落会第二次释放同一索引租约，可能清空其它查询的缓存
+					// 索引。
+					n, err = w.scanSegmentForKey(ctx, seg, q.Key, resume, to, q.Limit-count, fn)
+					count += n
+					if err != nil {
+						return count, true, err
+					}
+					continue
 				}
 			}
 		} else if complete {
@@ -536,7 +548,12 @@ func (w *WAL) keyHitsWindow(seg *segment, key string, from, to uint64) ([]keyHit
 	}
 	hits := make([]keyHit, end-lo)
 	base := seg.baseLSN
-	dense := seg.denseLoaded
+	// Any installed offset table can serve hits up to its length. The active
+	// segment keeps a complete table but never sets denseLoaded, and a checkpoint
+	// may install only a prefix; the per-hit bounds check below handles both. |
+	// 任何已安装的偏移表都能服务其长度以内的命中。活动段持有完整表但从不设置
+	// denseLoaded，检查点也可能只安装前缀；下面的逐命中边界检查同时覆盖两种情况。
+	dense := len(seg.offsets) > 0
 	for i, lsn := range lsns[lo:end] {
 		hits[i].lsn = lsn
 		hits[i].offset = -1
@@ -878,7 +895,35 @@ func (w *WAL) ensureKeyIndex(ctx context.Context, seg *segment) (bool, func(), e
 				seg.metaMu.Lock()
 				seg.idxCRC = idxCRC
 				seg.missSidecar = false
+				synced := seg.syncedSeal
 				seg.metaMu.Unlock()
+				// The MANIFEST still advertises the previous sidecar checksum.
+				// Appending the rebuilt checksum keeps a later restart and every
+				// backup verification from comparing new bytes with old metadata. |
+				// MANIFEST 仍公布旧侧车校验和。追加重建后的校验和，避免后续重启与
+				// 备份校验用新字节对照旧元数据。
+				if w.manifest.enabled {
+					lastLSN, recordCount, size, minTime, maxTime, crc, _, commitSeq := seg.summarySnapshot()
+					var flags byte
+					if synced {
+						flags = manifestFlagDataSynced
+					}
+					if err := w.manifest.append(manifestRecord{
+						kind: manifestKindCheckpoint, flags: flags, seq: seg.seq, baseLSN: seg.baseLSN,
+						lastLSN: lastLSN, segmentBytes: uint64(size), recordCount: recordCount,
+						minTime: minTime, maxTime: maxTime, segmentCRC: crc, idxCRC: idxCRC,
+						walID: w.walID, createdNano: seg.createdNano, commitSeq: commitSeq,
+					}); err != nil {
+						w.idxWriteMu.Unlock()
+						w.setPoison(err)
+						return false, release, err
+					}
+				}
+				// A previous backup copied the old sidecar. Its marker is no longer
+				// valid for these bytes, so force a fresh upload. | 之前的备份复制了
+				// 旧侧车，其标记对这些字节已不再有效，因此强制重新上传。
+				_ = removeIfExists(seg.bakPath)
+				_ = syncDir(w.dir)
 			}
 		}
 		w.idxWriteMu.Unlock()
