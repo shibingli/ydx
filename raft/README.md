@@ -7,8 +7,7 @@
 - 源码：<https://github.com/shibingli/ydx/tree/main/raft>
 - 协议：Apache-2.0
 - Go 版本：1.27.5
-- 发布标签：`raft/v0.1.30`（本文件所述的读合批、`RollbackGuard` 与心跳/快照修复为
-  后续待发布版本）
+- 发布标签：`raft/v0.1.31`
 
 ## 功能与特性
 
