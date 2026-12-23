@@ -102,6 +102,18 @@ SyncAlways）的三副本 acked 记录校验均为 `missing=0`。加密与跨主
 > `.mac` 校验通过后同样走快路径；未认证时仍回退目录扫描。安全修复与跨主机 p99 汇总见
 > [`audit-2026-12-23-wal-raft.md`](audit-2026-12-23-wal-raft.md)。
 
+## 2026-12-23e 崩溃恢复修复
+
+- **恢复末段补写 `.att`**：`openLastSegment` 在同步并封存非空未封尾段、写入
+  `dataSynced` MANIFEST 记录前，先发布该段的 `.att`（与 `recovery_seal.go` 同序）。
+  此前开启元数据 MAC 的目录在崩溃恢复后可能因粘性 `metaFlagAttested` 检查以
+  “sealed segment N is missing a valid .att” 拒绝再次打开；已确认记录本身未丢失。
+  回归测试 `TestRecoveredLastSegmentWritesAttestation`。
+- **Windows 原子 rename 重试**：并发读取或杀毒扫描可能短暂以
+  `ERROR_ACCESS_DENIED/SHARING_VIOLATION` 拒绝 checkpoint 侧车替换；现在对这类瞬态
+  拒绝做最长约 200 ms 的有界重试，其它错误立即返回。检查点仍只是派生索引，失败不含
+  静默降级。
+
 ## 2026-12-23d 后台 sealer 与读/启动路径优化
 
 - **后台封段（默认开启）**：轮转在 `commitMu` 下只保留 flush、同步策略、META 与

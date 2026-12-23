@@ -1765,6 +1765,17 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		seg.metaMu.Lock()
 		seg.syncedSeal = true
 		seg.metaMu.Unlock()
+		// The recovered segment's bytes are durable now. Publish its .att before
+		// the sealed MANIFEST record: the sticky attested check would otherwise
+		// reject the next open with "sealed segment N is missing a valid .att".
+		// recovery_seal.go follows the same ordering for the same reason. |
+		// 恢复段字节现已持久。在封段 MANIFEST 之前发布 .att；否则粘性认证检查会在下一次
+		// 打开时以“sealed segment N is missing a valid .att”拒绝。
+		// recovery_seal.go 出于同样原因采用相同顺序。
+		if err := w.writeSegmentAttestation(seg, true); err != nil {
+			_ = f.Close()
+			return nil, 0, state.commitSeq, state.firstLSN, err
+		}
 		data, idxCRC, buildErr := w.buildFullSidecar(seg)
 		if buildErr != nil {
 			_ = f.Close()

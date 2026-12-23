@@ -1,10 +1,15 @@
 package wal
 
 import (
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/shibingli/ydx/errs"
 )
@@ -144,7 +149,7 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode, sync bool) 
 	if err := f.Close(); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "close %s | 关闭 %s 失败", tmp, tmp)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameAtomic(tmp, path); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "rename %s to %s | 把 %s 重命名为 %s 失败", tmp, path, tmp, path)
 	}
 	if sync {
@@ -154,6 +159,52 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode, sync bool) 
 	}
 	ok = true
 	return nil
+}
+
+// renameAtomic renames a completed temporary file over its target. On Windows a
+// concurrent reader or an antivirus scanner can briefly deny the replace with
+// ERROR_ACCESS_DENIED/ERROR_SHARING_VIOLATION even though the target is opened
+// with delete sharing; retrying for a short bounded interval turns that
+// transient denial into a normal atomic replace. Other platforms rename once. |
+// renameAtomic 把已完成的临时文件 rename 到目标。Windows 上并发读取或杀毒扫描即使
+// 目标以删除共享打开，也可能短暂以 ERROR_ACCESS_DENIED/ERROR_SHARING_VIOLATION
+// 拒绝替换；在短而有界的窗口内重试可把瞬态拒绝变成正常的原子替换。其它平台只尝试
+// 一次。
+func renameAtomic(tmp, path string) error {
+	err := os.Rename(tmp, path)
+	if err == nil || !isTransientRenameError(err) {
+		return err
+	}
+	for i := 0; i < 100; i++ {
+		time.Sleep(2 * time.Millisecond)
+		if err = os.Rename(tmp, path); err == nil {
+			return nil
+		}
+		if !isTransientRenameError(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// isTransientRenameError reports the Windows replace denials that a bounded
+// retry can clear. | isTransientRenameError 报告可通过有界重试清除的 Windows
+// 替换拒绝。
+func isTransientRenameError(err error) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		// ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION are not mapped to
+		// fs.ErrPermission by every Go release. | 并非每个 Go 版本都会把
+		// ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION 映射为 fs.ErrPermission。
+		return errno == 32 || errno == 33
+	}
+	return false
 }
 
 // writeAll writes every byte of p, handling short writes. | writeAll 写完全部字节并处理短写。

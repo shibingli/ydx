@@ -100,16 +100,24 @@ func walFileSizeForTest(t *testing.T, dir string) int64 {
 
 func waitCheckpointAtEnd(t *testing.T, dir string, size int64) {
 	t.Helper()
-	// Race builds and loaded CI machines can take several seconds to encode a
-	// 10k-key dense-offset sidecar. | -race 与繁忙的 CI 机器可能需要数秒编码
-	// 万键稠密偏移侧车。
-	deadline := time.Now().Add(15 * time.Second)
+	// Race builds and loaded CI machines can take tens of seconds to encode a
+	// 10k-key dense-offset sidecar while the rest of the package runs in
+	// parallel. The assertion is that the checkpoint is eventually written, not
+	// that it lands within a tight scheduling window. |
+	// -race 与繁忙 CI 在整包并行测试时可能需要数十秒编码万键稠密偏移侧车。这里断言
+	// 检查点最终会写出，而不是必须在很紧的调度窗口内完成。
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		if sc, err := loadSidecar(sidecarPath(dir, 1)); err == nil && sc.checkpoint && sc.segmentBytes == uint64(size) {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("checkpoint at segment size %d was not written", size)
+			last, lerr := loadSidecar(sidecarPath(dir, 1))
+			if lerr != nil {
+				t.Fatalf("checkpoint at segment size %d was not written: sidecar err=%v", size, lerr)
+			}
+			t.Fatalf("checkpoint at segment size %d was not written: checkpoint=%v bytes=%d last=%d",
+				size, last.checkpoint, last.segmentBytes, last.lastLSN)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

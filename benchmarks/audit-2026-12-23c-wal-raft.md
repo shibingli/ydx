@@ -188,8 +188,9 @@ Raft（同节数据来自 `raft-core.log`）：租约读 6–9 ns、跟随者合
    需要 QPN 分发与共享轮询器，收益与复杂度待 A/B。
 5. **UC 不可靠吞吐**：发送端 47–57 Gb/s 但接收端 0.46–2.16 Gb/s 且有丢失，属协议
    语义，不应作为吞吐门禁。
-6. **新补丁的长时间故障矩阵**：kill -9/分区矩阵在上一发布标签上通过，本轮 WAL
-   sealer、Raft 快照/身份改动后尚未重跑；发布前应至少复跑一次。
+6. **新补丁故障矩阵**：已用 `raft/v0.1.35 + wal/v0.5.0` 复跑 kill -9、分区与
+   FileStorage AES-GCM，missing=0；并据此修复了恢复漏写 `.att` 的可用性缺陷
+   （wal v0.5.1）。
 7. **c01↔c02 8-QP Conn 差异**：12.0–13.2 vs c03↔c04 15.74 Gb/s，疑 c01 跳板机
    环境差异，需换机复验。
 
@@ -214,6 +215,27 @@ Raft（同节数据来自 `raft-core.log`）：租约读 6–9 ns、跟随者合
 - **发布标签基准（P5）**：4 KiB SEND 32.97 Gb/s、1 MiB 32.93、WRITE/READ
   30.56/29.06；gordma 4 KiB 21.48 Gb/s / p50 16.03 µs，ydx 32.97 / 11.18 µs；
   UC 在丢失场景下不适用吞吐对比；perftest 与 ydx 同一量级。
+
+### 5.1 2026-12-23e 故障矩阵与恢复修复
+
+用发布标签 `raft/v0.1.35 + wal/v0.5.0` 复跑 3 节点故障矩阵：
+
+- TCP 内存 kill -9：新领导者 2.16 s，故障前 329.1k w/s、p99 0.604 ms；故障后
+  约 253.9k w/s；三副本 missing=0。
+- 14.8 s 网络分区：多数派 694 ms 选主，隔离领导者确认计数不再增长；恢复后
+  12,558,234 条确认记录 missing=0。
+- FileStorage + AES-GCM NoSync：切主 1.98 s，重启 21.7 s 追平（快照），
+  missing=0；SyncAlways 切主 1.99 s、重启 10.9 s 追平。
+- **发现并修复高可用性缺陷**：崩溃留下的非空未封尾段在恢复时被同步并写
+  `dataSynced` MANIFEST，但漏写 `.att`；随后粘性 `metaFlagAttested` 检查以
+  “sealed segment N is missing a valid .att” 拒绝再次打开。修复为
+  `recovery.go openLastSegment` 在封段元数据前调用 `writeSegmentAttestation`
+  （与 `recovery_seal.go` 同序），新增
+  `TestRecoveredLastSegmentWritesAttestation`。已确认记录在存活副本 missing=0，
+  问题仅影响重启可用性，不静默接受数据。
+- 同时修复 Windows 原子 rename 在并发读/杀软扫描下的瞬态
+  `ERROR_ACCESS_DENIED/SHARING_VIOLATION`：checkpoint 侧车替换做约 200 ms 有界
+  重试；全量 `-race` 稳定通过。
 
 ## 6. 验证状态
 
