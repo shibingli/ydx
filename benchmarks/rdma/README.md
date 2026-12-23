@@ -321,7 +321,7 @@ p50 5.71 µs、p99 7.74 µs；4 KiB SEND 52.0–55.3 Gb/s；裸 verbs 往返 7.7
 ## 说明
 
 - 本模块是基准专用模块，产品模块不得导入。
-- `go.mod` 依赖已发布 `github.com/shibingli/ydx/rdma v0.1.13`，并新增仅基准使用
+- `go.mod` 依赖已发布 `github.com/shibingli/ydx/rdma v0.1.15`，并新增仅基准使用
   的 `github.com/smallnest/gordma v0.3.0`（cgo 对照）；标签发布前用仓库外临时
   `go.work` 联调，不提交 `replace`。
 - 公开 API 已支持 RC/UC/UD、SRQ、批量 `PostSend`/`PostRecv`、`OpRDMAWrite`、
