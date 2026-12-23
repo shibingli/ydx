@@ -8,7 +8,7 @@ require (
 	github.com/shibingli/ydx/json v0.3.1
 	github.com/shibingli/ydx/log v0.1.17
 	github.com/shibingli/ydx/rdma v0.1.13
-	github.com/shibingli/ydx/wal v0.3.18
+	github.com/shibingli/ydx/wal v0.3.19
 	golang.org/x/crypto v0.58.0
 )
 

@@ -7,7 +7,7 @@
 - 源码：<https://github.com/shibingli/ydx/tree/main/raft>
 - 协议：Apache-2.0
 - Go 版本：1.27.5
-- 发布标签：`raft/v0.1.31`
+- 发布标签：`raft/v0.1.32`
 
 ## 功能与特性
 
