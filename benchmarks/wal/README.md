@@ -10,7 +10,7 @@ MANIFEST 分片索引、`.idx` 侧车、快照隔离事务、AES-256-GCM / SM4-G
 
 | 实现 | 版本 | 说明 |
 |---|---|---|
-| ydx/wal | v0.3.18 | 本仓库实现；默认 `SyncAlways`，每批一次 fsync |
+| ydx/wal | v0.3.19 | 本仓库实现；默认 `SyncAlways`，每批一次 fsync |
 | `github.com/tidwall/wal` | v1.2.1 | 单文件追加 + 内存段缓存（默认 `SegmentCacheSize=2`） |
 | `github.com/rosedblabs/wal` | v1.3.8 | 分段追加 + 位置句柄式读取 |
 

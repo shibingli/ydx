@@ -18,6 +18,8 @@ github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WL
 github.com/shibingli/ydx/sysinfo v0.1.8/go.mod h1:C7Kf+u1Gn82t6+x2CGUOw94qTcxdiruQb0viOdBKas4=
 github.com/shibingli/ydx/wal v0.3.18 h1:ubefrJinjqZ5Fqv0F0h2u8TBBsUJSO8rBbHm/G6/DSY=
 github.com/shibingli/ydx/wal v0.3.18/go.mod h1:avSM+E3kJZ9dETs7AcFJb8qgIU1yf5tgDhq7aZn1arc=
+github.com/shibingli/ydx/wal v0.3.19 h1:lKcp7JLlQ4ZLp7GelRaDFSf1WIz06EMQszRqJxiQaxw=
+github.com/shibingli/ydx/wal v0.3.19/go.mod h1:avSM+E3kJZ9dETs7AcFJb8qgIU1yf5tgDhq7aZn1arc=
 github.com/stretchr/testify v1.9.0 h1:HtqpIVDClZ4nwg75+f6Lvsy/wHu+3BoSGCbBAcpTsTg=
 github.com/stretchr/testify v1.9.0/go.mod h1:r2ic/lqez/lEtzL7wO/rwa5dbSLXVDPFyf8C91i36aY=
 github.com/tidwall/gjson v1.10.2 h1:APbLGOM0rrEkd8WBw9C24nllro4ajFuJu0Sc9hRz8Bo=
