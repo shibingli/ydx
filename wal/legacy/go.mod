@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/shibingli/ydx/errs v0.1.7
 	github.com/shibingli/ydx/json v0.3.2
-	github.com/shibingli/ydx/wal v0.5.0
+	github.com/shibingli/ydx/wal v0.5.1
 )
 
 require (
