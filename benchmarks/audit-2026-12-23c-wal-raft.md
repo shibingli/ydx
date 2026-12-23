@@ -236,6 +236,10 @@ Raft（同节数据来自 `raft-core.log`）：租约读 6–9 ns、跟随者合
 - 同时修复 Windows 原子 rename 在并发读/杀软扫描下的瞬态
   `ERROR_ACCESS_DENIED/SHARING_VIOLATION`：checkpoint 侧车替换做约 200 ms 有界
   重试；全量 `-race` 稳定通过。
+- **v0.5.1 复现回归（4/4）**：MetadataMAC + AES-GCM + SyncAlways 单节点，
+  两次 kill -9 后两次 Open 均成功（344/441 ms），崩溃前最高未封段在恢复后生成
+  有效 128B `.att`，二次重启仍成功；acked 232,202 + 85,030 条在最终 FSM
+  missing=0。旧 v0.5.0 同场景会因缺失 `.att` 拒绝打开。
 
 ## 6. 验证状态
 
