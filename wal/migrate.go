@@ -21,6 +21,7 @@ func (w *WAL) detectOldSidecars() error {
 	if err != nil {
 		return errs.WrapDetail(err, ErrStorage, "read directory for sidecar versions | 读取目录以检查侧车版本失败")
 	}
+	var lowest uint16
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -35,11 +36,13 @@ func (w *WAL) detectOldSidecars() error {
 			// 可写打开遇到未来或统一之前的侧车必须失败关闭：重建会静默降级其字段。
 			return verr
 		}
-		if verr == nil && v < FormatVersion {
-			w.sawOldSidecars = true
-			w.noteOldFormatVersion(v)
-			return nil
+		if verr == nil && v < FormatVersion && (lowest == 0 || v < lowest) {
+			lowest = v
 		}
+	}
+	if lowest != 0 {
+		w.sawOldSidecars = true
+		w.noteOldFormatVersion(lowest)
 	}
 	return nil
 }
@@ -68,6 +71,12 @@ func (w *WAL) migrateSidecars() error {
 		}
 		path := filepath.Join(w.dir, e.Name())
 		v, verr := sidecarVersionAt(path)
+		if errors.Is(verr, ErrUnsupported) {
+			// Never overwrite a sidecar whose flags or version this build cannot
+			// honor; migration would silently downgrade it. | 绝不覆盖本构建无法
+			// 兑现的侧车版本或标志；迁移会静默降级它。
+			return verr
+		}
 		if verr != nil || v >= FormatVersion {
 			continue
 		}

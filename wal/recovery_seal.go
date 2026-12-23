@@ -318,6 +318,11 @@ func (w *WAL) rescanSealedSegment(seg *segment, fileSize int64, state *metaState
 	seg.syncedSeal = true
 	seg.missSidecar = false
 	seg.metaMu.Unlock()
+	// The data is durable now; publish its attestation before any metadata may
+	// rely on this seal. | 数据现已持久；在任何元数据依赖该封印前发布其认证。
+	if err := w.writeSegmentAttestation(seg, true); err != nil {
+		return protected, err
+	}
 	data, idxCRC, buildErr := w.buildFullSidecar(seg)
 	if buildErr != nil {
 		return protected, buildErr

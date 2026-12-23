@@ -161,6 +161,60 @@ func (m *MR) Close() error {
 	return nil
 }
 
+// bufferFlag is an atomic flag with an optional single-owner plain mode. When
+// plain is set the flag is only touched by the owning goroutine and the atomic
+// operations are skipped; keeping the atomic.Bool method set means every call
+// site reads unchanged. Pools created without PoolConfig.SingleOwner keep the
+// zero value and therefore the lock-free, concurrency-safe behaviour. |
+// bufferFlag 是带可选单属主普通模式的原子标志。plain 置位时标志只由属主协程访问
+// 并跳过原子操作；保留 atomic.Bool 的方法集使所有调用点无需修改。未启用
+// PoolConfig.SingleOwner 的池保持零值，因此仍是无锁且并发安全的。
+type bufferFlag struct {
+	atomic atomic.Bool
+	plain  bool
+	fast   bool
+}
+
+// Load returns the current value. | Load 返回当前值。
+func (f *bufferFlag) Load() bool {
+	if f.plain {
+		return f.fast
+	}
+	return f.atomic.Load()
+}
+
+// Store sets the value. | Store 设置值。
+func (f *bufferFlag) Store(v bool) {
+	if f.plain {
+		f.fast = v
+		return
+	}
+	f.atomic.Store(v)
+}
+
+// Swap sets the value and returns the previous one. | Swap 设置值并返回旧值。
+func (f *bufferFlag) Swap(v bool) bool {
+	if f.plain {
+		old := f.fast
+		f.fast = v
+		return old
+	}
+	return f.atomic.Swap(v)
+}
+
+// CompareAndSwap swaps old for new when the value is old. | CompareAndSwap 在值为
+// old 时将其替换为 new。
+func (f *bufferFlag) CompareAndSwap(old, new bool) bool {
+	if f.plain {
+		if f.fast != old {
+			return false
+		}
+		f.fast = new
+		return true
+	}
+	return f.atomic.CompareAndSwap(old, new)
+}
+
 // Buffer is one fixed-size slot of a registered memory pool. Buffers are owned
 // by the pool and returned with Release. | Buffer 是注册内存池中的一个定长
 // 槽位。缓冲区由池拥有，通过 Release 归还。
@@ -170,8 +224,8 @@ type Buffer struct {
 	addr   uintptr
 	lkey   uint32
 	index  uint32
-	inUse  atomic.Bool
-	posted atomic.Bool
+	inUse  bufferFlag
+	posted bufferFlag
 	rx     bool
 }
 
@@ -215,16 +269,21 @@ func (b *Buffer) Release() {
 }
 
 // Pool is a registered arena split into fixed-size slots. Acquire and Release
-// are lock-free and safe for concurrent use. | Pool 是切分为定长槽位的注册
-// 内存区。Acquire 与 Release 无锁且可并发使用。
+// are lock-free and safe for concurrent use, unless the pool was created with
+// PoolConfig.SingleOwner, in which case they must only be called from one
+// goroutine. | Pool 是切分为定长槽位的注册内存区。Acquire 与 Release 无锁且可
+// 并发使用；若池以 PoolConfig.SingleOwner 创建，则只能在同一个协程中调用。
 type Pool struct {
-	closeErr error
-	mr       *MR
-	free     *slotStack
-	buffers  []*Buffer
-	slotSize int
-	closeMu  sync.Mutex
-	closed   atomic.Bool
+	closeErr    error
+	mr          *MR
+	free        *slotStack
+	buffers     []*Buffer
+	fast        []uint32
+	slotSize    int
+	fastN       int
+	closeMu     sync.Mutex
+	closed      atomic.Bool
+	singleOwner bool
 }
 
 // newPool splits mr into slots of slotSize. slotSize must be a multiple of
@@ -242,6 +301,12 @@ func newPool(mr *MR, slotSize, align int) (*Pool, error) {
 // 可选槽位上限的 newPool。大页内存区会向上取整到 2 MiB；没有上限时 Pool.Slots()
 // 会暴露超过 PoolConfig.Slots 请求的缓冲区。
 func newPoolMax(mr *MR, slotSize, align, maxSlots int) (*Pool, error) {
+	return newPoolMaxMode(mr, slotSize, align, maxSlots, false)
+}
+
+// newPoolMaxMode builds a pool, optionally with the single-owner fast path. |
+// newPoolMaxMode 构建内存池，可选启用单属主快路径。
+func newPoolMaxMode(mr *MR, slotSize, align, maxSlots int, singleOwner bool) (*Pool, error) {
 	if mr == nil || mr.Len() <= 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "empty memory region | 内存区为空")
 	}
@@ -266,10 +331,22 @@ func newPoolMax(mr *MR, slotSize, align, maxSlots int) (*Pool, error) {
 		return nil, errs.Detail(ErrInvalidConfig, "slot size %d exceeds region %d | 槽位大小 %d 超过内存区 %d", slotSize, mr.Len(), slotSize, mr.Len())
 	}
 	p := &Pool{
-		mr:       mr,
-		slotSize: slotSize,
-		buffers:  make([]*Buffer, slots),
-		free:     newSlotStack(slots),
+		mr:          mr,
+		slotSize:    slotSize,
+		buffers:     make([]*Buffer, slots),
+		singleOwner: singleOwner,
+	}
+	if singleOwner {
+		// Plain LIFO for the single-goroutine fast path; index 0 is handed out
+		// first by pushing the indices in descending order. | 单协程快路径的普通
+		// 后进先出表；按降序压入索引，使 0 号槽位最先被取出。
+		p.fast = make([]uint32, slots)
+		for i := 0; i < slots; i++ {
+			p.fast[i] = uint32(slots - 1 - i)
+		}
+		p.fastN = slots
+	} else {
+		p.free = newSlotStack(slots)
 	}
 	for i := 0; i < slots; i++ {
 		off := i * slotSize
@@ -279,6 +356,13 @@ func newPoolMax(mr *MR, slotSize, align, maxSlots int) (*Pool, error) {
 			lkey:  mr.LKey(),
 			index: uint32(i),
 			owner: p,
+		}
+		if singleOwner {
+			// The caller guarantees one goroutine, so the slot flags skip the
+			// atomic path exactly like the free LIFO above. | 调用方保证单协程，
+			// 因此槽位标志与上面的空闲表一样跳过原子路径。
+			p.buffers[i].inUse.plain = true
+			p.buffers[i].posted.plain = true
 		}
 	}
 	return p, nil
@@ -305,7 +389,21 @@ func (p *Pool) Buffers() []*Buffer { return p.buffers }
 // exhausted or closed. | Acquire 取出并返回一个空闲槽位；池耗尽或已关闭时返回
 // false。
 func (p *Pool) Acquire() (*Buffer, bool) {
-	if p == nil || p.closed.Load() || p.free == nil {
+	if p == nil || p.closed.Load() {
+		return nil, false
+	}
+	if p.singleOwner {
+		if p.fastN == 0 {
+			return nil, false
+		}
+		p.fastN--
+		idx := p.fast[p.fastN]
+		b := p.buffers[idx]
+		b.inUse.Store(true)
+		b.posted.Store(false)
+		return b, true
+	}
+	if p.free == nil {
 		return nil, false
 	}
 	for {
@@ -331,6 +429,21 @@ func (p *Pool) Acquire() (*Buffer, bool) {
 // are ignored. | Release 将 b 归还池。来自其它池的缓冲区与重复释放会被忽略。
 func (p *Pool) Release(b *Buffer) {
 	if p == nil || b == nil || b.owner != p || b.rx {
+		return
+	}
+	if p.singleOwner {
+		// Single-owner pools keep the in-use flag as a double-release guard but
+		// exchange it with plain loads and stores instead of compare-and-swap. |
+		// 单属主池保留占用标志用于识别重复释放，但使用普通读写而不是比较交换。
+		if !b.inUse.Load() {
+			return
+		}
+		b.inUse.Store(false)
+		if p.closed.Load() {
+			return
+		}
+		p.fast[p.fastN] = b.index
+		p.fastN++
 		return
 	}
 	if !b.inUse.CompareAndSwap(true, false) {

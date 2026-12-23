@@ -235,6 +235,17 @@ func computeKCV(aead cipher.AEAD) uint64 {
 	return binary.LittleEndian.Uint64(sealed[:8])
 }
 
+// aeadScratch holds the per-record nonce and AAD passed to aead.Open. Passing
+// slices of stack arrays through the cipher.AEAD interface makes them escape;
+// a pooled struct removes two allocations per encrypted record on the read
+// path. The AEAD does not retain either slice. | aeadScratch 保存传给 aead.Open
+// 的每条记录 nonce 与 AAD。把栈数组切片传给 cipher.AEAD 接口会使其逃逸；池化结构
+// 消除加密记录读路径上每条记录的两次分配。AEAD 不会保留这两个切片。
+type aeadScratch struct {
+	nonce [nonceSize]byte
+	aad   [32 + recordHeaderSizeEncrypted]byte
+}
+
 // nonceGen produces salt||counter nonces for one WAL instance. | nonceGen 为一个 WAL 实例生成 salt||counter nonce。
 type nonceGen struct {
 	salt    [8]byte
@@ -245,7 +256,7 @@ type nonceGen struct {
 // newNonceGen creates a random salt. | newNonceGen 创建随机 salt。
 func newNonceGen() (*nonceGen, error) {
 	g := &nonceGen{}
-	if _, err := rand.Read(g.salt[:]); err != nil {
+	if _, err := cryptoRandRead(g.salt[:]); err != nil {
 		return nil, errs.Wrap(err, ErrRandomSource)
 	}
 	g.ready = true
@@ -258,14 +269,14 @@ func newNonceGen() (*nonceGen, error) {
 func (g *nonceGen) next() ([12]byte, error) {
 	var out [12]byte
 	if !g.ready {
-		if _, err := rand.Read(g.salt[:]); err != nil {
+		if _, err := cryptoRandRead(g.salt[:]); err != nil {
 			return out, errs.Wrap(err, ErrRandomSource)
 		}
 		g.counter = 0
 		g.ready = true
 	}
 	if g.counter == math.MaxUint32 {
-		if _, err := rand.Read(g.salt[:]); err != nil {
+		if _, err := cryptoRandRead(g.salt[:]); err != nil {
 			return out, errs.Wrap(err, ErrRandomSource)
 		}
 		g.counter = 0
@@ -276,8 +287,11 @@ func (g *nonceGen) next() ([12]byte, error) {
 	return out, nil
 }
 
-// cryptoRandRead fills p from crypto/rand. | cryptoRandRead 用 crypto/rand 填充 p。
-func cryptoRandRead(p []byte) (int, error) { return rand.Read(p) }
+// cryptoRandRead fills p from crypto/rand. It is a variable so failure-injection
+// tests can replace the entropy source; production code never assigns it. |
+// cryptoRandRead 用 crypto/rand 填充 p。声明为变量以便故障注入测试替换随机源；
+// 生产代码从不赋值。
+var cryptoRandRead = func(p []byte) (int, error) { return rand.Read(p) }
 
 // zero clears a byte slice. | zero 清零字节切片。
 func zero(p []byte) {

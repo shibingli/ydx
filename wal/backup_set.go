@@ -16,10 +16,22 @@ import (
 const (
 	backupSnapshotMagic      = "YDXBSN01"
 	backupSnapshotHeaderSize = uint32(104)
-	backupSegmentEntrySize   = 80
+	// backupSegmentEntrySize is the v10 entry: the v9 fields are unchanged and a
+	// 32-byte segment HMAC follows them. Readers select the entry width from the
+	// container version, so a v9 snapshot stays readable. |
+	// backupSegmentEntrySize 是 v10 条目：v9 字段保持不变，其后追加 32 字节分段
+	// HMAC。读取方按容器版本选择条目宽度，因此 v9 快照仍可读取。
+	backupSegmentEntrySize   = 112
+	backupSegmentEntryV9Size = 80
 	backupGapEntrySize       = 16
 	backupSnapshotTrailer    = 4
 	backupSnapshotMACSize    = metadataMACSize
+	// backupSegmentHMACDomain separates the backup segment tag from every other
+	// metadata tag. | backupSegmentHMACDomain 把备份分段标签与其它元数据标签域分离。
+	backupSegmentHMACDomain = "ydx/wal/backup/segment/v1"
+	// backupSegmentHMACOffset is the HMAC position inside a v10 entry. |
+	// backupSegmentHMACOffset 是 v10 条目内 HMAC 的偏移。
+	backupSegmentHMACOffset = 80
 )
 
 // Backup snapshot header offsets. | 备份快照头字段偏移。
@@ -264,6 +276,7 @@ func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
 		binary.LittleEndian.PutUint32(e[60:], m.IdxCRC)
 		binary.LittleEndian.PutUint64(e[64:], m.CommitSeq)
 		binary.LittleEndian.PutUint64(e[72:], uint64(m.CreatedNano))
+		copy(e[backupSegmentHMACOffset:], m.SegmentHMAC[:])
 		off += backupSegmentEntrySize
 	}
 	for _, g := range set.Gaps {
@@ -311,10 +324,34 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 	}
 	version := binary.LittleEndian.Uint16(data[bsOffVersion:])
 	headerFlags := binary.LittleEndian.Uint16(data[bsOffFlags:])
+	trailer := backupSnapshotTrailer
+	authenticated := headerFlags&metaFlagAuthenticated != 0
+	durableHWM := headerFlags&metaFlagDurableHWM != 0
+	if authenticated {
+		trailer += backupSnapshotMACSize
+	}
+	if len(data) < int(backupSnapshotHeaderSize)+trailer {
+		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot is only %[1]d bytes | 备份快照仅 %[1]d 字节", len(data))
+	}
+	// CRC before version interpretation: a torn version byte must be reported as
+	// corruption, not as a future format this build refuses to migrate. Only a
+	// CRC-valid future header is ErrUnsupported. | 先校验 CRC 再解释版本：
+	// 撕裂的版本字节必须报告为损坏，而不是本构建拒绝迁移的未来格式。只有 CRC 有效的
+	// 未来头才返回 ErrUnsupported。
+	body := data[:len(data)-trailer]
+	if got, want := binary.LittleEndian.Uint32(data[len(data)-trailer:]), checksum(body); got != want {
+		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot CRC mismatch | 备份快照 CRC 不匹配")
+	}
 	if err := checkFormatVersion(version, headerFlags); err != nil {
 		return BackupSet{}, err
 	}
 	dataVersion := binary.LittleEndian.Uint16(data[bsOffReserved:])
+	if version < 9 && dataVersion == 0 {
+		// The data-version field arrived with the unified v9 container; a
+		// v6-v8 snapshot stores zero in the reserved slot and means v1. |
+		// 数据版本字段随统一 v9 容器引入；v6-v8 快照的保留槽为零，含义为 v1。
+		dataVersion = 1
+	}
 	if err := checkBackupDataVersion(dataVersion); err != nil {
 		return BackupSet{}, err
 	}
@@ -326,21 +363,8 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 			"backup snapshot reserved field 0x%[1]04x is newer than this reader | 备份快照保留字段 0x%[1]04x 高于本读取方支持",
 			binary.LittleEndian.Uint16(data[bsOffReserved+2:]))
 	}
-	trailer := backupSnapshotTrailer
-	authenticated := headerFlags&metaFlagAuthenticated != 0
-	durableHWM := headerFlags&metaFlagDurableHWM != 0
-	if authenticated {
-		trailer += backupSnapshotMACSize
-	}
 	if binary.LittleEndian.Uint32(data[bsOffHeaderSize:]) != backupSnapshotHeaderSize {
 		return BackupSet{}, errs.Detail(ErrUnsupported, "unsupported backup snapshot layout | 不支持的备份快照布局")
-	}
-	if len(data) < int(backupSnapshotHeaderSize)+trailer {
-		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot is only %[1]d bytes | 备份快照仅 %[1]d 字节", len(data))
-	}
-	body := data[:len(data)-trailer]
-	if got, want := binary.LittleEndian.Uint32(data[len(data)-trailer:]), checksum(body); got != want {
-		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot CRC mismatch | 备份快照 CRC 不匹配")
 	}
 	if authenticated {
 		tagStart := len(data) - backupSnapshotMACSize
@@ -365,13 +389,46 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 	segCount := int(binary.LittleEndian.Uint32(data[bsOffSegmentCount:]))
 	gapCount := int(binary.LittleEndian.Uint32(data[bsOffGapCount:]))
 	remaining := len(body) - int(backupSnapshotHeaderSize)
+	// The container version selects the intended entry width, but a snapshot
+	// whose header version was rewritten by tooling must not be misparsed.
+	// Accept the alternative width only when it matches the file exactly; when
+	// both fit (only possible for zero segments), the version's width wins. |
+	// 容器版本选择预期的条目宽度，但头部版本被工具改写过的快照不得误解析。仅当另一种
+	// 宽度与文件长度精确匹配时才接受；两者都匹配（只可能为零分段）时以版本宽度为准。
+	entrySize := backupSegmentEntrySize
+	altSize := backupSegmentEntryV9Size
+	if version < 10 {
+		entrySize, altSize = backupSegmentEntryV9Size, backupSegmentEntrySize
+	}
+	fits := func(width int) bool {
+		if rem := remaining - segCount*width; rem < 0 || rem%backupGapEntrySize != 0 {
+			return false
+		}
+		return int(backupSnapshotHeaderSize)+segCount*width+gapCount*backupGapEntrySize == len(body)
+	}
+	if segCount < 0 || gapCount < 0 || remaining < 0 {
+		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot section sizes do not match the file | 备份快照各段长度与文件不匹配")
+	}
+	// Bound the count before any multiplication so a crafted count cannot
+	// overflow a 32-bit int in fits(). | 在任何乘法前限制计数，避免构造的计数在
+	// fits() 中于 32 位 int 上溢出。
+	maxWidth := entrySize
+	if altSize > maxWidth {
+		maxWidth = altSize
+	}
+	if segCount > remaining/maxWidth {
+		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot segment count %[1]d exceeds the file | 备份快照分段计数 %[1]d 超出文件范围", segCount)
+	}
+	if !fits(entrySize) && fits(altSize) {
+		entrySize = altSize
+	}
 	// Bound each count before multiplying so a crafted count cannot overflow a
 	// 32-bit int and make the size check pass. | 先限制计数再相乘，避免构造的计数
 	// 在 32 位 int 上溢出并骗过长度校验。
 	if segCount < 0 || gapCount < 0 || remaining < 0 ||
-		segCount > remaining/backupSegmentEntrySize ||
-		gapCount > (remaining-segCount*backupSegmentEntrySize)/backupGapEntrySize ||
-		int(backupSnapshotHeaderSize)+segCount*backupSegmentEntrySize+gapCount*backupGapEntrySize != len(body) {
+		segCount > remaining/entrySize ||
+		gapCount > (remaining-segCount*entrySize)/backupGapEntrySize ||
+		int(backupSnapshotHeaderSize)+segCount*entrySize+gapCount*backupGapEntrySize != len(body) {
 		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot section sizes do not match the file | 备份快照各段长度与文件不匹配")
 	}
 	flags := headerFlags &^ formatFlagUnified
@@ -397,7 +454,7 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 	off := int(backupSnapshotHeaderSize)
 	set.Segments = make([]SegmentMeta, segCount)
 	for i := 0; i < segCount; i++ {
-		e := body[off : off+backupSegmentEntrySize]
+		e := body[off : off+entrySize]
 		set.Segments[i] = SegmentMeta{
 			Seq:         binary.LittleEndian.Uint64(e[0:]),
 			BaseLSN:     binary.LittleEndian.Uint64(e[8:]),
@@ -412,7 +469,10 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 			CreatedNano: int64(binary.LittleEndian.Uint64(e[72:])),
 			WalID:       set.WalID,
 		}
-		off += backupSegmentEntrySize
+		if entrySize >= backupSegmentEntrySize {
+			copy(set.Segments[i].SegmentHMAC[:], e[backupSegmentHMACOffset:backupSegmentHMACOffset+32])
+		}
+		off += entrySize
 	}
 	set.Gaps = make([]BackupGap, gapCount)
 	for i := 0; i < gapCount; i++ {
@@ -457,18 +517,8 @@ func (w *WAL) captureBackupSet() *BackupSet {
 	if w.serializableDurable {
 		hash = w.hashAlg
 	}
-	dataVersion, err := backupCaptureDataVersion(BackupDataVersion, w.manifest)
-	if err != nil {
-		// A future data-semantics version needs durable evidence in the MANIFEST,
-		// and a non-current view must never relabel current data. Both fail
-		// closed. | 未来的数据语义版本需要 MANIFEST 中的持久证据，非当前视图也绝不
-		// 重标当前数据；两者都失败关闭。
-		w.setPoison(err)
-		return nil
-	}
 	set := &BackupSet{
-		DataVersion: dataVersion,
-		WalID:       w.walID, CreatedNano: w.createdNano, FirstLSN: w.firstLSN,
+		WalID: w.walID, CreatedNano: w.createdNano, FirstLSN: w.firstLSN,
 		Encrypted: w.encrypted, Serializable: w.serializableDurable,
 		DurableHighWater: w.hwmEnabled,
 		HashAlgorithm:    hash, ActiveKeyID: w.activeKeyID, ActiveKeyKCV: w.activeKCV,
@@ -563,5 +613,14 @@ func (w *WAL) captureBackupSet() *BackupSet {
 	for _, iv := range gaps.snapshot() {
 		set.Gaps = append(set.Gaps, BackupGap{Start: iv.Start, End: iv.End})
 	}
+	// The version is resolved after the segment list is known: an empty set has
+	// no payload to mislabel, while a non-empty v3 set needs durable evidence. |
+	// 数据版本在分段列表确定后解析：空集合没有可误标的负载，非空 v3 集合需要持久证据。
+	dataVersion, err := backupCaptureDataVersionFor(BackupDataVersion, w.manifest, len(set.Segments) == 0)
+	if err != nil {
+		w.setPoison(err)
+		return nil
+	}
+	set.DataVersion = dataVersion
 	return set
 }

@@ -8,9 +8,17 @@ import (
 
 // RDMA chunk framing constants. A stream frame is split into RDMA messages of
 // at most one registered slot. Each message starts with this fixed header so
-// the receiver can reassemble one frame from consecutive messages. | RDMA 分块
-// 帧常量。一个流帧被拆分为不超过一个注册槽位的 RDMA 消息；每条消息以固定头开始，
-// 接收方据此把连续消息重组成一个帧。
+// the receiver can reassemble one frame from consecutive messages. The header
+// only describes reassembly: the reassembled bytes are a length-prefixed stream
+// frame whose HMAC (version 1/2) or pairwise X25519-derived HMAC (version 3 when
+// PeerIdentity is configured) authenticates the sender, destination, epoch and
+// group. Chunk fields stay unauthenticated because a tampered total or offset
+// only corrupts reassembly and the final frame MAC fails. | RDMA 分块帧常量。
+// 一个流帧被拆分为不超过一个注册槽位的 RDMA 消息；每条消息以固定头开始，接收方据此
+// 把连续消息重组成一个帧。该帧头只描述重组：重组后的字节是带长度前缀的流帧，其 HMAC
+// （版本 1/2）或 X25519 成对派生 HMAC（配置 PeerIdentity 时的版本 3）认证发送方、
+// 目的方、epoch 与组。分块字段不单独认证，因为篡改总长度或偏移只会破坏重组，最终帧
+// MAC 必然失败。
 const (
 	rdmaChunkHeaderLen = 16
 	rdmaChunkMagic     = uint32(0x59445241) // "YDRA"

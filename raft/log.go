@@ -1,72 +1,44 @@
 package raft
 
 import (
+	"sync"
+
 	"github.com/shibingli/ydx/errs"
 )
 
 // raftLog is the in-memory log window. Entries after the snapshot base are
 // authoritative; compact may retain a bounded prefix at or below snapshotIndex
 // so slightly lagging followers can catch up without a snapshot transfer. That
-// prefix is memory-only and is not recovered after a restart. | raftLog 是内存
-// 日志窗口。快照基点之后的日志项是权威数据；compact 可保留 snapshotIndex 及之前
-// 有界的前缀，使略微落后的跟随者无需快照传输即可追上。该前缀仅存在于内存，重启后
-// 不会恢复。
+// prefix is memory-only and is not recovered after a restart. The window is
+// stored as segments so appends never copy the whole log and compaction,
+// truncation or snapshot restore can release entire segments. Reads (term,
+// entry, slice) take a shared lock and are safe against the event-loop writes.
+// | raftLog 是内存日志窗口。快照基点之后的日志项是权威数据；compact 可保留
+// snapshotIndex 及之前有界的前缀，使略微落后的跟随者无需快照传输即可追上。该前缀仅
+// 存在于内存，重启后不会恢复。窗口按段存储，追加因此不再复制整个日志，压缩、截断或
+// 快照恢复可以整段释放内存。读操作（term、entry、slice）持有共享锁，可与事件循环的
+// 写安全并发。
 type raftLog struct {
-	entries       []Entry
-	firstIndex    uint64
-	lastIndex     uint64
+	mu         sync.RWMutex
+	segments   []*logSegment
+	bytes      int64
+	maxBytes   int64
+	maxEntries uint64
+	firstIndex uint64
+	lastIndex  uint64
+	// snapshotIndex/snapshotTerm are the base replicated by the latest snapshot. |
+	// snapshotIndex/snapshotTerm 是最新快照复制的基点。
 	snapshotIndex uint64
 	snapshotTerm  uint64
+	// onFull is called after a budget rejection so the event loop can request a
+	// snapshot compaction. It must never block. | onFull 在预算拒绝后调用，使事件
+	// 循环可以请求快照压缩。它绝不可阻塞。
+	onFull func()
 }
 
-// newLog builds a log from a snapshot and the contiguous entries after it.
-// | newLog 用快照及其后的连续日志项构建日志。
-func newLog(snapshot *Snapshot, entries []Entry) (*raftLog, error) {
-	l := &raftLog{firstIndex: 1}
-	if snapshot != nil {
-		if snapshot.Index >= maxSafeCounter || snapshot.Term >= maxSafeCounter {
-			return nil, errs.Detail(ErrCorrupt, "snapshot index=%d term=%d exceeds bound %d",
-				snapshot.Index, snapshot.Term, maxCounter)
-		}
-		l.snapshotIndex = snapshot.Index
-		l.snapshotTerm = snapshot.Term
-		l.firstIndex = snapshot.Index + 1
-		l.lastIndex = snapshot.Index
-	}
-	if len(entries) > 0 {
-		want := l.firstIndex
-		prevTerm := l.snapshotTerm
-		for i := range entries {
-			if entries[i].Index != want {
-				return nil, errs.Detail(ErrCorrupt, "log gap at index %d, want %d", entries[i].Index, want)
-			}
-			if entries[i].Term == 0 || entries[i].Term >= maxSafeCounter {
-				return nil, errs.Detail(ErrCorrupt, "invalid term at index %d", entries[i].Index)
-			}
-			// Raft log terms never decrease: each leader appends entries in its
-			// own term, which is at least the previous entry's term. A decreasing
-			// sequence could only come from corruption or external tampering. |
-			// Raft 日志任期绝不下降：每个领导者以自己的任期追加日志项，而该任期不低于
-			// 前一项。任期下降只可能来自损坏或外部篡改。
-			if entries[i].Term < prevTerm {
-				return nil, errs.Detail(ErrCorrupt,
-					"log term decreases at index %d: %d after %d", entries[i].Index, entries[i].Term, prevTerm)
-			}
-			prevTerm = entries[i].Term
-			if entries[i].Index >= maxSafeCounter {
-				return nil, errs.Detail(ErrCorrupt, "index %d exceeds bound %d", entries[i].Index, maxCounter)
-			}
-			want++
-		}
-		l.entries = entries
-		l.lastIndex = entries[len(entries)-1].Index
-	}
-	return l, nil
-}
-
-// term returns the term at index. Index 0 is term 0 by definition. | term 返回
-// 指定索引的任期。按定义，索引 0 的任期为 0。
-func (l *raftLog) term(index uint64) (uint64, error) {
+// termLocked returns the term at index. The caller holds l.mu. | termLocked 返回
+// 指定索引的任期。调用方持有 l.mu。
+func (l *raftLog) termLocked(index uint64) (uint64, error) {
 	if index == 0 {
 		return 0, nil
 	}
@@ -79,7 +51,47 @@ func (l *raftLog) term(index uint64) (uint64, error) {
 	if index > l.lastIndex {
 		return 0, errs.Detail(ErrUnavailable, "index %d last %d", index, l.lastIndex)
 	}
-	return l.entries[index-l.firstIndex].Term, nil
+	// The replication cursor and last-term checks overwhelmingly target the
+	// tail, so the final segment is a direct hit. | 复制游标与最后任期检查绝大多数
+	// 命中尾部，因此最后一个段可直接命中。
+	if n := len(l.segments); n > 0 && index >= l.segments[n-1].base {
+		seg := l.segments[n-1]
+		return seg.entries[index-seg.base].Term, nil
+	}
+	seg := l.segments[l.segmentForLocked(index)]
+	return seg.entries[index-seg.base].Term, nil
+}
+
+// mustTermLocked is termLocked for indices the caller already validated. |
+// mustTermLocked 用于调用方已校验的索引。
+func (l *raftLog) mustTermLocked(index uint64) uint64 {
+	t, err := l.termLocked(index)
+	if err != nil {
+		return 0
+	}
+	return t
+}
+
+// lastTermLocked returns the term of the last entry. | lastTermLocked 返回最后一条
+// 日志项的任期。
+func (l *raftLog) lastTermLocked() uint64 {
+	if l.lastIndex == 0 {
+		return 0
+	}
+	if l.lastIndex == l.snapshotIndex || len(l.segments) == 0 {
+		return l.snapshotTerm
+	}
+	seg := l.segments[len(l.segments)-1]
+	return seg.entries[l.lastIndex-seg.base].Term
+}
+
+// term returns the term at index. Index 0 is term 0 by definition. | term 返回
+// 指定索引的任期。按定义，索引 0 的任期为 0。
+func (l *raftLog) term(index uint64) (uint64, error) {
+	l.mu.RLock()
+	t, err := l.termLocked(index)
+	l.mu.RUnlock()
+	return t, err
 }
 
 // mustTerm is term for indices the caller already validated. | mustTerm 用于调用方
@@ -94,25 +106,46 @@ func (l *raftLog) mustTerm(index uint64) uint64 {
 
 // lastTerm returns the term of the last entry. | lastTerm 返回最后一条日志项的任期。
 func (l *raftLog) lastTerm() uint64 {
-	if l.lastIndex == 0 {
-		return 0
-	}
-	return l.mustTerm(l.lastIndex)
+	l.mu.RLock()
+	t := l.lastTermLocked()
+	l.mu.RUnlock()
+	return t
 }
 
 // entry returns the entry at index. | entry 返回指定索引的日志项。
 func (l *raftLog) entry(index uint64) (Entry, bool) {
+	l.mu.RLock()
+	e, ok := l.entryLocked(index)
+	l.mu.RUnlock()
+	return e, ok
+}
+
+// entryLocked is entry under the caller's lock. | entryLocked 是调用方持锁时的
+// entry。
+func (l *raftLog) entryLocked(index uint64) (Entry, bool) {
 	if index < l.firstIndex || index > l.lastIndex {
 		return Entry{}, false
 	}
-	return l.entries[index-l.firstIndex], true
+	seg := l.segments[l.segmentForLocked(index)]
+	return seg.entries[index-seg.base], true
 }
 
 // slice returns entries in [lo, hi), stopping before maxBytes when set. At least
-// one entry is returned when the range is non-empty and lo is available. | slice
-// 返回 [lo, hi) 内的日志项；maxBytes 非零时在超限前停止。区间非空且 lo 可用时至少
-// 返回一条。
+// one entry is returned when the range is non-empty and lo is available. A range
+// inside one segment is returned without copying; a range spanning segments is
+// copied into one contiguous slice so callers keep the []Entry contract. |
+// slice 返回 [lo, hi) 内的日志项；maxBytes 非零时在超限前停止。区间非空且 lo
+// 可用时至少返回一条。位于单段内的区间直接返回而无需复制；跨段区间会复制成单个
+// 连续切片，保持调用方的 []Entry 契约。
 func (l *raftLog) slice(lo, hi uint64, maxBytes int) ([]Entry, error) {
+	l.mu.RLock()
+	out, err := l.sliceLocked(lo, hi, maxBytes)
+	l.mu.RUnlock()
+	return out, err
+}
+
+// sliceLocked is slice under the caller's lock. | sliceLocked 是调用方持锁时的 slice。
+func (l *raftLog) sliceLocked(lo, hi uint64, maxBytes int) ([]Entry, error) {
 	if lo < l.firstIndex {
 		return nil, errs.Detail(ErrCompacted, "lo %d first %d", lo, l.firstIndex)
 	}
@@ -122,28 +155,78 @@ func (l *raftLog) slice(lo, hi uint64, maxBytes int) ([]Entry, error) {
 	if lo >= hi {
 		return nil, nil
 	}
-	start := lo - l.firstIndex
-	end := hi - l.firstIndex
-	if maxBytes <= 0 {
-		return l.entries[start:end], nil
+	if len(l.segments) == 0 {
+		return nil, errs.Detail(ErrUnavailable, "lo %d last %d", lo, l.lastIndex)
 	}
-	bytes := 0
-	for i := start; i < end; i++ {
-		sz := l.entries[i].size()
-		if i > start && bytes+sz > maxBytes {
-			end = i
-			break
+	// Replication and apply cursors almost always sit in the tail segment. |
+	// 复制与 apply 游标几乎总位于尾段。
+	startSeg := len(l.segments) - 1
+	if lo < l.segments[startSeg].base {
+		startSeg = l.segmentForLocked(lo)
+	}
+	if startSeg >= len(l.segments) {
+		return nil, errs.Detail(ErrUnavailable, "lo %d last %d", lo, l.lastIndex)
+	}
+	end := hi
+	if maxBytes > 0 {
+		bytes := 0
+		index := lo
+		for si := startSeg; si < len(l.segments); si++ {
+			seg := l.segments[si]
+			off := 0
+			if index > seg.base {
+				off = int(index - seg.base)
+			}
+			for i := off; i < len(seg.entries); i++ {
+				e := &seg.entries[i]
+				if e.Index >= hi {
+					break
+				}
+				sz := e.size()
+				if e.Index > lo && bytes+sz > maxBytes {
+					end = e.Index
+					goto sized
+				}
+				bytes += sz
+			}
+			index = seg.end()
+			if index >= hi {
+				break
+			}
 		}
-		bytes += sz
+	sized:
 	}
-	return l.entries[start:end], nil
+	first := l.segments[startSeg]
+	if end <= first.end() {
+		return first.entries[lo-first.base : end-first.base], nil
+	}
+	out := make([]Entry, 0, end-lo)
+	index := lo
+	for si := startSeg; si < len(l.segments) && index < end; si++ {
+		seg := l.segments[si]
+		off := 0
+		if index > seg.base {
+			off = int(index - seg.base)
+		}
+		stop := len(seg.entries)
+		if end < seg.end() {
+			stop = int(end - seg.base)
+		}
+		if off < stop {
+			out = append(out, seg.entries[off:stop]...)
+		}
+		index = seg.end()
+	}
+	return out, nil
 }
 
 // growEntries returns a copy of s with room for n more entries. Capacity
 // doubles from the current length instead of Go's 1.25x growth for large
 // slices, which cuts the cumulative copied volume on the append-only hot path
-// roughly in half. | growEntries 返回可再容纳 n 条日志项的副本。容量按当前长度
-// 翻倍，而非 Go 对大切片的 1.25 倍增长，使只追加热路径上的累计复制量约减半。
+// roughly in half. It remains for MemStorage; raftLog now uses segments. |
+// growEntries 返回可再容纳 n 条日志项的副本。容量按当前长度翻倍，而非 Go 对大切片的
+// 1.25 倍增长，使只追加热路径上的累计复制量约减半。它保留给 MemStorage 使用；
+// raftLog 已改为分段存储。
 func growEntries(s []Entry, n int) []Entry {
 	need := len(s) + n
 	capacity := 2 * len(s)
@@ -158,132 +241,23 @@ func growEntries(s []Entry, n int) []Entry {
 	return out
 }
 
-// append adds contiguous entries. | append 追加连续日志项。
-func (l *raftLog) append(entries []Entry) error {
-	if len(entries) == 0 {
-		return nil
-	}
-	if entries[0].Index != l.lastIndex+1 {
-		return errs.Detail(ErrUnavailable, "append at %d after %d", entries[0].Index, l.lastIndex)
-	}
-	if last := entries[len(entries)-1].Index; last >= maxSafeCounter {
-		return errs.Detail(ErrTooLarge, "append index %d exceeds bound %d", last, maxCounter)
-	}
-	// A term regression makes the persisted log unrecoverable: startup rejects
-	// it forever. validInbound already checks wire messages, but membership and
-	// local append paths also reach this method. | 任期回退会使持久日志永远无法
-	// 恢复：启动时会被永久拒绝。validInbound 已校验线消息，但成员变更与本地追加
-	// 路径也会到达本方法。
-	prevTerm := l.lastTerm()
-	for i := range entries {
-		if entries[i].Term < prevTerm {
-			return errs.Detail(ErrCorrupt,
-				"log term decreases at index %[1]d: %[2]d after %[3]d | 日志任期在索引 %[1]d 回退：%[2]d 小于 %[3]d",
-				entries[i].Index, entries[i].Term, prevTerm)
-		}
-		prevTerm = entries[i].Term
-	}
-	if cap(l.entries)-len(l.entries) < len(entries) {
-		l.entries = growEntries(l.entries, len(entries))
-	}
-	l.entries = append(l.entries, entries...)
-	l.lastIndex = entries[len(entries)-1].Index
-	return nil
-}
-
-// truncateFrom removes entries with index >= index. | truncateFrom 删除索引不小于 index
-// 的日志项。
-func (l *raftLog) truncateFrom(index uint64) error {
-	if index > l.lastIndex {
-		return nil
-	}
-	if index <= l.snapshotIndex {
-		return errs.Detail(ErrCompacted, "truncate at %d snapshot %d", index, l.snapshotIndex)
-	}
-	cut := index - l.firstIndex
-	// Copy the surviving prefix so in-flight messages and persistence batches
-	// that reference the old backing array are never overwritten by later
-	// appends. | 复制幸存前缀，确保仍引用旧底层数组的在途消息与持久化批次不会被后续
-	// 追加覆盖。
-	keep := append([]Entry(nil), l.entries[:cut]...)
-	l.entries = keep
-	if len(l.entries) == 0 {
-		l.lastIndex = l.snapshotIndex
-	} else {
-		l.lastIndex = l.entries[len(l.entries)-1].Index
-	}
-	return nil
-}
-
-// conflict is returned when an AppendEntries consistency check fails. | conflict
-// 在 AppendEntries 一致性检查失败时返回。
-type conflict struct {
-	index uint64
-	term  uint64
-	// tooFar means the follower's log is shorter than prevIndex. | tooFar 表示
-	// 跟随者日志比 prevIndex 短。
-	tooFar bool
-}
-
-// maybeAppend performs Raft's consistency check and appends entries. It returns
-// the last new index, the commit index the follower may adopt, and the index at
-// which a conflicting suffix was truncated (zero when nothing was removed).
-// | maybeAppend 执行 Raft 一致性检查并追加日志，返回最后的新索引、跟随者可采用的
-// 提交索引，以及冲突后缀被截断的位置（未删除时为零）。
-func (l *raftLog) maybeAppend(prevIndex, prevTerm, leaderCommit uint64, entries []Entry) (lastNew, commit, truncatedAt uint64, c *conflict) {
-	// prevIndex == snapshotIndex is checkable from the snapshot term, and index
-	// 0 is the valid empty-log predecessor. Only a position strictly before the
-	// snapshot base must be rejected. | prevIndex 等于快照索引时可用快照任期校验，
-	// 索引 0 是空日志的合法前驱；只有严格早于快照基点的位置才必须拒绝。
-	if prevIndex < l.snapshotIndex {
-		// Point the leader at the first position checkable from the snapshot
-		// term, not at a retained catch-up entry that this log still refuses to
-		// match below the snapshot base. | 让领导者从可用快照任期校验的第一个
-		// 位置重试，而不是指向本日志在快照基点之下仍拒绝匹配的追赶日志项。
-		return 0, 0, 0, &conflict{index: l.snapshotIndex + 1, term: l.snapshotTerm}
-	}
-	if prevIndex > l.lastIndex {
-		return 0, 0, 0, &conflict{index: l.lastIndex + 1, term: 0, tooFar: true}
-	}
-	if t := l.mustTerm(prevIndex); t != prevTerm {
-		return 0, 0, 0, &conflict{index: prevIndex, term: t}
-	}
-	lastNew = prevIndex
-	for i := range entries {
-		e := entries[i]
-		if e.Index <= l.lastIndex {
-			if l.mustTerm(e.Index) == e.Term {
-				lastNew = e.Index
-				continue
-			}
-			if err := l.truncateFrom(e.Index); err != nil {
-				return 0, 0, 0, &conflict{index: l.firstIndex, term: l.mustTerm(l.firstIndex)}
-			}
-			truncatedAt = e.Index
-		}
-		if err := l.append(entries[i:]); err != nil {
-			return 0, 0, 0, &conflict{index: e.Index, term: e.Term}
-		}
-		lastNew = entries[len(entries)-1].Index
-		break
-	}
-	if leaderCommit < lastNew {
-		commit = leaderCommit
-	} else {
-		commit = lastNew
-	}
-	return lastNew, commit, truncatedAt, nil
-}
-
 // lastIndexInTerm returns the last log index carrying term, or false when the
 // term is absent. | lastIndexInTerm 返回带有 term 的最后日志索引；不存在时返回 false。
 func (l *raftLog) lastIndexInTerm(term uint64) (uint64, bool) {
-	for i := len(l.entries) - 1; i >= 0; i-- {
-		if l.entries[i].Term == term {
-			return l.entries[i].Index, true
-		}
-		if l.entries[i].Term < term {
-			break
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for si := len(l.segments) - 1; si >= 0; si-- {
+		seg := l.segments[si]
+		for i := len(seg.entries) - 1; i >= 0; i-- {
+			if seg.entries[i].Term == term {
+				return seg.entries[i].Index, true
+			}
+			if seg.entries[i].Term < term {
+				if l.snapshotIndex > 0 && l.snapshotTerm == term {
+					return l.snapshotIndex, true
+				}
+				return 0, false
+			}
 		}
 	}
 	if l.snapshotIndex > 0 && l.snapshotTerm == term {
@@ -292,9 +266,12 @@ func (l *raftLog) lastIndexInTerm(term uint64) (uint64, bool) {
 	return 0, false
 }
 
-// restore replaces the log with a snapshot. | restore 用快照替换日志。
+// restore replaces the log with a snapshot and releases every segment. |
+// restore 用快照替换日志并释放全部段。
 func (l *raftLog) restore(s *Snapshot) {
-	l.entries = nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.dropSegmentsLocked()
 	l.snapshotIndex = s.Index
 	l.snapshotTerm = s.Term
 	l.firstIndex = s.Index + 1
@@ -303,17 +280,21 @@ func (l *raftLog) restore(s *Snapshot) {
 
 // compact folds entries through index into the snapshot base. catchUp retains
 // up to that many older entries in memory for follower catch-up; with zero the
-// window starts strictly after the snapshot. | compact 将 index 及之前的日志项
-// 折叠进快照基点。catchUp 会在内存中保留最多该数量的更旧日志项供跟随者追赶；
-// 为零时窗口严格位于快照之后。
+// window starts strictly after the snapshot. Fully covered segments are
+// released, and only the boundary segment is partially copied. | compact 将 index
+// 及之前的日志项折叠进快照基点。catchUp 会在内存中保留最多该数量的更旧日志项供
+// 跟随者追赶；为零时窗口严格位于快照之后。被完全覆盖的段整段释放，只有边界段会被
+// 部分复制。
 func (l *raftLog) compact(index, catchUp uint64) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if index <= l.snapshotIndex {
 		return nil
 	}
 	if index > l.lastIndex {
 		return errs.Detail(ErrUnavailable, "compact %d past last %d", index, l.lastIndex)
 	}
-	term := l.mustTerm(index)
+	term := l.mustTermLocked(index)
 	keepFrom := index + 1
 	if catchUp > 0 {
 		if index > catchUp && index-catchUp > l.firstIndex {
@@ -325,39 +306,40 @@ func (l *raftLog) compact(index, catchUp uint64) error {
 	if keepFrom < l.firstIndex {
 		keepFrom = l.firstIndex
 	}
-	cut := int(keepFrom - l.firstIndex)
-	keepLen := len(l.entries) - cut
-	// Reusing an exact-size slice after every compaction forces the next
-	// snapshot window to grow from a few hundred entries again, copying the log
-	// repeatedly. Reserve headroom once, bounded so a large catch-up window
-	// cannot inflate idle memory. | 每次压缩后都复用精确容量的切片，会让下一个快照
-	// 窗口再次从几百条开始增长并反复复制日志。一次性预留余量，并设上限，避免大
-	// 追赶窗口抬高空闲内存。
-	capacity := keepLen
-	if catchUp > 0 && catchUp < 1<<20 {
-		// Reserve room for the next few catch-up windows without inflating idle
-		// memory for tiny groups. | 为后续几个追赶窗口预留容量，同时避免给小型
-		// 组抬高空闲内存。
-		if target := keepLen + 3*int(catchUp); target > capacity {
-			capacity = target
+	first := len(l.segments)
+	for i, seg := range l.segments {
+		if seg.end() > keepFrom {
+			first = i
+			break
 		}
 	}
-	if capacity > 65536 {
-		capacity = 65536
+	var kept []*logSegment
+	if first < len(l.segments) {
+		seg := l.segments[first]
+		if keepFrom <= seg.base {
+			kept = append(kept, l.segments[first:]...)
+		} else {
+			// Copy only the surviving suffix of the boundary segment; earlier
+			// segments are dropped whole. | 只复制边界段的幸存后缀，更早的段整段丢弃。
+			off := int(keepFrom - seg.base)
+			suffix := make([]Entry, len(seg.entries)-off)
+			copy(suffix, seg.entries[off:])
+			kept = append(kept, &logSegment{base: keepFrom, entries: suffix, bytes: entriesBytes(suffix)})
+			kept = append(kept, l.segments[first+1:]...)
+		}
 	}
-	if capacity < keepLen {
-		capacity = keepLen
+	for i := range l.segments {
+		l.segments[i] = nil
 	}
-	keep := make([]Entry, keepLen, capacity)
-	copy(keep, l.entries[cut:])
-	l.entries = keep
+	l.segments = kept
+	l.recalcBytesLocked()
 	l.snapshotIndex = index
 	l.snapshotTerm = term
 	l.firstIndex = keepFrom
-	if len(keep) == 0 {
+	if len(kept) == 0 {
 		l.lastIndex = index
 	} else {
-		l.lastIndex = keep[len(keep)-1].Index
+		l.lastIndex = kept[len(kept)-1].end() - 1
 	}
 	return nil
 }
@@ -366,8 +348,11 @@ func (l *raftLog) compact(index, catchUp uint64) error {
 // a vote against the local log. | upToDate 报告具有给定最后日志位置的候选者能否在
 // 本地日志上赢得选票。
 func (l *raftLog) upToDate(lastIndex, lastTerm uint64) bool {
-	if lastTerm != l.lastTerm() {
-		return lastTerm > l.lastTerm()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	localTerm := l.lastTermLocked()
+	if lastTerm != localTerm {
+		return lastTerm > localTerm
 	}
 	return lastIndex >= l.lastIndex
 }

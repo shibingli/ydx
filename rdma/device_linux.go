@@ -11,11 +11,12 @@ import (
 )
 
 // inlineProbeHints lists the inline payload sizes tried when the device limit
-// is unknown, largest first. Providers round requests up, so 256 also covers
-// the common 128 and 64 byte capabilities. | inlineProbeHints 列出设备内联上限
-// 未知时依次尝试的内联负载大小（从大到小）。提供方会向上取整，256 字节也覆盖
-// 常见的 128 与 64 字节能力。
-var inlineProbeHints = [...]int{256, 128, 64, 32, 16, 0}
+// is unknown, largest first. Providers clamp to their hardware max_inline and
+// report the granted value back, so the first accepted hint never exceeds the
+// device capability. | inlineProbeHints 列出设备内联上限未知时依次尝试的内联
+// 负载大小（从大到小）。提供方按硬件 max_inline 截断并回传实际授予值，因此首个
+// 被接受的提示不会超过设备能力。
+var inlineProbeHints = [...]int{1024, 996, 512, 256, 128, 64, 32, 16, 0}
 
 const (
 	// hugePageSize is the 2 MiB huge page size. | hugePageSize 是 2 MiB 大页大小。
@@ -129,6 +130,15 @@ func Open(cfg Config) (*Device, error) {
 			d.info.Ports[i].MaxMTU = d.portAttr.MaxMTU
 		}
 	}
+	// ActiveMTU is the verbs path MTU reported by ibv_query_port (256..4096).
+	// It is not the Ethernet netdev MTU: a jumbo netdev MTU of 9000 is the L2
+	// frame limit that carries the RoCE v2 encapsulation, while a 4096-byte
+	// verbs path MTU plus BTH/RETH/UDP/IP/Ethernet headers still fits below it.
+	// Never pass 9000 here; Config.MTU only accepts 256/512/1024/2048/4096. |
+	// ActiveMTU 是 ibv_query_port 报告的 verbs 路径 MTU（256..4096），不是以太网
+	// netdev MTU。netdev MTU 9000 是承载 RoCE v2 封装的二层帧上限；4096 字节 verbs
+	// 路径 MTU 加上 BTH/RETH/UDP/IP/以太网头后仍小于 9000。这里绝不能填 9000；
+	// Config.MTU 只接受 256/512/1024/2048/4096。
 	if cfg.MTU == 0 {
 		cfg.MTU = d.portAttr.ActiveMTU
 		if cfg.MTU == 0 {
@@ -318,7 +328,7 @@ func (d *Device) NewCQ(depth int) (*CQ, error) {
 	success = true
 	return &CQ{
 		dev:   d,
-		state: &cqState{cq: cq, scratch: make([]ibvWC, 64), pollFn: d.state.ops.pollCQ},
+		state: &cqState{cq: cq, scratch: make([]ibvWC, cqScratchSlots), pollFn: d.state.ops.pollCQ},
 		depth: depth,
 	}, nil
 }
@@ -772,7 +782,7 @@ func (d *Device) NewPool(cfg PoolConfig) (*Pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	pool, err := newPoolMax(mr, cfg.SlotSize, cfg.Align, cfg.Slots)
+	pool, err := newPoolMaxMode(mr, cfg.SlotSize, cfg.Align, cfg.Slots, cfg.SingleOwner)
 	if err != nil {
 		_ = mr.Close()
 		return nil, err

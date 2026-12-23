@@ -56,12 +56,15 @@ func RestoreDirWithMetadataKey(ctx context.Context, backupDir, walDir string, ke
 // restoreDir implements RestoreDir with optional metadata verification keys. |
 // restoreDir 实现带可选元数据校验密钥的 RestoreDir。
 func restoreDir(ctx context.Context, backupDir, walDir string, metadataKeys [][]byte) error {
-	return restoreDirWithMAC(ctx, backupDir, walDir, restoreMACFromKeys(metadataKeys))
+	return restoreDirWithMAC(ctx, backupDir, walDir, restoreMACFromKeys(metadataKeys), false)
 }
 
-// restoreDirWithMAC implements restoreDir with full metadata key identity. |
-// restoreDirWithMAC 用完整的元数据密钥身份实现 restoreDir。
-func restoreDirWithMAC(ctx context.Context, backupDir, walDir string, mac *metadataMAC) error {
+// restoreDirWithMAC implements restoreDir with full metadata key identity.
+// allowLegacySegments relaxes the data-version 3 segment-HMAC requirement for an
+// explicit one-time migration of a v1/v2 snapshot. |
+// restoreDirWithMAC 用完整的元数据密钥身份实现 restoreDir。allowLegacySegments
+// 为显式的一次性 v1/v2 快照迁移放宽数据版本 3 分段 HMAC 要求。
+func restoreDirWithMAC(ctx context.Context, backupDir, walDir string, mac *metadataMAC, allowLegacySegments bool) error {
 	if backupDir == "" || walDir == "" {
 		return errs.Detail(ErrInvalidOptions, "backup and WAL directories must not be empty | 备份目录与 WAL 目录不得为空")
 	}
@@ -87,6 +90,25 @@ func restoreDirWithMAC(ctx context.Context, backupDir, walDir string, mac *metad
 	set, err := decodeBackupSet(data, metadataKeys)
 	if err != nil {
 		return err
+	}
+	// A v1/v2 snapshot authenticates only SegmentCRC, which is a linear checksum
+	// anyone can solve. An authenticated restore of such a set must be an
+	// explicit one-time decision, never a silent downgrade. |
+	// v1/v2 快照只认证 SegmentCRC，而它是任何人都能解方程的线性校验和。此类集合的
+	// 已认证恢复必须是一次显式决定，绝不能静默降级。
+	if mac != nil && mac.enabled && set.DataVersion < 3 && !allowLegacySegments {
+		return errs.Detail(ErrAuth,
+			"backup snapshot data version %[1]d has no segment HMACs; restore it explicitly with WithAllowLegacyBackupSegments | 备份快照数据版本 %[1]d 没有分段 HMAC；需显式使用 WithAllowLegacyBackupSegments 恢复",
+			set.DataVersion)
+	}
+	if mac != nil && mac.enabled && set.DataVersion >= 3 {
+		var zero [32]byte
+		for _, m := range set.Segments {
+			if m.SegmentHMAC == zero {
+				return errs.Detail(ErrAuth,
+					"backup segment %[1]d has no segment HMAC in a v3 snapshot | 备份分段 %[1]d 在 v3 快照中没有分段 HMAC", m.Seq)
+			}
+		}
 	}
 	if set.DataVersion != BackupDataVersion {
 		converted, convErr := convertBackupSetDataVersion(set, set.DataVersion)
@@ -126,7 +148,7 @@ func restoreDirWithMAC(ctx context.Context, backupDir, walDir string, mac *metad
 	for _, m := range set.Segments {
 		src := filepath.Join(backupDir, zeroPad20(m.Seq)+segmentSuffix)
 		dst := filepath.Join(tmp, zeroPad20(m.Seq)+segmentSuffix)
-		if err := copyBackupSegment(ctx, src, dst, m); err != nil {
+		if err := copyBackupSegment(ctx, src, dst, m, mac, set.ActiveKeyID); err != nil {
 			return err
 		}
 		idxSrc := filepath.Join(backupDir, zeroPad20(m.Seq)+indexSuffix)
@@ -176,15 +198,38 @@ func RestoreBackup(ctx context.Context, backupDir, walDir string, opts ...Option
 	if mac != nil {
 		defer mac.close()
 	}
-	if err := restoreDirWithMAC(ctx, backupDir, walDir, mac); err != nil {
+	if err := restoreDirWithMAC(ctx, backupDir, walDir, mac, allowLegacyBackupSegmentsFromOptions(opts)); err != nil {
 		return nil, err
 	}
 	return Open(walDir, opts...)
 }
 
-// copyBackupSegment copies one .wal file and verifies its size and CRC. | copyBackupSegment
-// 复制一个 .wal 文件并校验大小与 CRC。
-func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta) error {
+// allowLegacyBackupSegmentsFromOptions evaluates the restore-only relaxation
+// option. A normalization error is deliberately ignored here: Open reports it
+// with full context after the restore, and silently enabling the relaxation on
+// a malformed option set would be worse than failing later. |
+// allowLegacyBackupSegmentsFromOptions 评估仅用于恢复的放宽选项。这里故意忽略
+// 归一化错误：Open 会在恢复后带完整上下文报告；在选项非法时静默启用放宽比稍后失败
+// 更糟。
+func allowLegacyBackupSegmentsFromOptions(opts []Option) bool {
+	o := defaultOptions()
+	for _, fn := range opts {
+		if fn != nil {
+			fn(&o)
+		}
+	}
+	if err := o.normalize(); err != nil {
+		return false
+	}
+	return o.allowLegacyBackupSegments
+}
+
+// copyBackupSegment copies one .wal file and verifies its size and CRC, the
+// data-version 3 segment HMAC when required, and regenerates the .att
+// attestation for the restored directory. |
+// copyBackupSegment 复制一个 .wal 文件并校验大小与 CRC；需要时校验数据版本 3
+// 分段 HMAC，并为恢复目录重新生成 .att 认证。
+func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta, mac *metadataMAC, keyID uint32) error {
 	in, err := openMetadataRead(src)
 	if err != nil {
 		return errs.WrapDetail(err, ErrBackup, "open backup segment %d | 打开备份分段 %d 失败", m.Seq, m.Seq)
@@ -289,6 +334,21 @@ func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta) erro
 	if err := out.Close(); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "close restored segment | 关闭恢复分段失败")
 	}
+	if mac != nil && mac.enabled {
+		var zero [32]byte
+		if m.SegmentHMAC != zero {
+			// The tag covers the complete segment bytes; verify the copied file,
+			// not the source handle, so a torn copy cannot pass. |
+			// 标签覆盖完整分段字节；校验复制后的文件而不是源句柄，撕裂副本无法通过。
+			if err := verifyBackupSegmentHMACFile(ctx, dst, m, mac); err != nil {
+				return err
+			}
+		}
+		attPath := filepath.Join(filepath.Dir(dst), zeroPad20(m.Seq)+attestSuffix)
+		if err := writeRestoredSegmentAttestation(attPath, m, mac, keyID); err != nil {
+			return err
+		}
+	}
 	ok = true
 	return nil
 }
@@ -373,6 +433,13 @@ func writeRestoredMetadata(dir string, set BackupSet, mac *metadataMAC) error {
 	}
 	if set.DurableHighWater {
 		flags |= metaFlagDurableHWM
+	}
+	if mac != nil && mac.enabled {
+		// Restore attests every segment it publishes; publish the sticky flag in
+		// the same metadata generation so the first Open enforces it. |
+		// 恢复会认证它发布的每个分段；在同一元数据代次发布粘性标志，使首次 Open 即
+		// 强制校验。
+		flags |= metaFlagAttested
 	}
 	created := set.CreatedNano
 	if created == 0 {

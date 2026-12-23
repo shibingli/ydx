@@ -727,15 +727,22 @@ type PoolConfig struct {
 	// SlotSize is the slot size in bytes. Zero means 4096. | SlotSize 是槽位
 	// 字节数；零表示 4096。
 	SlotSize int
+	// Align is the slot alignment; zero means 64 bytes. | Align 是槽位对齐；
+	// 零表示 64 字节。
+	Align int
 	// Access is the registered permission set. Zero means AccessDefault. |
 	// Access 是注册权限集合；零表示 AccessDefault。
 	Access Access
 	// HugePages asks for 2 MiB huge pages with a transparent-huge-page
 	// fallback. | HugePages 请求 2 MiB 大页，失败时回退透明大页。
 	HugePages bool
-	// Align is the slot alignment; zero means 64 bytes. | Align 是槽位对齐；
-	// 零表示 64 字节。
-	Align int
+	// SingleOwner selects the single-goroutine fast path: Acquire and Release
+	// use a plain LIFO instead of the lock-free stack and must not be called
+	// concurrently. Conn sets it for its pools, which follow the Conn
+	// single-goroutine contract; leave it false for shared pools. | SingleOwner
+	// 选择单协程快路径：Acquire 与 Release 使用普通后进先出表而不是无锁栈，不得
+	// 并发调用。Conn 的池遵循 Conn 单协程契约并使用该选项；共享池保持 false。
+	SingleOwner bool
 }
 
 // Device is an opened RDMA device with one protection domain. | Device 是已

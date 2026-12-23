@@ -352,6 +352,12 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 		return
 	}
 	defer writeCtx.release(w.encrypted)
+	// Precompute the batch's compression and dedup digests on a bounded worker
+	// set. Nothing here allocates an LSN or touches caller-visible state, so a
+	// codec failure is only remembered for the record that produced it. |
+	// 在有界 worker 集上预计算批次的压缩与去重摘要。此阶段不分配 LSN、不改调用方
+	// 可见状态，因此 codec 失败只记在产生它的记录上。
+	w.prepareParallelEncode(writeCtx, active, plans)
 	if cap(w.preparedArena) < totalRecords+totalControls {
 		w.preparedArena = make([]preparedRecord, totalRecords+totalControls)
 	}
@@ -399,7 +405,7 @@ func (w *WAL) commitBatch(reqs []*appendRequest) {
 	}
 	ctrlBuf := w.txnCtrlBuf[:0]
 plansLoop:
-	for _, plan := range plans {
+	for pi, plan := range plans {
 		if plan.err != nil || plan.immediate != nil || plan.pendingDup || plan.pendingConflict {
 			continue
 		}
@@ -412,12 +418,19 @@ plansLoop:
 		userCountBefore, lastUserBefore := userCount, lastUserLSN
 		minTimeBefore, maxTimeBefore, haveTimeBefore := minTime, maxTime, haveTime
 		stagedBefore := writeCtx.stagedLen()
+		tasksBefore := len(writeCtx.par.tasks)
+		stagedTasksBefore := len(writeCtx.par.stagedTasks)
+		parBase := writeCtx.parBase(pi)
 		isolate := func(err error) bool {
 			if !errors.Is(err, ErrCodecFailure) && !errors.Is(err, errBatchArenaExhausted) {
 				return false
 			}
 			off, crc, nextLSN, slot = offBefore, crcBefore, nextLSNBefore, slotBefore
 			writeCtx.truncateStaged(stagedBefore)
+			if writeCtx.parSeal {
+				writeCtx.par.tasks = writeCtx.par.tasks[:tasksBefore]
+				writeCtx.par.stagedTasks = writeCtx.par.stagedTasks[:stagedTasksBefore]
+			}
 			for i := itemsBefore; i < len(items); i++ {
 				items[i] = nil
 			}
@@ -450,6 +463,9 @@ plansLoop:
 				if i < len(plan.timestamps) {
 					rec.Timestamp = plan.timestamps[i]
 				}
+				if parBase >= 0 {
+					writeCtx.parIdx = parBase + int32(i)
+				}
 				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, 0, writeCtx)
 				if err != nil {
 					if isolate(err) {
@@ -462,7 +478,7 @@ plansLoop:
 				items = append(items, p)
 				userItems = append(userItems, p)
 				off += int64(p.size)
-				if !writeCtx.staged {
+				if !writeCtx.staged && !writeCtx.parSeal {
 					crc = appendPreparedCRC(crc, p)
 				}
 				if plan.writeFirst == 0 {
@@ -491,6 +507,9 @@ plansLoop:
 				nextLSN++
 				rec := tx.records[i].rec
 				rec.Timestamp = tx.timestamps[i]
+				if parBase >= 0 {
+					writeCtx.parIdx = parBase + int32(i)
+				}
 				p, err := w.prepareUserRecord(takePrepared(arena, &slot), active, off, rec, lsn, plan.txnSeq, writeCtx)
 				if err != nil {
 					if isolate(err) {
@@ -503,7 +522,7 @@ plansLoop:
 				items = append(items, p)
 				userItems = append(userItems, p)
 				off += int64(p.size)
-				if !writeCtx.staged {
+				if !writeCtx.staged && !writeCtx.parSeal {
 					crc = appendPreparedCRC(crc, p)
 				}
 				if plan.writeFirst == 0 {
@@ -540,7 +559,7 @@ plansLoop:
 			}
 			items = append(items, p)
 			off += int64(p.size)
-			if !writeCtx.staged {
+			if !writeCtx.staged && !writeCtx.parSeal {
 				crc = appendPreparedCRC(crc, p)
 			}
 			plan.txnInfo = TxnInfo{
@@ -570,6 +589,22 @@ plansLoop:
 		// 所有写入都在落字节前失败；无需写提交标记。
 		w.completePlans(plans, nil)
 		return
+	}
+	if writeCtx.parSeal {
+		// Offsets and headers are final; finish every deferred AEAD seal and the
+		// CRC that covers the ciphertext before the marker binds the segment
+		// checksum. Combining afterwards restores record order. | 偏移与头部已
+		// 确定；在标记绑定分段校验前完成全部推迟的 AEAD 封装与覆盖密文的 CRC。
+		// 随后按记录顺序合并，恢复原有顺序语义。
+		if writeCtx.staged {
+			w.sealStagedTasks(writeCtx, active)
+		} else {
+			w.sealParallelTasks(writeCtx, active)
+			for _, p := range items {
+				crc = appendPreparedCRC(crc, p)
+			}
+		}
+		writeCtx.parSeal = false
 	}
 	// Append the batch commit marker. The payload lives in the prepared-record
 	// arena so the steady-state path does not allocate a heap buffer. | 追加批

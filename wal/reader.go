@@ -1131,11 +1131,11 @@ func (w *WAL) decodePayload(seg *segment, off int64, hdr recordHeader, rawHeader
 		if hdr.cipher != diskCipher(bk.suite) {
 			return nil, buf, scratch, errs.Detail(ErrCipherMismatch, "record cipher does not match key suite | 记录 cipher 与密钥套件不匹配")
 		}
-		var nonce [nonceSize]byte
-		copy(nonce[:], rawHeader[recOffNonce:recordHeaderSizeEncrypted])
-		var aadBuf [32 + recordHeaderSizeEncrypted]byte
-		aad := buildAAD(aadBuf[:0], w.walID, seg.seq, off, rawHeader[recOffSize:recordHeaderSizeEncrypted])
-		plain, err = bk.aead.Open(payload[:0], nonce[:], payload, aad)
+		sp := w.aeadScratch.Get().(*aeadScratch)
+		copy(sp.nonce[:], rawHeader[recOffNonce:recordHeaderSizeEncrypted])
+		aad := buildAAD(sp.aad[:0], w.walID, seg.seq, off, rawHeader[recOffSize:recordHeaderSizeEncrypted])
+		plain, err = bk.aead.Open(payload[:0], sp.nonce[:], payload, aad)
+		w.aeadScratch.Put(sp)
 		if err != nil {
 			return nil, buf, scratch, errs.Wrap(err, ErrAuth)
 		}

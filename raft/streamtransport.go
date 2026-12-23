@@ -1063,7 +1063,16 @@ func encodeStreamFrameBatchesKeys(batches [][]Message, keys *frameKeyring, maxFr
 		}
 		groupPtr = &group
 	}
-	key, err := keys.key(group)
+	binding, err := frameBindingForBatches(batches, keys)
+	if err != nil {
+		return nil, err
+	}
+	epoch := uint64(0)
+	dest := NodeID(0)
+	if binding != nil {
+		epoch, dest = binding.epoch, binding.dest
+	}
+	key, err := keys.frameKey(dest, group, epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -1072,7 +1081,7 @@ func encodeStreamFrameBatchesKeys(batches [][]Message, keys *frameKeyring, maxFr
 		macLen = sha256.Size
 	}
 	out := make([]byte, 4, 4+macLen)
-	out, err = encodeFrameSegmentsInto(out, batches, auth, groupPtr)
+	out, err = encodeFrameSegmentsBound(out, batches, auth, groupPtr, binding)
 	if err != nil {
 		return nil, err
 	}
@@ -1161,7 +1170,13 @@ func verifyStreamBody(prefix, body []byte, keys *frameKeyring, maxFrame int) ([]
 		}
 	}
 	msgs, auth, _, err := decodeFrameAuthMode(payload, keys.groupBound())
-	return msgs, auth, err
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := validateFrameBinding(payload, msgs); err != nil {
+		return nil, nil, err
+	}
+	return msgs, auth, nil
 }
 
 // TCPTransportOptions configures the TCP stream transport. | TCPTransportOptions
@@ -1244,6 +1259,15 @@ type TCPTransportOptions struct {
 	// 服务这些组的所有对端都必须配置相同的组密钥与线格式。每个密钥必须非空且至少
 	// 16 字节；map 与密钥在构造时复制。
 	GroupSecrets map[GroupID][]byte
+	// PeerIdentity enables per-node X25519 sender authentication (wire version
+	// 3). Every peer must configure the same mode, its own private key and every
+	// other member's public key. With PeerIdentity a frame's sender is
+	// cryptographically bound, so holding only a shared secret cannot impersonate
+	// another member. SharedSecret may be empty when PeerIdentity is set. |
+	// PeerIdentity 启用每节点 X25519 发送方认证（线格式版本 3）。每个对端必须配置
+	// 相同模式、自己的私钥与其它成员的公钥。启用后帧的发送方被密码学绑定，只持有共享
+	// 密钥无法冒充其它成员。配置 PeerIdentity 时 SharedSecret 可为空。
+	PeerIdentity *PeerIdentity
 }
 
 // TCPTransport is a TCP implementation of Transport with optional TLS and HMAC.
@@ -1258,18 +1282,18 @@ func NewTCPTransport(opts TCPTransportOptions) (*TCPTransport, error) {
 	if opts.ListenAddr == "" {
 		return nil, errs.Detail(ErrInvalidConfig, "TCP ListenAddr is required")
 	}
-	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
-		return nil, errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
+	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && opts.PeerIdentity == nil && !opts.AllowInsecure {
+		return nil, errs.Detail(ErrInvalidConfig, "shared secret, GroupSecrets or PeerIdentity is required unless AllowInsecure is set")
 	}
 	frameAge, err := resolveFrameMaxAge(opts.FrameMaxAge,
-		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0)
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0 || opts.PeerIdentity != nil)
 	if err != nil {
 		return nil, err
 	}
 	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
 	}
-	keys, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets)
+	keys, err := newFrameKeyringIdentity(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets, opts.PeerIdentity)
 	if err != nil {
 		return nil, err
 	}

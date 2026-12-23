@@ -540,11 +540,16 @@ func (w *WAL) rotate() error {
 			return err
 		}
 	}
-	// Steps 1-2: seal the old segment and write its full sidecar. The sidecar
-	// write skips its own fsync; the directory sync below covers the rename, and
-	// a lost or torn sidecar is rebuilt from the synced segment. |
-	// 第 1-2 步：封存旧分段并写完整侧车。侧车写入不做自身 fsync；下方目录同步覆盖
-	// rename，丢失或撕裂的侧车会从已同步分段重建。
+	// Steps 1-2: attest and seal the old segment and write its full sidecar. A
+	// durably sealed segment publishes .att before its sidecar and MANIFEST
+	// record; the sidecar write skips its own fsync because the directory sync
+	// below covers the rename, and a lost or torn sidecar is rebuilt from the
+	// synced segment. The attestation itself is fsynced so an attested
+	// directory never sees a sealed segment without its proof. |
+	// 第 1-2 步：认证并封存旧分段、写完整侧车。已持久封印的分段在侧车与 MANIFEST
+	// 记录之前发布 .att；侧车写入不做自身 fsync，因为下方目录同步覆盖 rename，丢失
+	// 或撕裂的侧车会从已同步分段重建。认证本身会 fsync，使已认证目录绝不会看到缺少
+	// 证明的封段。
 	sealedRec, sealed, err := w.sealSegmentRecord(old, w.opts.syncOnRotate || !w.pendingSync, false)
 	if err != nil {
 		return err
@@ -712,6 +717,21 @@ func (w *WAL) sealSegmentRecord(seg *segment, synced, durableIndex bool) (manife
 	if err != nil {
 		return manifestRecord{}, false, err
 	}
+	// A seal that claims its bytes were synchronized publishes .att before the
+	// sidecar and the MANIFEST record. A crash between the data fsync and the
+	// .att write therefore leaves a segment without any sealed metadata, which
+	// recovery treats as an unsealed tail and rescans; the reverse order would
+	// leave a sealed sidecar without its attestation and fail a legitimate
+	// attested directory closed. The attestation is fsynced even during
+	// rotation for the same reason. | 声明字节已同步的封印在侧车与 MANIFEST 记录
+	// 之前发布 .att。数据 fsync 与 .att 写入之间崩溃只会留下没有封段元数据的分段，
+	// 恢复按未封印尾部重扫；相反顺序会留下无认证的封段侧车，让合法的已认证目录失败
+	// 关闭。同样出于这个原因，即使轮转也会 fsync 认证。
+	if synced {
+		if err := w.writeSegmentAttestation(seg, true); err != nil {
+			return manifestRecord{}, false, err
+		}
+	}
 	if durableIndex {
 		err = writeFileAtomic(seg.idxPath, data, w.opts.fileMode)
 	} else {
@@ -817,7 +837,7 @@ func (w *WAL) buildFullSidecar(seg *segment) ([]byte, uint32, error) {
 	var data []byte
 	var err error
 	if w.metaMAC != nil && w.metaMAC.enabled {
-		data, err = encodeSidecarMAC(s, w.metaMAC, w.activeKeyID)
+		data, err = encodeSidecarMAC(s, w.metaMAC, w.metaMAC.attestationKeyID(w.activeKeyID))
 	} else {
 		data = encodeSidecar(s)
 	}
@@ -885,6 +905,13 @@ func (w *WAL) setActiveKey(id uint32) error {
 	// 侧车由活动加密密钥派生的元数据密钥认证。把它们留在旧密钥下会使退役旧密钥后无法
 	// 打开目录：恢复只能信任已校验侧车，侧车被拒会强制重扫，而重扫需要旧数据密钥。
 	if err := w.resignSidecars(); err != nil {
+		w.setPoison(err)
+		return err
+	}
+	// Segment attestations are signed by the active metadata key as well; a
+	// retired key must not be the only key that can verify a sealed segment. |
+	// 分段认证同样由活动元数据密钥签名；退役密钥不得成为校验封段的唯一密钥。
+	if err := w.resignSegmentAttestations(); err != nil {
 		w.setPoison(err)
 		return err
 	}

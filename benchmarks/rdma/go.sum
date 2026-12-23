@@ -10,3 +10,5 @@ github.com/shibingli/ydx/rdma v0.1.13 h1:MPy9dXdq2JoQW485dXX6xdwcod36dzJ81FMYHZK
 github.com/shibingli/ydx/rdma v0.1.13/go.mod h1:1b8N+I66VRQTAHtqOrCkxIH0SN3Zs1/gWW9r5FWU1I0=
 github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WLqz8By8=
 github.com/shibingli/ydx/sysinfo v0.1.8/go.mod h1:C7Kf+u1Gn82t6+x2CGUOw94qTcxdiruQb0viOdBKas4=
+github.com/smallnest/gordma v0.3.0 h1:9C0QrMK5noKzY58TaaHKcjTD1mVASlwuchDutWJK5PE=
+github.com/smallnest/gordma v0.3.0/go.mod h1:fmwIk6y0xfrFNepUmyH89jIka0/sI3NrMq2vh8838cA=

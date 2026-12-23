@@ -143,6 +143,7 @@ type segment struct {
 	path     string
 	idxPath  string
 	bakPath  string
+	attPath  string
 
 	sparse      []sparseEntry
 	offsets     []uint64
@@ -217,6 +218,7 @@ func newSegmentSummary(seq, baseLSN, lastLSN uint64, size int64, walID [16]byte,
 		path:    base + segmentSuffix,
 		idxPath: base + indexSuffix,
 		bakPath: base + ".bak",
+		attPath: base + attestSuffix,
 	}
 }
 
@@ -256,6 +258,11 @@ func sidecarPath(dir string, seq uint64) string {
 // backupPath returns <seq>.bak. | backupPath 返回 <seq>.bak。
 func backupPath(dir string, seq uint64) string {
 	return joinPathName(dir, zeroPad20(seq)) + ".bak"
+}
+
+// attestPath returns <seq>.att. | attestPath 返回 <seq>.att。
+func attestPath(dir string, seq uint64) string {
+	return joinPathName(dir, zeroPad20(seq)) + attestSuffix
 }
 
 // createSegmentFile creates an O_EXCL segment, writes its header, synchronizes
@@ -441,6 +448,7 @@ func (s *segment) cloneSummary() *segment {
 		missing: s.missing, retired: s.retired, dedupRefs: s.dedupRefs, compressed: s.compressed,
 		syncedSeal: s.syncedSeal, prefixSynced: s.prefixSynced, missSidecar: s.missSidecar,
 		path: s.path, idxPath: s.idxPath, bakPath: s.bakPath,
+		attPath: s.attPath,
 	}
 	s.metaMu.RUnlock()
 	c.state.Store(s.state.Load())

@@ -130,7 +130,16 @@ func (w *WAL) recover() error {
 	// 来源；没有 META 时，加密密钥环的建议密钥是最佳提示。openManifest 内已存在的
 	// 已签 .mac 头部会覆盖零提示。
 	manifestKeyIDHint := uint32(0)
-	if meta.hasState {
+	metaHintUsable := meta.hasState
+	if w.metaMAC != nil && w.metaMAC.enabled && meta.hasState && !meta.macSeen {
+		// A CRC-only META in an authenticated directory is attacker-controlled;
+		// never let it choose the key identity used for migration signing, even
+		// during an explicit legacy upgrade. |
+		// 已认证目录中的仅 CRC META 受攻击者控制；即使显式旧目录升级，也绝不让它选择
+		// 迁移签名使用的密钥身份。
+		metaHintUsable = false
+	}
+	if metaHintUsable {
 		manifestKeyIDHint = meta.state.activeKeyID
 	}
 	if manifestKeyIDHint == 0 && w.opts.keyRing != nil {
@@ -145,6 +154,22 @@ func (w *WAL) recover() error {
 	w.manifest = man
 	metaValid := meta.hasState
 	state := meta.state
+	metaDowngradeSeen := false
+	if w.metaMAC != nil && w.metaMAC.enabled && metaValid && !meta.macSeen &&
+		(manAuthenticated || !w.opts.allowUnauthenticatedMetadata) {
+		metaDowngradeSeen = true
+		// A CRC-only META in an authenticated directory must not supply any
+		// authoritative field: a forged firstLSN would retire and delete sealed
+		// segments (and launder the high-water mark) without the metadata key.
+		// Treat it as absent; an authenticated anchor or MANIFEST supplies the
+		// trusted state and the directory scan supplies segment membership. |
+		// 已认证目录中的仅 CRC META 不得提供任何权威字段：伪造的 firstLSN 会在没有
+		// 元数据密钥的情况下退休并删除封段（并洗白高水位）。把它视为不存在；由已认证
+		// 锚点或 MANIFEST 提供可信状态，目录扫描提供分段成员。
+		metaValid = false
+		state = metaState{}
+		w.meta.markUntrusted()
+	}
 	manifestUsableRaw := w.opts.manifestEnabled && manExists && !manCorrupt
 	var anchor anchorState
 	anchorValid := false
@@ -382,6 +407,14 @@ func (w *WAL) recover() error {
 			anchor.flags&metaFlagDurableHWM != 0 {
 			state.flags |= metaFlagDurableHWM
 		}
+		// The attestation flag is sticky for the same reason: replaying an
+		// authenticated META generation written before attestation existed must
+		// not silently drop segment-header authentication. |
+		// 认证标志同理具有粘性：重放认证存在之前写出的已认证 META 代次不得静默放弃
+		// 段头认证。
+		if w.anchorFile != nil && w.anchorFile.macSeen && anchor.flags&metaFlagAttested != 0 {
+			state.flags |= metaFlagAttested
+		}
 		state.gapFloor = maxU64(state.gapFloor, gapsMaxEnd(anchor.gaps))
 		w.gaps.merge(anchor.gaps)
 	}
@@ -401,6 +434,15 @@ func (w *WAL) recover() error {
 		metaAuthenticated := metaValid && meta.macSeen
 		anchorAuthenticated := anchorValid && w.anchorFile != nil && w.anchorFile.macSeen
 		anchorInspected := anchorValid || forceAnchorAuth
+		if metaDowngradeSeen && anchorAuthenticated && !w.opts.allowUnauthenticatedMetadata {
+			// A CRC-only META next to an authenticated anchor is a downgrade
+			// attempt: the anchor could have supplied authoritative state, but the
+			// attacker replaced META. Refuse instead of silently discarding the
+			// forged copy. | 已认证锚点旁的仅 CRC META 属于降级尝试：锚点本可提供
+			// 权威状态，但攻击者替换了 META。拒绝，而不是静默丢弃伪造副本。
+			return errs.Detail(ErrAuth,
+				"unauthenticated META alongside an authenticated anchor; refusing a downgrade | 已认证锚点旁存在未认证 META；拒绝降级")
+		}
 		if anchorInspected && metaValid && anchorValid && metaAuthenticated != anchorAuthenticated && !w.opts.allowUnauthenticatedMetadata {
 			return errs.Detail(ErrAuth,
 				"authenticated and unauthenticated metadata copies disagree; refusing a downgrade | 已认证与未认证元数据副本不一致；拒绝降级")
@@ -500,6 +542,7 @@ func (w *WAL) recover() error {
 				}
 				_ = removeIfExists(sidecarPath(w.dir, seq))
 				_ = removeIfExists(backupPath(w.dir, seq))
+				_ = removeIfExists(attestPath(w.dir, seq))
 				if err := syncDir(w.dir); err != nil {
 					return errs.WrapDetail(err, ErrStorage, "sync directory after removing partial segment | 删除残缺分段后同步目录失败")
 				}
@@ -720,6 +763,7 @@ func (w *WAL) recover() error {
 				_ = os.Remove(seg.path)
 				_ = removeIfExists(seg.idxPath)
 				_ = removeIfExists(seg.bakPath)
+				_ = removeIfExists(seg.attPath)
 			}
 			delete(segs, seq)
 		}
@@ -949,12 +993,20 @@ func (w *WAL) recover() error {
 	w.nextSeq = state.nextSeq
 	w.commitSeq = state.commitSeq
 	w.gapFloor = state.gapFloor
+	// The attestation flag is sticky: once a directory published it, every
+	// durable sealed segment must keep a valid .att. Recovery enforces it after
+	// the live segment list is known. | 认证标志具有粘性：目录一旦发布该标志，
+	// 每个已持久封印的分段都必须继续携带有效 .att。恢复在存活分段列表确定后强制校验。
+	w.attested = state.flags&metaFlagAttested != 0
 	w.segments = live
 	w.segBySeq = make(map[uint64]*segment, len(live))
 	for _, seg := range live {
 		w.segBySeq[seg.seq] = seg
 	}
 	w.active = active
+	if err := w.verifyAttestedSealedSegments(); err != nil {
+		return err
+	}
 	lastCommitted := uint64(0)
 	if highestLast > 0 {
 		lastCommitted = highestLast
@@ -1014,10 +1066,10 @@ func (w *WAL) recover() error {
 	return nil
 }
 
-// sweepOrphanSidecars removes .idx/.bak files whose .wal no longer exists. The
-// cleaner unlinks the segment first and its sidecars best-effort afterwards, so
-// a crash between the unlinks leaves an orphan that recovery would otherwise
-// ignore forever. | sweepOrphanSidecars 删除没有对应 .wal 的 .idx/.bak 文件。
+// sweepOrphanSidecars removes .idx/.bak/.att files whose .wal no longer exists.
+// The cleaner unlinks the segment first and its sidecars best-effort afterwards,
+// so a crash between the unlinks leaves an orphan that recovery would otherwise
+// ignore forever. | sweepOrphanSidecars 删除没有对应 .wal 的 .idx/.bak/.att 文件。
 // cleaner 先删除分段、再尽力删除侧车，两次 unlink 之间崩溃会留下恢复永远忽略
 // 的孤儿文件。
 func (w *WAL) sweepOrphanSidecars() {
@@ -1040,6 +1092,9 @@ func (w *WAL) sweepOrphanSidecars() {
 		seq, ok := parseSequence(e.Name(), indexSuffix)
 		if !ok {
 			seq, ok = parseSequence(e.Name(), ".bak")
+		}
+		if !ok {
+			seq, ok = parseSequence(e.Name(), attestSuffix)
 		}
 		if !ok {
 			continue
@@ -1083,6 +1138,7 @@ func (w *WAL) recoveryArtifactsPresent() bool {
 		switch {
 		case strings.HasSuffix(name, segmentSuffix),
 			strings.HasSuffix(name, indexSuffix),
+			strings.HasSuffix(name, attestSuffix),
 			name == backupSnapshotName,
 			name == recoveryFileName,
 			name == metaFileName,
@@ -1141,6 +1197,10 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 			}
 			if verr == nil && sv < FormatVersion {
 				w.sawOldSidecars = true
+				// Record the exact version seen by the directory scan so the
+				// migration report's FromFormatVersion is not zero. |
+				// 记录目录扫描看到的精确版本，使迁移报告的 FromFormatVersion 不为零。
+				w.noteOldFormatVersion(sv)
 			}
 			continue
 		}
@@ -1209,6 +1269,7 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 			_ = removeIfExists(segmentPath(w.dir, seq))
 			_ = removeIfExists(sidecarPath(w.dir, seq))
 			_ = removeIfExists(backupPath(w.dir, seq))
+			_ = removeIfExists(attestPath(w.dir, seq))
 		}
 	}
 	return segs, retired, maxSeq, maxSeq, nil
@@ -1589,9 +1650,14 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		seg.recordCount = 0
 		seg.commitSeq = state.commitSeq
 		seg.minTime, seg.maxTime = 0, 0
-		if !w.opts.readOnly && emptyBase != h.baseLSN {
+		if !w.opts.readOnly && (emptyBase != h.baseLSN || h.version != FormatVersion) {
 			// A rewritten empty header also changes the summary a manifest may hold.
-			// | 重写空段头同样会改变 MANIFEST 可能持有的摘要。
+			// An empty active segment from an older version is upgraded here even
+			// when its base is unchanged; otherwise later appends would keep
+			// writing records under the old version and every writer must emit the
+			// highest format version. | 重写空段头同样会改变 MANIFEST 可能持有的
+			// 摘要。旧版本的空活动段即使 base 未变也在此升级；否则后续追加仍会在
+			// 旧版本下写记录，而所有写方都必须写最高格式版本。
 			w.manifestNeedsRewrite.Store(true)
 			// The segment is empty, so replace the whole file with a fresh header
 			// instead of rewriting it in place: rename is atomic, while a torn
@@ -2424,6 +2490,13 @@ func buildManifestData(live []*segment, retired *retiredSet, firstLSN, commitSeq
 	data.commitSeq = commitSeq
 	data.walID = walID
 	data.walIDSet = true
+	// The records this view produces are written at the current backup data
+	// version, so the view itself is durable evidence for that version. Without
+	// this a rebuild would leave the in-memory manifest unable to label a
+	// version-3 backup. | 本视图产出的记录以当前备份数据版本写出，因此视图本身就是
+	// 该版本的持久证据。否则重建后的内存 MANIFEST 无法标记版本 3 备份。
+	data.dataVersion = BackupDataVersion
+	data.dataVersionSet = true
 	for _, seg := range live {
 		seg.metaMu.RLock()
 		c := newSegmentSummary(seg.seq, seg.baseLSN, seg.lastLSN, seg.size, seg.walID, filepath.Dir(seg.path))

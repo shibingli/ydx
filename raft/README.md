@@ -175,6 +175,34 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
   接收方拒绝过期、未来时间与重放帧。配置了 `SharedSecret`/`GroupSecrets` 时默认
   使用五分钟窗口（零值即默认开启），负值显式关闭；自定义窗口要求所有对端先升级。
   不可信网络仍应优先使用 TLS/mTLS。
+- **每节点身份绑定（`PeerIdentity`，线格式 v3，TCP/HTTP 支持）**：仅持有集群
+  `SharedSecret` 的成员可以声明任意 `From`，从而伪造选票、追加确认或读应答。配置
+  `PeerIdentity` 后，每对节点用静态 X25519 公钥推导独立 HMAC 子密钥，帧头绑定
+  `sender`、`destination` 与密钥 `epoch`，接收方只接受发往本地、且由声称发送方
+  私钥对应的子密钥签名的帧。失陷成员无法冒充第三方；撤销成员时删除其公钥即可，
+  轮换密钥时提升 `Epoch` 并让对端同步。所有节点必须同时启用 v3；未配置身份的
+  传输会以 `ErrUnsupported` 拒绝 v3 帧，不会静默降级。
+
+  ```go
+  identity := &raft.PeerIdentity{
+      LocalID:    2,
+      PrivateKey: node2PrivateKey, // 32 字节 X25519 私钥，来自密钥管理系统
+      Peers: map[raft.NodeID][]byte{
+          1: node1PublicKey, // 32 字节 X25519 公钥
+          3: node3PublicKey,
+      },
+      Epoch: 1,
+  }
+  tr, err := raft.NewTCPTransport(raft.TCPTransportOptions{
+      ListenAddr:   "192.168.2.3:22102",
+      PeerIdentity: identity, // 配置后 SharedSecret 可为空
+  })
+  ```
+
+  RDMA 传输在分块重组后复用同一流帧 v3，因此同样支持 `PeerIdentity`：
+  `RDMATransportOptions.PeerIdentity` 配置后只接受绑定 sender/dest/epoch 的 v3
+  帧，旧 v1/v2 帧以 `ErrCorrupt` 拒绝。RDMA 链路本身不加密，生产环境仍应配合
+  IPsec/MACsec（见下文 RDMA 段）。
 - TCP 的 `MaxFrameBytes` 与 HTTP 的 `MaxBodyBytes` 必须大于最大快照的编码大小
   （快照数据 + 配置 + 帧头/HMAC，建议留 1 MiB 余量）。默认 64 MiB；超过上限的
   快照无法发送，领导者会记录 `snapshot exceeds transport frame limit` 错误而不是
@@ -437,6 +465,14 @@ node.TransferLeader(ctx, 2)
   AppendEntries 日志项与快照镜像；预算耗尽时丢弃新的数据消息并由领导者重试，
   防止单个已认证成员按输入速率增长接收方内存。`MaxBatchBytes`/`MaxBatchEntries`
   仍限制单条 AppendEntries，`MaxSnapshotReceiveBytes` 限制单个快照镜像。
+- **内存日志分段与按字节上限**：内存日志以约 4096 条/4 MiB 的不可变段加一个活动段
+  保存，`compact`/`restore` 整段释放，`truncate` 只复制边界段；200k×48B 的累计
+  分配由扁平切片的 25.2 MB 降到约 10.1 MB（−60%）。`Config.MaxLogBytes`
+  （默认 256 MiB，`0` 用默认，负值拒绝）限制估算堆占用；`MaxLogEntries` 可选限制
+  条数。超限时本地提案返回 `ErrBusy`（单条永远放不下返回 `ErrTooLarge`），入站
+  AppendEntries 被拒绝并由领导者重试；预算拒绝会请求既有自动快照，压缩已应用日志
+  并整段释放，**不会丢弃已接受的日志项**。`GroupConfig.MaxLogBytes`/
+  `MaxLogEntries` 同步暴露。
 - **校验策略**：`FileStorageOptions.SnapshotChecksum` 可选择仅 CRC32C，跳过
   超大镜像的 SHA-256 扫描；仅 CRC 镜像写为新文件版本，恢复时仍可同时读取旧版
   CRC+SHA 文件与新版仅 CRC 文件。

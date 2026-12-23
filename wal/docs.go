@@ -195,7 +195,8 @@
 // WithMetadataKey supplies an explicit key of at least 16 bytes, expands it
 // with HKDF-SHA256 (info "ydx/wal/metadata"), and enables HMAC-SHA256
 // authentication of META slots, the recovery anchor, TAIL, .idx sidecars, .bak
-// markers, BACKUP.snap, and the v9 MANIFEST. WithMetadataMAC(true) enables the
+// markers, BACKUP.snap, segment .att attestations and the v10 MANIFEST.
+// WithMetadataMAC(true) enables the
 // same protection for an encrypted WAL by deriving a metadata key from every
 // master key with the same HKDF step. Tags are truncated to 24 bytes inside the
 // existing META slot reserved area and appended to the anchor, snapshot, sidecar
@@ -208,7 +209,8 @@
 // CRC-only slot is therefore rejected before recovery can retire segments. |
 // WithMetadataKey 提供至少 16 字节的显式密钥，经 HKDF-SHA256（info
 // "ydx/wal/metadata"）扩展，启用 META 槽、恢复锚点、TAIL、`.idx` 侧车、`.bak`
-// 标记、`BACKUP.snap` 与 v9 MANIFEST 的 HMAC-SHA256 认证。WithMetadataMAC(true)
+// 标记、`BACKUP.snap`、段 `.att` 与 v10 MANIFEST 的 HMAC-SHA256 认证。
+// WithMetadataMAC(true)
 // 为加密 WAL 以同一 HKDF 步骤从每个主密钥派生元数据密钥，启用同等保护。标签截断为
 // 24 字节，放在 META 槽既有保留区，并追加到锚点、快照、侧车与 `.bak` 尾部，因此
 // 没有任何已发布字段偏移移动。所有产物共享一个 FormatVersion：读方接受当前版本与
@@ -217,39 +219,43 @@
 // 以 ErrAuth 失败关闭。因此把全部 META 槽替换为自洽的仅 CRC 槽会在恢复删段之前被
 // 拒绝。
 //
-// A v9 MANIFEST authenticates every 120-byte record through a sibling
-// NNNNNNNN.mac sidecar: a 24-byte header (magic, FormatVersion, flags, shard
-// index, active key ID, CRC) followed by one truncated HMAC-SHA256 tag per
-// record. The tag input binds the shard index, record index, active key ID and
-// the record bytes, so records cannot be reordered or moved between shards
-// undetected; record flag bit 6 marks a shard covered by .mac. Writers emit the
-// sidecar on append, rotation, compaction, rewrite, migration and key rotation
-// whenever a metadata key is configured; without a key neither the sidecar nor
-// the flag is written. Readers verify every tag. A CRC, shard-index or key-ID
-// mismatch, or more tags than records, fails closed with ErrAuth; fewer tags than
-// records is the crash window between the shard and sidecar fsyncs and only
-// makes the manifest unauthenticated. A completely missing .mac does the same:
-// recovery falls back to the directory scan and a writable open regenerates the
-// tags, so a missing sidecar is never reported as corruption. A MANIFEST whose
-// tags verified is a trusted witness for segment membership, retirement,
+// A v10 MANIFEST authenticates every 120-byte record through a sibling
+// NNNNNNNN.mac sidecar whose header is two 128-byte slots (walID, shard index,
+// record count, rootTag, sealTag, active key ID and slot CRC). Each record's
+// tag chains the previous tag and binds walID, shard index, record index, key
+// ID and the record bytes; the seal covers the count, root and last tag. A
+// torn header slot falls back to the other slot. Truncation, reordering,
+// shard deletion and cross-WAL replay fail closed. Record flag bit 6 marks a
+// shard covered by .mac. Writers emit and re-sign the sidecar on append,
+// rotation, compaction, rewrite, migration and key rotation whenever a metadata
+// key is configured. Readers verify every tag, the chain and the seal; a
+// missing .mac or the short-tag crash window only makes the manifest
+// unauthenticated, so recovery falls back to the directory scan. A verified
+// MANIFEST is a trusted witness for segment membership, retirement,
 // synced-seal evidence and firstLSN/commitSeq even when META and the anchor are
-// gone; a CRC-only or unsigned manifest still cannot drive membership,
-// retirement, deletion or watermarks. Migration from v8 rewrites every shard at
-// v9, regenerates .mac, rechecks the canonical digest and verifies the tags
-// before switching; any mismatch restores the staged shards. |
-// v9 MANIFEST 用旁挂的 NNNNNNNN.mac 认证每条 120 字节记录：24 字节头部（magic、
-// FormatVersion、flags、分片索引、活动密钥 ID、CRC）后每条记录一个截断
-// HMAC-SHA256 标签。标签输入绑定分片索引、记录索引、活动密钥 ID 与记录字节，因此
-// 重排记录或跨分片搬移都会被检测；记录标志 bit 6 表示该分片带 `.mac`。配置元数据
-// 密钥时，追加、轮转、压缩、重写、迁移与密钥轮换都会写出旁挂文件；无密钥时既不写
-// 旁挂文件也不置位。读方逐条校验标签：CRC、分片索引或密钥 ID 不符，或标签多于记录，
-// 以 ErrAuth 失败关闭；标签少于记录是分片与旁挂文件 fsync 之间的崩溃窗口，只让
-// MANIFEST 未认证。完全缺失 `.mac` 同样只让 MANIFEST 未认证：恢复回退目录
-// 扫描，可写打开会重新生成标签，因此缺失旁挂文件绝不被报告为损坏。标签校验通过的
-// MANIFEST 是可信见证，即使 META 与锚点都已丢失，也可提供分段成员、退休、封印同步
-// 证据与 firstLSN/commitSeq；仅 CRC 或未签名的 MANIFEST 仍不得驱动成员、退休、删除
-// 或水位。v8→v9 迁移把全部分片重写为 v9、重新生成 `.mac`、重读规范摘要并在切换前
-// 校验标签；任何不一致都会恢复暂存分片。
+// gone; a CRC-only or unsigned manifest cannot drive membership, retirement,
+// deletion or watermarks. v9 24-byte headers remain readable in the window and
+// are migrated on a writable open.
+//
+// A sealed segment also has a 128-byte NNNNNNNN.att attestation (magic
+// YDXSAT01, seq, baseLSN, size, walID, segment CRC, header CRC, key ID and a
+// 32-byte HMAC). A sticky metaFlagAttested bit requires every sealed segment to
+// verify; migration scans v7-v9 sealed segments once and writes .att before
+// switching. |
+// v10 MANIFEST 用旁挂的 NNNNNNNN.mac 认证每条 120 字节记录：头部为两个 128 字节
+// 槽（walID、分片索引、记录数、rootTag、sealTag、活动密钥 ID 与槽 CRC），每条记录
+// 的标签链接前一条标签并绑定 walID、分片索引、记录索引、密钥 ID 与记录字节；封印
+// 覆盖计数、root 与最后一条标签。头部槽撕裂回退另一槽。截断、重排、整分片删除与
+// 跨 WAL 重放均失败关闭。记录标志 bit 6 表示该分片带 `.mac`。配置元数据密钥时，
+// 追加、轮转、压缩、重写、迁移与密钥轮换都会生成并重签旁挂文件。读方逐条校验标签、
+// 链与封印；缺失 `.mac` 或短标签崩溃窗口只让 MANIFEST 未认证，恢复回退目录扫描。
+// 校验通过的 MANIFEST 是可信见证，即使 META 与锚点丢失也可提供分段成员、退休、
+// 封印同步证据与 firstLSN/commitSeq；仅 CRC 或未签名 MANIFEST 不得驱动成员、退休、
+// 删除或水位。v9 的 24 字节头在窗口内仍可读，可写打开时迁移。
+//
+// 封段另有 128 字节 `NNNNNNNN.att`（magic YDXSAT01、seq、baseLSN、size、walID、
+// 段 CRC、头部 CRC、密钥 ID 与 32 字节 HMAC）。粘性 metaFlagAttested 位要求所有
+// 封段通过校验；迁移会逐段扫描 v7–v9 封段并写 `.att` 后才切换。
 //
 // Keyed backup decode and restore reject unauthenticated snapshots with ErrAuth,
 // and an authenticated directory refuses sidecars without the authentication
@@ -269,17 +275,22 @@
 // gap, so a restore never reuses an acknowledged LSN. DecodeBackupSet fails
 // closed on an authenticated snapshot; DecodeBackupSetWithMetadataKey,
 // RestoreDirWithMetadataKey, and RestoreBackup with the same key options verify
-// it. A caller that supplies a key but presents an unauthenticated snapshot
-// gets ErrAuth; unauthenticated restores must explicitly use
-// DecodeBackupSet/RestoreDir without a key. Restore writes unified-version
-// META, anchor, and TAIL directly. |
+// it. v3 snapshots also carry a 32-byte SegmentHMAC for every segment, binding
+// walID, sequence, size and the complete segment bytes; a v3 snapshot missing
+// one fails closed. v1/v2 snapshots have no segment MAC and require the
+// explicit WithAllowLegacyBackupSegments opt-in. A caller that supplies a key
+// but presents an unauthenticated snapshot gets ErrAuth; unauthenticated
+// restores must explicitly use DecodeBackupSet/RestoreDir without a key.
+// Restore writes unified-version META, anchor, and TAIL directly. |
 // BackupNow 写出统一格式的 BACKUP.snap：flags 记录粘性持久高水位标记，启用元数据
 // MAC 时还记录认证标签。当源 nextLSN/commitSeq 高于最后封段时，快照保留该高水位
 // 并记录尾部缺口，使恢复绝不复用已确认 LSN。DecodeBackupSet 对已认证快照失败关闭；
 // DecodeBackupSetWithMetadataKey、RestoreDirWithMetadataKey 以及带相同密钥选项的
-// RestoreBackup 会校验它。提供密钥却收到未认证快照时返回 ErrAuth；未认证恢复必须
-// 显式使用不带密钥的 DecodeBackupSet/RestoreDir。恢复直接写出统一版本的 META、
-// 锚点与 TAIL。
+// RestoreBackup 会校验它。v3 快照还携带每个分段的 32 字节 SegmentHMAC，绑定
+// walID、序号、大小与完整段字节；v3 快照缺少段标签直接失败关闭。v1/v2 快照没有
+// 段标签，必须显式使用 WithAllowLegacyBackupSegments。提供密钥却收到未认证快照时
+// 返回 ErrAuth；未认证恢复必须显式使用不带密钥的 DecodeBackupSet/RestoreDir。
+// 恢复直接写出统一版本的 META、锚点与 TAIL。
 //
 // # Format versions | 格式版本
 //
@@ -299,7 +310,8 @@
 // EncodeBackupSet converts an explicitly old data version before writing, and
 // restore converts the snapshot before publishing. Capture requires the
 // MANIFEST view to already be at the current data version and poisons the WAL
-// otherwise. v1→v2 is an identity conversion; raising BackupDataVersion
+// otherwise. v1→v2 and v2→v3 are identity conversions (v2 adds persisted
+// witnesses, v3 adds segment HMACs); raising BackupDataVersion
 // requires a converter for every version in the compatibility window, and only
 // the current version is a valid conversion target. Upgrading a directory
 // to a newer FormatVersion requires migrating the old data, verifying the local
@@ -316,7 +328,8 @@
 // 可写 Open 先用该版本的转换器转换旧数据版本，再以两个当前版本重写 MANIFEST；
 // 只读 Open 接受旧数据语义且不重写；编码与恢复在写出/发布前转换显式旧数据版本；
 // 捕获要求 MANIFEST 视图已是当前数据版本，否则 poison WAL。
-// v1→v2 是恒等转换；提升 BackupDataVersion 必须为兼容窗口内每个版本保留转换器，
+// v1→v2 与 v2→v3 都是恒等转换（v2 增加持久见证，v3 增加段 HMAC）；
+// 提升 BackupDataVersion 必须为兼容窗口内每个版本保留转换器，
 // 且只有当前版本是合法转换目标。恢复还会把兼容的旧段头迁移为当前容器版本。
 // 把目录升级到更高 FormatVersion 必须先迁移旧数据、校验本地摘要、
 // 确认每个副本报告相同的目标格式/数据版本且没有待迁移后才切换；切换后不再写旧版本。

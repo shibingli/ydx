@@ -36,7 +36,7 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
 - 产品模块：`errs`、`sysinfo`、`gc`、`buffpool`、`pool`、`protocol`、`nodeid`、`base64`、`json`、`xml`、`afs`、
   `config`、`log`、`regexpx`、`router`、`gorm`、`redis`、`asynq`、`cron`、`cache`、`client`、`client/waf`、`client/sse`、`sse`、`websocket`、
   `webtransport`、`realtime`、`render`、`i18n`、`openapi`、`openapi/ydrouter`、`auth`、`authstore`、`captcha`、`guomi`、
-  `workflow`、`waf`、`raft`、`rdma`、`wal`、`wal/zstd`、`wal/uring`、`wal/cronbackup`、`middleware` 及
+  `workflow`、`waf`、`raft`、`rdma`、`wal`、`wal/zstd`、`wal/uring`、`wal/cronbackup`、`wal/legacy`、`middleware` 及
   `middleware/{accesslog,asyncafter,compress,cors,ratelimit,recovery,requestid,reqlog}`。
 - `auth` 是认证与权限工具集模块，子包共享一个 `go.mod`，并按领域分组：
   `auth/token/{jwt,jose}`、`auth/protocol/{oauth2,oidc,saml,cas,wsfed,federation,radius,kerberos}`、
@@ -135,6 +135,12 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
   **不 import `wal`**，仅依赖 `cron` v0.1.2 与 `errs`；默认
   `Overlap=SkipIfRunning`，错误交给 cron 记录/重试，可选择附加到既有调度器。
   发布顺序在 `wal/v0.3.2` 之后，按 `wal/cronbackup/v0.1.2` 独立打标签。
+- `wal/legacy` 是独立模块（`github.com/shibingli/ydx/wal/legacy`），把旧
+  `YDRWAL01` 目录只读迁移到当前 WAL 格式：不 import `raft`，只用 `wal` 公开
+  Open/Append/Sync API（禁止本地 replace）；逐段校验 magic/length/CRC32C/type、
+  LSN 连续与快照清单，仅容忍最高段尾部撕裂；staging + rename 发布，失败不改源、
+  不留下半成品，报告包含迁移前后 payload SHA-256 聚合。
+  `cmd/main` 提供 CLI（`go build ./cmd/main`）。发布标签 `wal/legacy/v0.1.0`。
 - `repotest` 会扫描本地 `replace`、旧包前缀、yd 依赖、标准库编解码直引、`fmt.Errorf`、
   直接 `panic`、外键、cgo SQLite 与基准位置。
 
@@ -166,14 +172,19 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
   任何一步失败都不得切换，旧数据保持原样。
 - 仓库当前不携带统一之前的历史格式；旧目录直接拒绝，需要时用旧版本导出后重建，
   不得在恢复路径中静默迁移。
-- `wal` 的当前统一版本为 `FormatVersion = 9`，读取窗口 `[6, 9]`；MANIFEST 在
-  启用元数据密钥时用每分片 `.mac` 旁挂文件认证每条记录（绑定分片/记录序号与密钥
-  ID），认证成功的 MANIFEST 可驱动恢复快路径。详见 `wal/format.go`、
-  `wal/manifest.go` 与 `wal/README.md` 的“磁盘格式版本”一节。
-- 备份数据语义版本 `BackupDataVersion = 2`，与容器版本独立校验；v1→v2 为恒等
-  转换。提升该版本必须为兼容窗口内每个旧版本保留转换器（可写 Open、编码、恢复三
-  条路径），只允许提升到当前版本，转换目标非法或来源窗口外/未来一律
-  `ErrUnsupported`。
+- `wal` 的当前统一版本为 `FormatVersion = 10`，读取窗口 `[7, 10]`；MANIFEST 在
+  启用元数据密钥时用每分片 `.mac` 旁挂文件认证每条记录：v10 头部为 256 字节双槽，
+  记录标签链接前一条标签并绑定 walID/分片/序号/密钥 ID，`sealTag` 封印分片计数、
+  root 与最后标签，可检测尾部/整分片截断；封段另有 128 字节 `.att` 认证段头与
+  内容摘要，`metaFlagAttested` 粘性位要求全部封段通过校验。认证成功的 MANIFEST
+  可驱动恢复快路径。详见 `wal/format.go`、`wal/manifest.go`、
+  `wal/segment_attest.go` 与 `wal/README.md` 的“磁盘格式版本”一节。
+- 备份数据语义版本 `BackupDataVersion = 3`，与容器版本独立校验；v1→v2 与 v2→v3
+  均为恒等转换，v3 为每个备份段增加 32 字节 `SegmentHMAC`（walID/seq/size/完整段
+  字节）。v3 快照缺段标签失败关闭；v1/v2 无段标签，恢复需显式
+  `WithAllowLegacyBackupSegments`。提升该版本必须为兼容窗口内每个旧版本保留转换器
+  （可写 Open、编码、恢复三条路径），只允许提升到当前版本，转换目标非法或来源
+  窗口外/未来一律 `ErrUnsupported`。
 - 迁移状态：`wal` 已于 2026-12-23 完成统一；`raft` 的现有持久化/线格式仍是规则
   生效前的版本，下次触及对应产物时必须迁移到统一序列并遵循上述窗口。
 

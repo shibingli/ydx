@@ -91,16 +91,29 @@ func arenaSlice(buf []byte, need int) []byte {
 // 避免每条记录重复一次 map 查询；plain 是明文暂存前缀，plainUsed 记录最长使用
 // 长度，用于写后清零。
 type batchWriteCtx struct {
-	arena     *batchArena
-	bwk       *boundKey
-	plain     []byte
-	staged    bool
+	arena *batchArena
+	bwk   *boundKey
+	plain []byte
+	// par carries the batch's parallel encoding state (work items, deferred
+	// seal tasks, compression regions, and per-worker scratch). It is retained
+	// across batches by the single writer goroutine. | par 保存批次的并行编码
+	// 状态（工作项、推迟的封装任务、压缩区域与逐 worker 暂存），由单写协程在
+	// 批次间复用。
+	par *batchParallel
+	// parIdx is the flat user-record index the encoding loop is preparing, and
+	// parSeal reports that encrypted records defer their AEAD seal and CRC until
+	// every offset in the batch is final. | parIdx 是编码循环正在准备的扁平用户
+	// 记录下标；parSeal 表示加密记录把 AEAD 封装与 CRC 推迟到批次内所有偏移确定
+	// 之后。
+	parIdx    int32
 	plainUsed int
 	// arenaKeep is the largest retained capacity for this WAL. It is derived
 	// from MaxBatchBytes so a batch just over the 4 MiB default does not discard
 	// its arena every iteration. | arenaKeep 是该 WAL 保留的最大容量，由
 	// MaxBatchBytes 推导，使略超默认 4 MiB 的批次不会每轮丢弃复用区。
 	arenaKeep int
+	staged    bool
+	parSeal   bool
 }
 
 // newBatchWriteCtx estimates the batch's encoded size, selects the staging
@@ -186,10 +199,19 @@ func (w *WAL) newBatchWriteCtx(plans []*reqPlan, totalRecords, totalControls int
 	if want := int64(w.opts.maxBatchBytes) + 256<<10; want > keep {
 		keep = want
 	}
+	par := ctx.par
 	*ctx = batchWriteCtx{
 		staged:    totalRecords >= batchStageMinRecords && stageBytes <= batchStageMaxBytes,
 		arenaKeep: int(keep),
+		par:       par,
 	}
+	if ctx.par == nil {
+		ctx.par = new(batchParallel)
+	}
+	// Retained parallel buffers survive the struct reset; their contents don't.
+	// | 保留的并行缓冲跨结构体重置存活，但其内容不保留。
+	ctx.par.reset()
+	ctx.parIdx = -1
 	if w.encrypted {
 		bk, err := w.bound.key(w.activeKeyID)
 		if err != nil {
@@ -299,7 +321,13 @@ func (c *batchWriteCtx) truncateStaged(n int) {
 // pool when it is small enough to retain, and drops peak-sized buffers. |
 // release 清零加密明文与密文；复用区足够小时归还池，峰值缓冲直接丢弃。
 func (c *batchWriteCtx) release(encrypted bool) {
-	if c == nil || c.arena == nil {
+	if c == nil {
+		return
+	}
+	if c.par != nil {
+		c.par.release(encrypted, c.arenaKeep)
+	}
+	if c.arena == nil {
 		return
 	}
 	a := c.arena

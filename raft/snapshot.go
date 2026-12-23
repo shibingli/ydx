@@ -308,6 +308,12 @@ func (n *Node) handleSnapshotResp(m *Message) {
 	pr.snapshotRejectedAt = time.Time{}
 	pr.resetSnapshotChunks()
 	n.dropSnapshotChunkWindow(m.From)
+	// A follower that already committed beyond the base echoes the base in
+	// LogIndex and its own commit index in Index. The commit index is still
+	// capped to the leader's log tail; a response can never claim an index this
+	// leader does not have. |
+	// 已提交到基点之后的跟随者会在 LogIndex 回显基点、在 Index 报告自身提交索引。
+	// 提交索引仍以领导者日志尾部为上限；响应绝不能声称领导者没有的索引。
 	if m.Index > n.log.lastIndex {
 		m.Index = n.log.lastIndex
 	}

@@ -30,6 +30,14 @@ func (s *remoteReadStore) add(id uint64) chan readResult {
 	return ch
 }
 
+// len returns the number of pending forwarded reads. | len 返回待处理转发读数量。
+func (s *remoteReadStore) len() int {
+	s.mu.Lock()
+	n := len(s.m)
+	s.mu.Unlock()
+	return n
+}
+
 // take removes and returns a result channel. | take 移除并返回结果通道。
 func (s *remoteReadStore) take(id uint64) chan readResult {
 	s.mu.Lock()

@@ -426,6 +426,21 @@ func New(cfg Config) (*Node, error) {
 				"MaxBatchBytes %d exceeds transport frame limit %d | MaxBatchBytes %d 超过传输帧上限 %d",
 				cfg.MaxBatchBytes, limit, cfg.MaxBatchBytes, limit)
 		}
+		if limit := limiter.FrameLimit(); limit > 0 {
+			// MaxBatchBytes counts entry payload/header bytes only. The encoded
+			// frame adds its header, auth metadata, HMAC, the message count and one
+			// length prefix per entry. A budget equal to the frame limit therefore
+			// encodes larger than the limit and the follower stalls forever. |
+			// MaxBatchBytes 只统计日志项负载/头字节。编码帧还要加帧头、认证元数据、
+			// HMAC、消息计数与每条日志项的长度前缀。预算等于帧上限时编码结果会超限，
+			// 跟随者永久停滞。
+			overhead := int64(proposalFrameOverhead) + int64(cfg.MaxBatchEntries)*16
+			if int64(cfg.MaxBatchBytes)+overhead > limit {
+				return nil, errs.Detail(ErrInvalidConfig,
+					"MaxBatchBytes %d plus framing overhead %d exceeds transport frame limit %d | MaxBatchBytes %d 加帧开销 %d 超过传输帧上限 %d",
+					cfg.MaxBatchBytes, overhead, limit, cfg.MaxBatchBytes, overhead, limit)
+			}
+		}
 		if limit := limiter.FrameLimit(); limit > 0 &&
 			int64(cfg.MaxProposalBytes)+proposalFrameOverhead > limit {
 			// A single accepted proposal must also fit one frame. Otherwise the
@@ -634,7 +649,7 @@ func (n *Node) recover(rec Recovery) error {
 		if err != nil {
 			return err
 		}
-		n.log = l
+		n.installLog(l)
 		n.conf = newMembership(nil, nil, nil)
 		n.confBase = n.conf
 		n.term = 0
@@ -661,7 +676,7 @@ func (n *Node) recover(rec Recovery) error {
 	if err != nil {
 		return err
 	}
-	n.log = l
+	n.installLog(l)
 	n.latestSnapshot = snap
 	baseIndex := uint64(0)
 	n.confBase = newMembership(nil, nil, nil)
@@ -741,7 +756,7 @@ func (n *Node) bootstrap() error {
 	if err != nil {
 		return err
 	}
-	n.log = l
+	n.installLog(l)
 	n.confBase = newMembership(nil, nil, nil)
 	n.confBaseIndex = 0
 	n.conf = conf
@@ -796,10 +811,20 @@ func (n *Node) forceNewCluster() error {
 		Data:  appendConfState(nil, conf.confState()),
 	}
 	hs := HardState{Term: entry.Term, Vote: n.id, Commit: entry.Index}
+	// Check the in-memory budget before the durable write. A budget rejection
+	// must leave neither a persisted bootstrap entry nor a half-applied
+	// configuration. | 在持久写之前检查内存预算。预算拒绝既不能留下已持久化的引导
+	// 日志项，也不能留下半应用的配置。
+	if err := n.log.checkAppend([]Entry{entry}); err != nil {
+		return err
+	}
 	if err := n.storage.Persist(PersistBatch{HardState: &hs, Entries: []Entry{entry}}); err != nil {
 		return errs.Wrap(err, ErrStorage)
 	}
 	if err := n.log.append([]Entry{entry}); err != nil {
+		if isLogBudgetError(err) {
+			return err
+		}
 		return errs.Wrap(err, ErrStorage)
 	}
 	n.term = entry.Term
@@ -820,6 +845,33 @@ func (n *Node) forceNewCluster() error {
 		ydlog.Uint64("term", entry.Term),
 		ydlog.Uint64("index", entry.Index))
 	return nil
+}
+
+// installLog adopts l and applies the configured in-memory log budget. The
+// budget hook asks the apply worker for a snapshot when an append no longer
+// fits, so callers observe ErrBusy/ErrTooLarge instead of a silently dropped
+// accepted entry. Recovery itself is never budget-checked: a durable tail may
+// legitimately exceed the cap until compaction runs. | installLog 接管 l 并应用
+// 配置的内存日志预算。追加无法容纳时，预算钩子请求 apply 协程创建快照，使调用方得到
+// ErrBusy/ErrTooLarge，而不是静默丢弃已接受的日志项。恢复过程本身不做预算检查：
+// 持久尾部在压缩运行前可能合法地超过上限。
+func (n *Node) installLog(l *raftLog) {
+	l.setLimits(n.cfg.MaxLogBytes, n.cfg.MaxLogEntries, n.requestLogCompaction)
+	n.log = l
+}
+
+// requestLogCompaction requests an automatic snapshot after a log budget
+// rejection. It never blocks: the apply worker captures the image and the
+// existing snapshot path compacts applied entries and releases whole segments.
+// Concurrent requests coalesce because only one capture may be in flight. |
+// requestLogCompaction 在日志预算拒绝后请求自动快照。它绝不阻塞：apply 协程捕获
+// 镜像，既有快照路径压缩已应用日志项并整段释放内存。同一时刻只允许一次捕获，因此
+// 并发请求会合并。
+func (n *Node) requestLogCompaction() {
+	if n.snapshotting || n.stopped.Load() {
+		return
+	}
+	n.handleSnapshotRequest(&snapshotRequest{done: make(chan error, 1)})
 }
 
 // replayConfig replays bootstrap and membership entries after the snapshot base.

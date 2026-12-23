@@ -26,12 +26,13 @@ import "github.com/shibingli/ydx/errs"
 // 不会 panic。
 
 // backupDataVersionNeedsEvidenceFrom is the first data version whose semantics
-// differ from its predecessor. v2 is an identity of v1, so a WAL without a
-// MANIFEST record may still label a backup v2; later versions require durable
-// evidence before capture. | backupDataVersionNeedsEvidenceFrom 是首个语义不同于
-// 前一版本的数据版本。v2 与 v1 是恒等关系，因此没有 MANIFEST 记录的 WAL 仍可把
-// 备份标记为 v2；更晚的版本在捕获前必须有持久证据。
-const backupDataVersionNeedsEvidenceFrom uint16 = 3
+// differ from the version this build writes. Versions at or above it require a
+// durable MANIFEST witness before capture; versions at or below the current one
+// are already known to this build and may be labelled without one. |
+// backupDataVersionNeedsEvidenceFrom 是首个语义不同于本构建写出版本的数据版本。
+// 达到该版本的标记在捕获前必须有 MANIFEST 持久见证；当前及更早版本已为本构建所知，
+// 可无见证标记。
+const backupDataVersionNeedsEvidenceFrom uint16 = 4
 
 // backupCaptureDataVersion resolves the data version a capture may label and
 // enforces the durable-evidence gate. Versions at or above
@@ -45,7 +46,18 @@ const backupDataVersionNeedsEvidenceFrom uint16 = 3
 // 缺失或没有持久数据版本见证时失败关闭；低于该门禁的版本与 v1 恒等，可无证据
 // 写出。MANIFEST 视图不是当前数据版本时同样拒绝：绝不用其它版本重标当前数据。
 func backupCaptureDataVersion(version uint16, m *manifest) (uint16, error) {
-	if version >= backupDataVersionNeedsEvidenceFrom &&
+	return backupCaptureDataVersionFor(version, m, false)
+}
+
+// backupCaptureDataVersionFor is backupCaptureDataVersion with an explicit
+// empty-set exemption. An empty set has no segment bytes to mislabel, so a
+// data-version-3 label is safe even when the MANIFEST has no evidence yet;
+// claiming v3 for any non-empty set still requires durable evidence. |
+// backupCaptureDataVersionFor 是带显式空集合豁免的 backupCaptureDataVersion。
+// 空集合没有可被误标的分段字节，因此即使 MANIFEST 尚无证据，标为数据版本 3 也是
+// 安全的；任何非空集合声明 v3 仍要求持久证据。
+func backupCaptureDataVersionFor(version uint16, m *manifest, empty bool) (uint16, error) {
+	if version >= backupDataVersionNeedsEvidenceFrom && !empty &&
 		(m == nil || !m.hasDataVersionEvidence()) {
 		return 0, errs.Detail(ErrUnsupported,
 			"backup data version %[1]d requires durable MANIFEST evidence | 备份数据版本 %[1]d 需要 MANIFEST 持久证据", version)
@@ -91,9 +103,12 @@ func convertManifestDataVersionTo(data manifestData, from, to uint16) (manifestD
 		return manifestData{}, err
 	}
 	switch from {
-	case 1:
-		// v1→v2: no semantic change, add the persisted witness. |
-		// v1→v2：无语义变化，补充持久见证。
+	case 1, 2:
+		// v1→v2 and v2→v3 are identity conversions for field meaning; v3 adds
+		// authentication material that a converted set cannot invent, so the
+		// restore policy decides whether its absent segment HMACs are acceptable. |
+		// v1→v2 与 v2→v3 对字段含义都是恒等转换；v3 增加的认证材料无法凭空生成，
+		// 因此由恢复策略决定缺失的分段 HMAC 是否可接受。
 		data.dataVersion = to
 		data.dataVersionSet = true
 		return data, nil
@@ -126,9 +141,9 @@ func convertBackupSetDataVersionTo(set BackupSet, from, to uint16) (BackupSet, e
 		return BackupSet{}, err
 	}
 	switch from {
-	case 1:
-		// v1→v2: no semantic change, relabel with the converted witness. |
-		// v1→v2：无语义变化，以转换后的见证重标。
+	case 1, 2:
+		// v1→v2 and v2→v3 are identity conversions for field meaning. |
+		// v1→v2 与 v2→v3 对字段含义都是恒等转换。
 		set.DataVersion = to
 		return set, nil
 	default:

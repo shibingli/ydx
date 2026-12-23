@@ -142,6 +142,13 @@ func (n *Node) forwardReadIndex(ctx context.Context) (uint64, error) {
 	if leader == 0 || leader == n.id {
 		return 0, ErrNoLeader
 	}
+	// Bound the follower's forwarded-read state. Without this, an unreachable
+	// leader plus a caller that never cancels grows the map and channels without
+	// limit. | 限制跟随者转发读状态。否则领导者不可达且调用方从不取消时，map 与通道
+	// 会无界增长。
+	if n.remoteReads.len() >= n.pendingReadLimit {
+		return 0, ErrBusy
+	}
 	id := n.remoteReadSeq.Add(1)
 	ch := n.remoteReads.add(id)
 	if n.readBatchCh != nil {
@@ -153,6 +160,12 @@ func (n *Node) forwardReadIndex(ctx context.Context) (uint64, error) {
 		select {
 		case n.readBatchCh <- forwardedRead{ctx: ctx, ch: ch, id: id}:
 			return n.awaitForwardedRead(ctx, id, ch)
+		default:
+			// The batcher queue is full; fail fast instead of blocking the caller
+			// while its state is already registered. | 合批队列已满；快速失败，而不是
+			// 在状态已注册时阻塞调用方。
+			n.remoteReads.take(id)
+			return 0, ErrBusy
 		case <-ctx.Done():
 			n.remoteReads.take(id)
 			return 0, ctx.Err()

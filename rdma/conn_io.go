@@ -61,6 +61,85 @@ func (c *Conn) mayYield(spins int) bool {
 	return spins >= c.yieldSpins()
 }
 
+// makeSendWRID encodes the transmit marker, the post sequence and the pool
+// slot index into one completion id. | makeSendWRID 把发送标记、提交序号与池槽位
+// 索引编码为一个完成 id。
+func makeSendWRID(index uint32, seq uint64) uint64 {
+	return txBit | (seq&uint64(txSeqMask))<<txSeqShift | uint64(index)
+}
+
+// sendWRIDParts decodes a transmit completion id. | sendWRIDParts 解码发送完成 id。
+func sendWRIDParts(wrid uint64) (index int, seq uint32) {
+	return int(wrid & txIndexMask), uint32(wrid>>txSeqShift) & txSeqMask
+}
+
+// seqAtOrBefore reports whether a is at or before b in the wrapping 30-bit post
+// sequence space. The left shift moves the difference into the sign bit; the
+// comparison window is 2^29, far above any queue depth. | seqAtOrBefore 报告在
+// 30 位回绕提交序号空间中 a 是否不晚于 b。左移把差值移到符号位；比较窗口为 2^29，
+// 远大于任何队列深度。
+func seqAtOrBefore(a, b uint32) bool {
+	return int32((b-a)<<2) >= 0
+}
+
+// pushTxPosted records one posted send buffer in post order. It reports false
+// when the FIFO is full; every in-flight buffer owns one pool slot, so the
+// capacity check never trips under the documented single-goroutine contract. |
+// pushTxPosted 按提交顺序记录一个已提交发送缓冲区；FIFO 已满时返回 false。每个
+// 在途缓冲区都占用一个池槽位，因此在文档化的单协程契约下容量检查不会触发。
+func (c *Conn) pushTxPosted(b *Buffer, seq uint64) bool {
+	if c.txPostedCount == len(c.txPostedBuf) {
+		return false
+	}
+	pos := (c.txPostedHead + c.txPostedCount) & c.txPostedMask
+	c.txPostedBuf[pos] = b.index
+	c.txPostedSeq[pos] = uint32(seq) & txSeqMask
+	c.txPostedCount++
+	return true
+}
+
+// releaseTxPosted releases every send buffer posted at or before seq and
+// verifies the completed WRID is the last one released. RC completions arrive
+// in order, so a signaled completion proves every earlier unsignaled send has
+// finished. | releaseTxPosted 释放提交序号不晚于 seq 的所有发送缓冲区，并校验
+// 完成的 WRID 正好是最后释放的一个。RC 完成按序到达，因此一个请求完成的完成事件
+// 证明此前所有未请求完成的发送均已完成。
+func (c *Conn) releaseTxPosted(seq uint32, index int) error {
+	last := -1
+	for c.txPostedCount > 0 {
+		if !seqAtOrBefore(c.txPostedSeq[c.txPostedHead], seq) {
+			break
+		}
+		idx := int(c.txPostedBuf[c.txPostedHead])
+		c.txPostedHead = (c.txPostedHead + 1) & c.txPostedMask
+		c.txPostedCount--
+		b := c.txBufs[idx]
+		if !b.posted.Swap(false) {
+			return errs.Detail(ErrDevice, "send completion for unposted slot %d | 未提交槽位 %d 的发送完成", idx, idx)
+		}
+		c.tx.Release(b)
+		last = idx
+	}
+	if last != index {
+		return errs.Detail(ErrDevice, "send completion for unposted slot %d | 未提交槽位 %d 的发送完成", index, index)
+	}
+	return nil
+}
+
+// batchSignaled reports whether the i-th request of a chunk asks for a
+// completion. The last request of every chunk always does, so no buffer is
+// stranded behind an unsignaled tail; the rest follow the periodic signalEvery
+// cadence. A zero cadence signals every request instead of dividing by zero. |
+// batchSignaled 报告分块第 i 条请求是否请求完成事件。每个分块最后一条总是请求，
+// 避免缓冲区滞留在未请求完成的尾部之后；其余按 signalEvery 周期请求。周期为零时
+// 每条都请求，而不是除零。
+func batchSignaled(i, remaining int, postSeq, signalEvery uint64) bool {
+	if i == remaining-1 || signalEvery == 0 {
+		return true
+	}
+	return (postSeq+uint64(i))%signalEvery == 0
+}
+
 // Process polls up to budget completions. | Process 轮询至多 budget 个完成事件。
 func (c *Conn) Process(budget int) (int, error) {
 	if !c.enter() {
@@ -186,24 +265,20 @@ func (c *Conn) processLocked(budget int) (int, error) {
 	}
 	n, pollErr := c.cq.Poll(c.events[:budget])
 	var firstErr error
+	repost := c.repostBufs[:0]
 	for i := 0; i < n; i++ {
 		wc := c.events[i]
 		if wc.WRID&txBit != 0 {
-			idx := int(wc.WRID &^ txBit)
+			idx, seq := sendWRIDParts(wc.WRID)
 			if idx < 0 || idx >= len(c.txBufs) {
 				if firstErr == nil {
 					firstErr = errs.Detail(ErrDevice, "invalid send wrid %d | 发送 WRID %d 非法", idx, idx)
 				}
 				continue
 			}
-			b := c.txBufs[idx]
-			if !b.posted.Swap(false) {
-				if firstErr == nil {
-					firstErr = errs.Detail(ErrDevice, "send completion for unposted slot %d | 未提交槽位 %d 的发送完成", idx, idx)
-				}
-				continue
+			if rerr := c.releaseTxPosted(seq, idx); rerr != nil && firstErr == nil {
+				firstErr = rerr
 			}
-			c.tx.Release(b)
 			if wc.IsError() && firstErr == nil {
 				firstErr = errs.Detail(ErrConnReset, "completion %s status %s | 完成 %s 状态 %s",
 					wc.Opcode, wc.Status, wc.Opcode, wc.Status)
@@ -250,15 +325,15 @@ func (c *Conn) processLocked(budget int) (int, error) {
 		if wc.Opcode == CompRecvRDMAWithImm {
 			// A one-sided WRITE_WITH_IMM consumes one receive work request but
 			// does not place payload in its slot; the immediate is delivered to
-			// RecvImm and the slot is re-posted immediately. | 单边
-			// WRITE_WITH_IMM 消耗一个接收工作请求，但不把负载放入槽位；立即数交给
-			// RecvImm，槽位立即重新提交。
+			// RecvImm. Collect the consumed slots and re-post them with a single
+			// doorbell after the poll instead of one doorbell per notification. |
+			// 单边 WRITE_WITH_IMM 消耗一个接收工作请求，但不把负载放入槽位；立即数
+			// 交给 RecvImm。被消耗的槽位先收集，轮询结束后用一次门铃批量补给，而不是
+			// 每条通知一次门铃。
 			if !c.pushImm(wc.Imm) && firstErr == nil {
 				firstErr = errs.Detail(ErrQueueFull, "immediate notification ring full | 立即数通知环已满")
 			}
-			if rerr := c.releaseLocked(b); rerr != nil && firstErr == nil {
-				firstErr = rerr
-			}
+			repost = append(repost, b)
 			continue
 		}
 		n := int(wc.Bytes)
@@ -275,6 +350,15 @@ func (c *Conn) processLocked(budget int) (int, error) {
 			}
 		}
 	}
+	if len(repost) > 0 {
+		// Re-post consumed WRITE_WITH_IMM slots even when another completion
+		// already failed; the receive queue must not silently shrink. | 即使其它
+		// 完成已经失败，也要补给被 WRITE_WITH_IMM 消耗的槽位；接收队列不得静默缩小。
+		if rerr := c.releaseBatchLocked(repost); rerr != nil && firstErr == nil {
+			firstErr = rerr
+		}
+	}
+	c.repostBufs = repost
 	if firstErr != nil {
 		c.setErr(firstErr)
 		return n, firstErr
@@ -297,17 +381,18 @@ func (c *Conn) allocLocked(size int) (*Buffer, error) {
 		return nil, errs.Detail(ErrMessageTooLarge, "size %d exceeds slot %d | 大小 %d 超过槽位 %d",
 			size, c.tx.SlotSize(), size, c.tx.SlotSize())
 	}
-	deadline := c.deadline(c.cfg.SendTimeout)
+	var dl deadlineState
 	spins := 0
 	for {
 		if b, ok := c.tx.Acquire(); ok {
 			return b, nil
 		}
+		dl.init(c, c.cfg.SendTimeout)
 		if _, err := c.processLocked(c.pollBudget()); err != nil {
 			return nil, err
 		}
 		spins++
-		if c.deadlineDue(spins) && !deadline.IsZero() && time.Now().After(deadline) {
+		if c.deadlineDue(spins) && dl.expired() {
 			return nil, ErrTimeout
 		}
 		if c.mayYield(spins) {
@@ -327,6 +412,32 @@ func (c *Conn) deadline(timeout time.Duration) time.Time {
 		return time.Now()
 	}
 	return time.Now().Add(timeout)
+}
+
+// deadlineState defers the absolute deadline computation until the first slow
+// iteration of a wait loop, so a fast path that never waits performs no clock
+// read. The expiry check is still gated by Conn.deadlineDue exactly as before.
+// | deadlineState 把绝对截止时间推迟到等待循环的首次慢路径迭代，使从不等待的快路径
+// 不读取时钟。到期检查仍与此前一样由 Conn.deadlineDue 控制。
+type deadlineState struct {
+	at  time.Time
+	set bool
+}
+
+// init records the deadline derived from timeout on first use. | init 在首次使用时
+// 记录由 timeout 得到的截止时间。
+func (d *deadlineState) init(c *Conn, timeout time.Duration) {
+	if d.set {
+		return
+	}
+	d.at = c.deadline(timeout)
+	d.set = true
+}
+
+// expired reports whether the deadline has passed; a zero deadline means no
+// limit. | expired 报告是否已过截止时间；零值表示不限。
+func (d *deadlineState) expired() bool {
+	return !d.at.IsZero() && time.Now().After(d.at)
 }
 
 // SendBuffer posts a zero-copy send of the first n bytes of b. On success the
@@ -363,11 +474,12 @@ func (c *Conn) sendBufferLocked(b *Buffer, n int) error {
 	if signaled {
 		flags |= SendSignaled
 	}
+	seq := c.sendSeq + 1
 	c.oneSend[0] = SendWR{
-		WRID: txBit | uint64(b.index), Addr: b.Addr(), Length: uint32(n),
+		WRID: makeSendWRID(b.index, seq), Addr: b.Addr(), Length: uint32(n),
 		LKey: b.LKey(), Opcode: OpSend, Flags: flags,
 	}
-	deadline := c.deadline(c.cfg.SendTimeout)
+	var dl deadlineState
 	spins := 0
 	for {
 		posted, err := c.qp.PostSend(c.oneSend[:])
@@ -383,6 +495,12 @@ func (c *Conn) sendBufferLocked(b *Buffer, n int) error {
 			if inline && !signaled {
 				b.posted.Store(false)
 				c.tx.Release(b)
+				return nil
+			}
+			if !c.pushTxPosted(b, seq) {
+				err = errs.Detail(ErrDevice, "send post order full | 发送提交顺序已满")
+				c.setErr(err)
+				return err
 			}
 			return nil
 		}
@@ -394,13 +512,14 @@ func (c *Conn) sendBufferLocked(b *Buffer, n int) error {
 			c.setErr(err)
 			return err
 		}
+		dl.init(c, c.cfg.SendTimeout)
 		if _, perr := c.processLocked(c.pollBudget()); perr != nil {
 			b.posted.Store(false)
 			c.tx.Release(b)
 			return perr
 		}
 		spins++
-		if c.deadlineDue(spins) && !deadline.IsZero() && time.Now().After(deadline) {
+		if c.deadlineDue(spins) && dl.expired() {
 			b.posted.Store(false)
 			c.tx.Release(b)
 			return ErrTimeout
@@ -460,7 +579,7 @@ func (c *Conn) sendBatchBuffersLocked(bufs []*Buffer, lens []int) (int, error) {
 			return 0, errs.Detail(ErrInvalidConfig, "buffer already posted at %d | 第 %d 个缓冲区已提交", claimed, claimed)
 		}
 	}
-	deadline := c.deadline(c.cfg.SendTimeout)
+	var dl deadlineState
 	spins := 0
 	total := 0
 	for total < len(bufs) {
@@ -477,10 +596,16 @@ func (c *Conn) sendBatchBuffersLocked(bufs []*Buffer, lens []int) (int, error) {
 			c.scratch = make([]SendWR, remaining)
 		}
 		wrs := c.scratch[:remaining]
+		baseSeq := c.sendSeq
 		for i := 0; i < remaining; i++ {
 			b, n := bufs[total+i], lens[total+i]
 			inline := n <= c.qp.MaxInline()
-			signaled := !inline || (c.sendSeq+uint64(i))%c.signalEvery == 0
+			// Only the last request of a chunk, or every signalEvery-th request,
+			// asks for a completion. RC completions are in order, so the signaled
+			// request also releases every earlier unsignaled buffer. | 只有分块
+			// 最后一条请求或每 signalEvery 条请求才请求完成事件。RC 完成有序，因此
+			// 该请求的完成也会释放此前所有未请求完成的缓冲区。
+			signaled := batchSignaled(i, remaining, c.sendSeq, c.signalEvery)
 			flags := SendFlags(0)
 			if inline {
 				flags |= SendInline
@@ -489,7 +614,7 @@ func (c *Conn) sendBatchBuffersLocked(bufs []*Buffer, lens []int) (int, error) {
 				flags |= SendSignaled
 			}
 			wrs[i] = SendWR{
-				WRID: txBit | uint64(b.index), Addr: b.Addr(), Length: uint32(n),
+				WRID: makeSendWRID(b.index, baseSeq+uint64(i)+1), Addr: b.Addr(), Length: uint32(n),
 				LKey: b.LKey(), Opcode: OpSend, Flags: flags,
 			}
 		}
@@ -501,15 +626,25 @@ func (c *Conn) sendBatchBuffersLocked(bufs []*Buffer, lens []int) (int, error) {
 		total += posted
 		c.sendSeq += uint64(posted)
 		// Inline buffers posted without a completion request are already copied
-		// into their work requests and can be recycled now; the periodically
-		// signaled ones and non-inline buffers stay in flight until their
-		// completions arrive. | 未请求完成事件的内联缓冲区已复制进工作请求，
-		// 可立即回收；周期性信号的内联缓冲区与非内联缓冲区保持到完成事件到达。
+		// into their work requests and can be recycled now; every other posted
+		// buffer joins the post-order FIFO until a completion releases it. |
+		// 未请求完成事件的内联缓冲区已复制进工作请求，可立即回收；其余已提交缓冲区
+		// 进入提交顺序 FIFO，等待完成事件释放。
 		for i := oldTotal; i < total; i++ {
 			w := &wrs[i-oldTotal]
 			if w.Flags&SendInline != 0 && w.Flags&SendSignaled == 0 {
 				bufs[i].posted.Store(false)
 				c.tx.Release(bufs[i])
+				continue
+			}
+			if !c.pushTxPosted(bufs[i], baseSeq+uint64(i-oldTotal)+1) {
+				err = errs.Detail(ErrDevice, "send post order full | 发送提交顺序已满")
+				for j := i + 1; j < len(bufs); j++ {
+					bufs[j].posted.Store(false)
+					c.tx.Release(bufs[j])
+				}
+				c.setErr(err)
+				return total, err
 			}
 		}
 		if err == nil {
@@ -529,6 +664,7 @@ func (c *Conn) sendBatchBuffersLocked(bufs []*Buffer, lens []int) (int, error) {
 		// A partial post is normal under backpressure: the prefix is in flight
 		// and the suffix is retried after draining completions. | 背压下部分提交
 		// 属正常：前缀已在途，排空完成事件后重试后缀。
+		dl.init(c, c.cfg.SendTimeout)
 		if _, perr := c.processLocked(c.pollBudget()); perr != nil {
 			for i := total; i < len(bufs); i++ {
 				bufs[i].posted.Store(false)
@@ -537,7 +673,7 @@ func (c *Conn) sendBatchBuffersLocked(bufs []*Buffer, lens []int) (int, error) {
 			return total, perr
 		}
 		spins++
-		if c.deadlineDue(spins) && !deadline.IsZero() && time.Now().After(deadline) {
+		if c.deadlineDue(spins) && dl.expired() {
 			for i := total; i < len(bufs); i++ {
 				bufs[i].posted.Store(false)
 				c.tx.Release(bufs[i])
@@ -611,17 +747,18 @@ func (c *Conn) recvBufferLocked() (*Buffer, int, error) {
 	if err := c.check(); err != nil {
 		return nil, 0, err
 	}
-	deadline := c.deadline(c.cfg.RecvTimeout)
+	var dl deadlineState
 	spins := 0
 	for {
 		if b, n, ok := c.ring.pop(); ok {
 			return b, n, nil
 		}
+		dl.init(c, c.cfg.RecvTimeout)
 		if _, err := c.processLocked(c.pollBudget()); err != nil {
 			return nil, 0, err
 		}
 		spins++
-		if c.deadlineDue(spins) && !deadline.IsZero() && time.Now().After(deadline) {
+		if c.deadlineDue(spins) && dl.expired() {
 			return nil, 0, ErrTimeout
 		}
 		if c.mayYield(spins) {
@@ -913,7 +1050,7 @@ func (c *Conn) postOneSidedLocked(b *Buffer, n int, opcode SendOpcode, remoteAdd
 		WRID: oneSidedBit | uint64(id), Addr: b.Addr(), Length: uint32(n), LKey: b.LKey(),
 		RemoteAddr: remoteAddr, RKey: rkey, Opcode: opcode, Flags: SendSignaled, Imm: imm,
 	}
-	deadline := c.deadline(c.cfg.SendTimeout)
+	var dl deadlineState
 	spins := 0
 	for {
 		posted, err := c.qp.PostSend([]SendWR{wr})
@@ -928,12 +1065,13 @@ func (c *Conn) postOneSidedLocked(b *Buffer, n int, opcode SendOpcode, remoteAdd
 			cancel()
 			return nil, err
 		}
+		dl.init(c, c.cfg.SendTimeout)
 		if _, perr := c.processLocked(c.pollBudget()); perr != nil {
 			cancel()
 			return nil, perr
 		}
 		spins++
-		if c.deadlineDue(spins) && !deadline.IsZero() && time.Now().After(deadline) {
+		if c.deadlineDue(spins) && dl.expired() {
 			cancel()
 			return nil, ErrTimeout
 		}

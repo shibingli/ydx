@@ -1,12 +1,14 @@
 package wal
 
 import (
+	"compress/flate"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"os"
+	"runtime"
 	"testing"
 
 	rosewal "github.com/rosedblabs/wal"
@@ -102,6 +104,51 @@ func BenchmarkYdxAppend(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// BenchmarkYdxAppendNoSync isolates the user-space append path from fsync.
+// The SyncAlways variant measures the storage device; this one measures queue,
+// validation, encoding and publication cost. |
+// BenchmarkYdxAppendNoSync 把用户态追加路径与 fsync 分离。SyncAlways 变体测量
+// 存储设备；本变体测量队列、校验、编码与发布成本。
+func BenchmarkYdxAppendNoSync(b *testing.B) {
+	dir := b.TempDir()
+	w, err := ydxwal.Open(dir, ydxwal.WithSegmentMaxBytes(1<<30), ydxwal.WithCheckpointBytes(1<<30), ydxwal.WithSyncPolicy(ydxwal.SyncNever()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := w.Append(ctx, ydxwal.Record{Data: benchPayload}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkYdxAppendParallel8NoSync measures concurrent NoSync appends. With
+// contention the direct fast path falls back to group commit, which is exactly
+// the behavior this benchmark guards. | BenchmarkYdxAppendParallel8NoSync 测量
+// 并发 NoSync 追加。有竞争时直提交快路径回落到组提交，这正是本基准守护的行为。
+func BenchmarkYdxAppendParallel8NoSync(b *testing.B) {
+	dir := b.TempDir()
+	w, err := ydxwal.Open(dir, ydxwal.WithSegmentMaxBytes(1<<30), ydxwal.WithCheckpointBytes(1<<30), ydxwal.WithSyncPolicy(ydxwal.SyncNever()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := w.Append(ctx, ydxwal.Record{Data: benchPayload}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func BenchmarkTidwallAppend(b *testing.B) {
@@ -656,4 +703,124 @@ func BenchmarkRosedbOpen1000(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// benchPayload4KCompressible is a 4 KiB flate-friendly payload: a repeating
+// block exercises the compression path without depending on random data. |
+// benchPayload4KCompressible 是 4 KiB 的 flate 友好负载：重复块驱动压缩路径，
+// 不依赖随机数据。
+var benchPayload4KCompressible = func() []byte {
+	p := make([]byte, 4096)
+	block := []byte("ydx-wal-4k-compressible-")
+	for i := range p {
+		p[i] = block[i%len(block)]
+	}
+	return p
+}()
+
+// benchPayload4KEncrypted is a 4 KiB incompressible payload for the AEAD path. |
+// benchPayload4KEncrypted 是用于 AEAD 路径的 4 KiB 不可压缩负载。
+var benchPayload4KEncrypted = func() []byte {
+	p := make([]byte, 4096)
+	x := uint32(0x9e3779b9)
+	for i := range p {
+		x = x*1664525 + 1013904223
+		p[i] = byte(x >> 24)
+	}
+	return p
+}()
+
+// benchSerialPins runs the rest of the benchmark on a single P. With
+// GOMAXPROCS=1 the WAL's parallel pipeline selects one chunk and executes it
+// inline, so this is the no-parallelism baseline of the same build. It lets the
+// serial/parallel comparison live in this module without a private knob, so the
+// benchmark compiles against the pinned release as well as the local tree. |
+// benchSerialPins 让基准余下部分在单个 P 上运行。GOMAXPROCS=1 时 WAL 的并行
+// 流程只选择一个分块并原地执行，即同一构建的无并行基线。这样串行/并行对比无需
+// 私有开关即可留在本模块，使基准对固定版本与本地树都能编译。
+func benchSerialPins() func() {
+	old := runtime.GOMAXPROCS(1)
+	return func() { runtime.GOMAXPROCS(old) }
+}
+
+// benchmarkYdxBatch4K measures one 128-record (512 KiB) batch of 4 KiB records
+// on the encrypted or compressed path. NoSync and the userspace write buffer
+// keep the storage device out of the measurement, so the number reflects
+// encoding cost. | benchmarkYdxBatch4K 测量 4 KiB 记录、128 条一批（512 KiB）
+// 的加密或压缩路径。NoSync 与用户态写缓冲把存储设备排除在测量之外，使数字反映
+// 编码成本。
+func benchmarkYdxBatch4K(b *testing.B, encrypted, compressed, serial bool) {
+	if serial {
+		restore := benchSerialPins()
+		defer restore()
+	}
+	opts := []ydxwal.Option{
+		ydxwal.WithSegmentMaxBytes(8 << 30),
+		ydxwal.WithCheckpointBytes(1 << 30),
+		ydxwal.WithSyncPolicy(ydxwal.SyncNever()),
+		ydxwal.WithWriteBuffer(-1),
+	}
+	if encrypted {
+		ring, err := ydxwal.NewKeyRing(1, ydxwal.Key{
+			ID: 1, Suite: ydxwal.SuiteAESGCM, Bytes: make([]byte, 32),
+		})
+		if err != nil {
+			b.Fatal(err)
+		}
+		opts = append(opts, ydxwal.WithEncryption(ring))
+	}
+	payload := benchPayload4KEncrypted
+	if compressed {
+		codec := ydxwal.FlateCodec(flate.DefaultCompression)
+		opts = append(opts, ydxwal.WithCompression(ydxwal.Compression{
+			Codecs: []ydxwal.Codec{codec}, Active: codec.ID(), MinBytes: 1 << 10,
+		}))
+		payload = benchPayload4KCompressible
+	}
+	w, err := ydxwal.Open(b.TempDir(), opts...)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer w.Close()
+	ctx := context.Background()
+	batch := make([]ydxwal.Record, 128)
+	for i := range batch {
+		batch[i] = ydxwal.Record{Data: payload}
+	}
+	b.SetBytes(int64(len(payload) * len(batch)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := w.AppendBatch(ctx, batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkYdxAppendBatch4KEncrypted measures the parallel AEAD path. Run with
+// a fixed -benchtime (for example -benchtime=1000x) because the default clock
+// resolution on Windows can stop a short benchmark early. |
+// BenchmarkYdxAppendBatch4KEncrypted 测量并行 AEAD 路径。请使用固定
+// -benchtime（例如 -benchtime=1000x），因为 Windows 的默认时钟粒度可能让短基准
+// 提前结束。
+func BenchmarkYdxAppendBatch4KEncrypted(b *testing.B) {
+	benchmarkYdxBatch4K(b, true, false, false)
+}
+
+// BenchmarkYdxAppendBatch4KEncryptedSerial is the single-P AEAD baseline. |
+// BenchmarkYdxAppendBatch4KEncryptedSerial 是单 P 的 AEAD 基线。
+func BenchmarkYdxAppendBatch4KEncryptedSerial(b *testing.B) {
+	benchmarkYdxBatch4K(b, true, false, true)
+}
+
+// BenchmarkYdxAppendBatch4KCompressed measures the parallel compression path. |
+// BenchmarkYdxAppendBatch4KCompressed 测量并行压缩路径。
+func BenchmarkYdxAppendBatch4KCompressed(b *testing.B) {
+	benchmarkYdxBatch4K(b, false, true, false)
+}
+
+// BenchmarkYdxAppendBatch4KCompressedSerial is the single-P compression
+// baseline. | BenchmarkYdxAppendBatch4KCompressedSerial 是单 P 的压缩基线。
+func BenchmarkYdxAppendBatch4KCompressedSerial(b *testing.B) {
+	benchmarkYdxBatch4K(b, false, true, true)
 }

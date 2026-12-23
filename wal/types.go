@@ -283,6 +283,15 @@ type SegmentMeta struct {
 	CommitSeq   uint64
 	CreatedNano int64
 	WalID       [16]byte
+	// SegmentHMAC is the backup data-version 3 segment tag:
+	// HMAC-SHA256(key, domain || walID || seq || size || complete segment bytes).
+	// A zero value means the entry carries no segment authentication (v1/v2
+	// snapshots); an authenticated restore refuses such a set unless the caller
+	// explicitly allows legacy segments. | SegmentHMAC 是备份数据版本 3 的分段标签：
+	// HMAC-SHA256(key, domain || walID || seq || size || 完整分段字节)。零值表示该
+	// 条目没有分段认证（v1/v2 快照）；已认证恢复拒绝这种集合，除非调用方显式允许
+	// 旧分段。
+	SegmentHMAC [32]byte
 }
 
 // BackupGap is one accepted missing LSN interval captured in a backup set. |
@@ -388,7 +397,13 @@ type SnapshotBackup interface {
 type SegmentBundle struct {
 	Data  io.Reader
 	Index io.Reader
-	Meta  SegmentMeta
+	// Attestation is the segment's .att attestation when it has one. It is
+	// valid only during the Backup call, like Data and Index; targets should
+	// upload it next to the segment so a later restore can inspect provenance. |
+	// Attestation 是分段存在时的 .att 认证文件。与 Data/Index 一样仅在 Backup
+	// 调用期间有效；目标应把它与分段一起上传，便于后续恢复检查来源。
+	Attestation io.Reader
+	Meta        SegmentMeta
 }
 
 // Backup is the pluggable asynchronous backup target. | Backup 是可插拔的异步备份目标。

@@ -8,9 +8,17 @@ import (
 	"github.com/shibingli/ydx/errs"
 )
 
-// Poll drains up to len(events) completions in batches of 64 and returns the
-// number written. It returns zero when the queue is empty. | Poll 以 64 为批
-// 取出至多 len(events) 个完成事件并返回写入数量。队列为空时返回零。
+// cqScratchSlots is the per-CQ completion staging buffer. It matches the
+// Conn completion batch (256) so one ibv_poll_cq call can drain a full batch;
+// each entry is about 64 bytes, keeping the per-CQ cost near 16 KiB. |
+// cqScratchSlots 是每个 CQ 的完成事件暂存容量。它与 Conn 的完成批量（256）一致，
+// 使一次 ibv_poll_cq 调用即可取回整批；每项约 64 字节，每个 CQ 约 16 KiB。
+const cqScratchSlots = 256
+
+// Poll drains up to len(events) completions in batches of cqScratchSlots and
+// returns the number written. It returns zero when the queue is empty. | Poll
+// 以 cqScratchSlots 为批取出至多 len(events) 个完成事件并返回写入数量。队列为空
+// 时返回零。
 func (c *CQ) Poll(events []Completion) (int, error) {
 	if c == nil || c.closed.Load() || c.state == nil {
 		return 0, ErrClosed

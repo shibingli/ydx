@@ -64,6 +64,10 @@ func (w *WAL) cleanerLoop() {
 					w.counters.cleanupErrors.Add(1)
 					w.reportAsync(errs.WrapDetail(e, ErrStorage, "remove backup marker %s | 删除备份标记 %s 失败", seg.bakPath, seg.bakPath))
 				}
+				if e := removeIfExists(seg.attPath); e != nil {
+					w.counters.cleanupErrors.Add(1)
+					w.reportAsync(errs.WrapDetail(e, ErrStorage, "remove segment attestation %s | 删除分段认证 %s 失败", seg.attPath, seg.attPath))
+				}
 				w.markBackupDeleted(seg.seq)
 				break
 			}

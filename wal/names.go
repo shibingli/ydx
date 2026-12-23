@@ -7,6 +7,7 @@ package wal
 const (
 	segmentSuffix      = ".wal"
 	indexSuffix        = ".idx"
+	attestSuffix       = ".att"
 	backupSnapshotName = "BACKUP.snap"
 	metaFileName       = "META"
 	metaMirrorName     = "META.mirror"
@@ -22,4 +23,5 @@ const (
 const (
 	segmentNameFormat = "%020d" + segmentSuffix
 	indexNameFormat   = "%020d" + indexSuffix
+	attestNameFormat  = "%020d" + attestSuffix
 )

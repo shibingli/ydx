@@ -21,6 +21,20 @@ const txBit = uint64(1) << 63
 // 的等待通道而不是池槽位。
 const oneSidedBit = uint64(1) << 62
 
+// txIndexMask extracts the send-pool slot index from a transmit WRID. |
+// txIndexMask 从发送 WRID 中取出发送池槽位索引。
+const txIndexMask = uint64(1)<<32 - 1
+
+// txSeqShift is the bit position of the post sequence in a transmit WRID. |
+// txSeqShift 是发送 WRID 中提交序号的位偏移。
+const txSeqShift = 32
+
+// txSeqMask bounds the post sequence carried in a transmit WRID. The signed
+// comparison window in seqAtOrBefore is half of it, far above any queue depth.
+// | txSeqMask 限制发送 WRID 携带的提交序号；seqAtOrBefore 的有符号比较窗口为
+// 其一半，远大于任何队列深度。
+const txSeqMask = uint32(1)<<30 - 1
+
 // ConnConfig configures a message connection. Zero fields take tuned defaults.
 // | ConnConfig 配置消息连接。零值字段使用调优默认值。
 type ConnConfig struct {
@@ -37,9 +51,6 @@ type ConnConfig struct {
 	// 提供方授予的深度与完成队列上限可能降低有效接收槽位；发送窗口还受对端公布的
 	// 接收槽位数限制。
 	Slots int
-	// HugePages prefers 2 MiB huge pages for the registered pools. | HugePages
-	// 让注册内存池优先使用 2 MiB 大页。
-	HugePages bool
 	// HandshakeTimeout bounds the TCP parameter exchange. Zero means 5s. |
 	// HandshakeTimeout 限制 TCP 参数交换时间；零表示 5 秒。
 	HandshakeTimeout time.Duration
@@ -70,10 +81,6 @@ type ConnConfig struct {
 	// time.Now deadline checks. Zero means 1024. | DeadlineCheckSpins 是等待循环
 	// 两次 time.Now 截止时间检查之间的迭代次数；零表示 1024。
 	DeadlineCheckSpins int
-	// BusyPoll keeps wait loops spinning without runtime.Gosched. The zero value
-	// preserves the historical periodic yield. | BusyPoll 让等待循环持续自旋而不
-	// 调用 runtime.Gosched；零值保持历史的周期性让出。
-	BusyPoll bool
 	// PrePostRecv caps the receive work requests posted during connection
 	// setup. Zero posts every granted receive slot, which is the historical
 	// behavior. A non-zero value must be at least 2; larger values are clamped
@@ -90,6 +97,13 @@ type ConnConfig struct {
 	// 请求；要在两端启用 Conn.WriteImm 与 Conn.Read，请在对端与本端都设置
 	// AccessRemoteWrite 和/或 AccessRemoteRead。
 	QPAccess Access
+	// HugePages prefers 2 MiB huge pages for the registered pools. | HugePages
+	// 让注册内存池优先使用 2 MiB 大页。
+	HugePages bool
+	// BusyPoll keeps wait loops spinning without runtime.Gosched. The zero value
+	// preserves the historical periodic yield. | BusyPoll 让等待循环持续自旋而不
+	// 调用 runtime.Gosched；零值保持历史的周期性让出。
+	BusyPoll bool
 }
 
 // DefaultConnConfig returns a tuned connection configuration. | DefaultConnConfig
@@ -195,28 +209,36 @@ type Conn struct {
 
 	closeDone chan struct{}
 
+	// osPending maps a one-sided operation id to its completion channel. |
+	// osPending 把单边操作 id 映射到其完成通道。
+	osPending map[uint32]chan Completion
+
 	txBufs      []*Buffer
 	rxBufs      []*Buffer
 	events      []Completion
 	scratch     []SendWR
 	scratchRecv []RecvWR
-	cfg         ConnConfig
-	oneSend     [1]SendWR
-	oneRecv     [1]RecvWR
-
-	// osMu guards the pending one-sided completions. | osMu 保护在途单边完成。
-	osMu sync.Mutex
-
-	// osPending maps a one-sided operation id to its completion channel. |
-	// osPending 把单边操作 id 映射到其完成通道。
-	osPending map[uint32]chan Completion
-
-	// osNext allocates one-sided operation ids. | osNext 分配单边操作 id。
-	osNext atomic.Uint32
 
 	// immRing buffers RDMA Write-with-immediate notifications in arrival order.
 	// | immRing 按到达顺序缓存 RDMA 立即数写通知。
 	immRing []uint32
+
+	// txPostedBuf and txPostedSeq form a FIFO of posted send buffers in post
+	// order. A signaled completion proves every earlier send finished because
+	// RC completions are in order, so the FIFO prefix is released together. |
+	// txPostedBuf 与 txPostedSeq 按提交顺序组成已提交发送缓冲区的 FIFO。RC 完成
+	// 有序，因此一个请求完成的完成事件证明此前所有发送均已完成，可整段释放前缀。
+	txPostedBuf []uint32
+	txPostedSeq []uint32
+
+	// repostBufs collects receive buffers consumed by WRITE_WITH_IMM during one
+	// Process call so they are re-posted with a single doorbell. | repostBufs
+	// 收集一次 Process 中被 WRITE_WITH_IMM 消耗的接收缓冲区，用一次门铃批量补给。
+	repostBufs []*Buffer
+
+	cfg     ConnConfig
+	oneSend [1]SendWR
+	oneRecv [1]RecvWR
 
 	// immHead and immCount are the immRing consumer position and fill level. |
 	// immHead 与 immCount 是 immRing 的消费位置与填充数量。
@@ -224,9 +246,19 @@ type Conn struct {
 
 	ops atomic.Int64
 
-	sendSeq     uint64
-	signalEvery uint64
-	opsMu       sync.Mutex
+	sendSeq       uint64
+	signalEvery   uint64
+	txPostedHead  int
+	txPostedMask  int
+	txPostedCount int
+
+	// osMu guards the pending one-sided completions. | osMu 保护在途单边完成。
+	osMu sync.Mutex
+
+	opsMu sync.Mutex
+
+	// osNext allocates one-sided operation ids. | osNext 分配单边操作 id。
+	osNext atomic.Uint32
 
 	closed atomic.Bool
 
@@ -424,7 +456,7 @@ func newConn(dev *Device, tcp net.Conn, cfg ConnConfig, ownsDevice bool) (c *Con
 		_ = cq.Close()
 		return nil, errs.Detail(ErrInvalidConfig, "completion queue too small | 完成队列过小")
 	}
-	rx, err := dev.NewPool(PoolConfig{Slots: slots, SlotSize: cfg.SlotSize, HugePages: cfg.HugePages, Access: AccessLocalWrite})
+	rx, err := dev.NewPool(PoolConfig{Slots: slots, SlotSize: cfg.SlotSize, HugePages: cfg.HugePages, Access: AccessLocalWrite, SingleOwner: true})
 	if err != nil {
 		_ = cq.Close()
 		return nil, err
@@ -550,7 +582,7 @@ func newConn(dev *Device, tcp net.Conn, cfg ConnConfig, ownsDevice bool) (c *Con
 	if granted := qp.SendQueueDepth(); granted > 0 && granted < txSlots {
 		txSlots = granted
 	}
-	tx, err := dev.NewPool(PoolConfig{Slots: txSlots, SlotSize: cfg.SlotSize, HugePages: cfg.HugePages, Access: AccessLocalWrite})
+	tx, err := dev.NewPool(PoolConfig{Slots: txSlots, SlotSize: cfg.SlotSize, HugePages: cfg.HugePages, Access: AccessLocalWrite, SingleOwner: true})
 	if err != nil {
 		return nil, err
 	}
@@ -560,6 +592,16 @@ func newConn(dev *Device, tcp net.Conn, cfg ConnConfig, ownsDevice bool) (c *Con
 	if conn.signalEvery < 1 {
 		conn.signalEvery = 1
 	}
+	// The post-order FIFO holds at most every acquired send slot once. | 提交
+	// 顺序 FIFO 至多同时持有每个已获取发送槽位一次。
+	fifo := 1
+	for fifo < txSlots {
+		fifo <<= 1
+	}
+	conn.txPostedBuf = make([]uint32, fifo)
+	conn.txPostedSeq = make([]uint32, fifo)
+	conn.txPostedMask = fifo - 1
+	conn.repostBufs = make([]*Buffer, 0, recvSlots)
 	remoteInfo := ConnectInfo{
 		QPN: remote.QPN, PSN: remote.PSN, GID: remote.GID, LID: remote.LID,
 		MTU: int(remote.MTU), QKey: 0x11111111,
@@ -580,20 +622,29 @@ func newConn(dev *Device, tcp net.Conn, cfg ConnConfig, ownsDevice bool) (c *Con
 	return conn, nil
 }
 
-// rxRing is a single-consumer ring of received buffers. | rxRing 是单消费者
-// 接收缓冲区环。
+// rxRing is a single-consumer ring of received buffers. The capacity is
+// rounded up to a power of two so indexing uses a mask instead of a division. |
+// rxRing 是单消费者接收缓冲区环。容量向上取整为 2 的幂，索引使用掩码而非除法。
 type rxRing struct {
 	bufs  []*Buffer
 	lens  []int
 	head  int
 	tail  int
 	count int
+	mask  int
 }
 
-// newRxRing creates a ring with the given capacity. | newRxRing 创建指定容量
-// 的环。
+// newRxRing creates a ring with at least the given capacity. | newRxRing 创建
+// 容量不小于给定值的环。
 func newRxRing(size int) *rxRing {
-	return &rxRing{bufs: make([]*Buffer, size), lens: make([]int, size)}
+	if size < 1 {
+		size = 1
+	}
+	capacity := 1
+	for capacity < size {
+		capacity <<= 1
+	}
+	return &rxRing{bufs: make([]*Buffer, capacity), lens: make([]int, capacity), mask: capacity - 1}
 }
 
 // push appends one received buffer. | push 追加一个接收缓冲区。
@@ -603,7 +654,7 @@ func (r *rxRing) push(b *Buffer, n int) bool {
 	}
 	r.bufs[r.tail] = b
 	r.lens[r.tail] = n
-	r.tail = (r.tail + 1) % len(r.bufs)
+	r.tail = (r.tail + 1) & r.mask
 	r.count++
 	return true
 }
@@ -616,7 +667,7 @@ func (r *rxRing) pop() (*Buffer, int, bool) {
 	b, n := r.bufs[r.head], r.lens[r.head]
 	r.bufs[r.head] = nil
 	r.lens[r.head] = 0
-	r.head = (r.head + 1) % len(r.bufs)
+	r.head = (r.head + 1) & r.mask
 	r.count--
 	return b, n, true
 }
@@ -677,10 +728,17 @@ func (c *Conn) enter() bool {
 	return true
 }
 
-// leave completes one public operation and wakes a waiting Close. | leave 结束
-// 一个公共操作并唤醒等待中的 Close。
+// leave completes one public operation and wakes a waiting Close. Broadcasting
+// is only needed once Close has started; the common open-connection path pays a
+// single atomic load instead of a mutex round trip and condition broadcast. The
+// closed store in Close happens before it samples ops under opsMu, so a leave
+// that decrements last either observes closed and wakes Close, or Close samples
+// zero ops and never waits. | leave 结束一个公共操作并唤醒等待中的 Close。只有
+// Close 开始后广播才有意义；连接仍打开的常见路径只付一次原子读取，而不是互斥锁
+// 往返与条件广播。Close 在持 opsMu 采样 ops 前先置 closed，因此最后递减的 leave
+// 要么看到 closed 并唤醒 Close，要么 Close 采样到零，从不等待。
 func (c *Conn) leave() {
-	if c.ops.Add(-1) == 0 && c.opsCond != nil {
+	if c.ops.Add(-1) == 0 && c.closed.Load() && c.opsCond != nil {
 		c.opsMu.Lock()
 		c.opsCond.Broadcast()
 		c.opsMu.Unlock()

@@ -32,6 +32,13 @@ inline 包装的实际路径），并用 purego 的 `SyscallN` 调用，避免�
 > 表中数据在早期直接汇编跳板版本测得。为避免在 goroutine 小栈上执行提供方 C
 > 代码，当前热路径改为 purego 系统栈跳板；固定调用开销略有增加，部署前应在目标
 > 硬件复测。
+>
+> **2026-12-23 四主机复测**（c01–c04，netdev MTU 9000 + verbs path MTU 4096）：
+> 裸 QP 4 KiB WRITE 30.5 / READ 29.0 Gb/s（batch 64）、SEND 33.0 Gb/s（Conn
+> best）、1 MiB 33.4 Gb/s、16 B 10.6M msg/s；perftest 4 KiB
+> SEND/WRITE/READ 31.5/31.8/30.5 Gb/s。该 fabric 实测上限约 33 Gb/s，旧的
+> 55 Gb/s 不应再作为当前集群目标。完整矩阵见
+> [`benchmarks/audit-2026-12-23c-rdma.md`](../benchmarks/audit-2026-12-23c-rdma.md)。
 
 ## 性能实现要点
 
@@ -249,9 +256,14 @@ gather`），ydx/rdma 只提供可配置的连接与单边原语。
 - 每连接独立 `Conn`；吞吐场景用 `SendBatchBuffers` 与 `RecvBuffers`/`ReleaseBatch`。
 - `NewMR`/`NewPool` 优先 `MAP_HUGETLB` 2 MiB 大页，失败回退透明大页。部署时
   预留 `vm.nr_hugepages`。
-- 路径 MTU 自动取端口活动 MTU 与对端 MTU 的较小值。提高 MTU 需要整条交换路径
-  支持 jumbo frame，否则会出现 `retry-exceeded`；本测试集群上 4096 路径 MTU
-  不可用，1024 稳定。
+- 路径 MTU 自动取端口活动 MTU 与对端 MTU 的较小值。`Config.MTU` 只接受
+  256..4096，这是 **verbs 路径 MTU**；内核网卡 MTU 可以且当前集群就是 **9000**
+  （jumbo Ethernet），两者不是同一层。2026-12-23 在 c01–c04 上确认
+  `ib_send_bw -m 4096/4200/9000` 均可完成，旧“4096 不可用/1024 稳定”的结论
+  已过期。提高路径 MTU 仍要求整条交换路径支持相应帧长，否则会出现
+  `retry-exceeded`。
+- `NewRing` 使用调用方 `RingConfig`（只补零值默认），Device/Port/GID/MTU/
+  NetDev 均可绑定；Ring 的 recv WR 至少 16，CQ 深度为 recvSlots+16。
 - 原子操作取回的原始值由设备按**网络字节序**写回本地缓冲区，使用
   `encoding/binary.BigEndian` 读取；`compare_add`/`swap` 操作数按主机序传入。
 - Dev 与 CQ/QP/MR/Pool 的关闭顺序：先 QP，再 CQ/MR/Pool，最后 Device。

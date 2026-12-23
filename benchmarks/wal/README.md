@@ -102,6 +102,54 @@ SyncAlways）的三副本 acked 记录校验均为 `missing=0`。加密与跨主
 > `.mac` 校验通过后同样走快路径；未认证时仍回退目录扫描。安全修复与跨主机 p99 汇总见
 > [`audit-2026-12-23-wal-raft.md`](audit-2026-12-23-wal-raft.md)。
 
+## 2026-12-23c FormatVersion 10 与并行压缩
+
+磁盘格式提升到 **FormatVersion 10**，读窗口 `[7,10]`，备份数据版本
+`BackupDataVersion 3`：
+
+- 每个封段新增 128 字节 `.att`（HMAC 覆盖 seq/baseLSN/size/walID/段 CRC/头部
+  CRC）；`metaFlagAttested` 粘性位要求全部封段通过校验，可写打开迁移 v7–v9 时
+  逐段扫描一次、写 `.att` 并读回校验后才置位。
+- MANIFEST `.mac` 头扩展为 256 字节双槽，记录标签链接前一条标签，`sealTag`
+  覆盖分片计数、root 与最后标签；截断、重排、整分片删除与跨 walID 重放失败关闭。
+- `BACKUP.snap` 段条目增加 32 字节 `SegmentHMAC`（walID||seq||size||完整段字节）；
+  v3 快照缺标签失败关闭，v1/v2 需显式 `WithAllowLegacyBackupSegments`。
+
+写路径并行化（`batch_parallel.go`）：4 KiB×128 条批次的压缩从约 **1684 µs 降到
+614 µs（−63%）**，加密约 −7–15%（AEAD 已接近内存带宽）；256 B 小批次保持串行。
+并行结果与串行逐字节一致，`-race`、错误隔离、nonce 失败 poison 与 arena 边界
+均有测试；默认阈值 32 条/256 KiB。
+
+## 2026-12-23 追加安全热修与单条追加快路径
+
+本轮针对第二轮审计的 P0/P1 再次加固（均有回归测试）：
+
+- 已认证目录中，**仅 CRC 的 META 不再提供任何权威字段**。此前删除锚点并写入伪造
+  `firstLSN=nextLSN` 的 META，可让恢复在没有元数据密钥的情况下退休并删除全部封段；
+  现在该 META 被视为不存在，由已认证 MANIFEST/锚点或目录扫描提供状态。
+  `TestUnauthenticatedMetaCannotRetireAuthenticatedSegments` 复现原始攻击。
+- 声明逐记录 MAC 的 MANIFEST 分片在没有元数据密钥时返回 `ErrAuth`，不再被当作仅
+  CRC 见证接受；未认证 META 与已认证锚点并存时仍按降级尝试拒绝。
+- 损坏字节之后若存在更新版本的 CRC 有效 MANIFEST 记录，可写打开失败关闭，不再
+  截断并销毁向前兼容证据（`TestFutureManifestRecordAfterCorruptTailFailsClosed`）。
+- `v6`–`v8` 记录/快照的保留数据版本槽为零时按 `BackupDataVersion 1` 解释，兼容
+  窗口与文档一致；备份快照改为 CRC 先于版本解释，撕裂版本字节报告 `ErrCorrupt`。
+- 侧车未知 flags 与窗口外版本在 `Open`/迁移中一律 `ErrUnsupported`，不再静默重建；
+  旧版本空活动段在可写打开时升级段头，后续追加不会再写旧格式版本。
+
+写路径：`Append` 在无竞争时用 `commitMu.TryLock` 直接在调用方协程提交，绕过队列
+唤醒与结果通道；有竞争时自动回落到原组提交。Linux NVMe、`SyncNever`、固定
+1,000,000 次的中位数为 **930 ns/op、0 allocs/op**（并发 8 协程 947–958 ns/op）；
+`SyncAlways` 仍由设备 fsync 主导（本机约 1.1 ms/批），不以关闭持久化换取数字。
+
+读路径：默认读文件描述符缓存从 32 提升到 **128**。默认 64 MiB 段下旧值只覆盖
+2 GiB WAL，超过后每次随机读都要开关文件；审计实测 108 段随机读由 140–199 µs
+降到 12.6 µs 量级（128/256 缓存）。需要更高并发时可继续用
+`WithReadFDCacheSize` 调整。NoSync/按间隔同步的小批量写还可显式启用
+`WithWriteBuffer(-1)`：审计在 Windows 上测得单条 `Append` 4.2 µs→0.85 µs
+（约 5×）；该缓冲在读取、Sync、轮转与关闭时强制刷新，默认仍关闭，以免改变
+NoSync 的进程崩溃语义。
+
 ## 2026-12-22 真实 NVMe fsync 复测（同一台 32 核 AMD 主机）
 
 上一轮把临时目录放在 `/tmp`（tmpfs）时 `fdatasync` 近乎免费，数字主要反映用户态

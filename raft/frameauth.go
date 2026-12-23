@@ -1,8 +1,10 @@
 package raft
 
 import (
+	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/sha256"
+	"encoding/binary"
 	"strconv"
 	"sync"
 	"time"
@@ -72,9 +74,18 @@ const (
 	// httpFrameVersionGroupKey binds the group ID into the authenticated header.
 	// | httpFrameVersionGroupKey 将组 ID 绑定到被认证的帧头中。
 	httpFrameVersionGroupKey = byte(2)
+	// httpFrameVersionPeerKey binds sender, destination and key epoch into the
+	// authenticated header and selects a pairwise X25519-derived key. It is
+	// produced only when PeerIdentity is configured. | httpFrameVersionPeerKey
+	// 把发送方、目的方与密钥 epoch 绑定进被认证的帧头，并选择 X25519 成对派生密钥；
+	// 只有配置 PeerIdentity 时才会生成。
+	httpFrameVersionPeerKey = byte(3)
 	// httpFlagGroupKey marks a version 2 frame carrying a group ID. |
 	// httpFlagGroupKey 标记携带组 ID 的版本 2 帧。
 	httpFlagGroupKey = byte(1 << 2)
+	// httpFlagPeerKey marks a version 3 frame carrying sender/destination/epoch.
+	// | httpFlagPeerKey 标记携带发送方/目的方/epoch 的版本 3 帧。
+	httpFlagPeerKey = byte(1 << 3)
 	// groupKeyInfoPrefix is the HKDF info prefix for one group subkey. |
 	// groupKeyInfoPrefix 是单组子密钥的 HKDF info 前缀。
 	groupKeyInfoPrefix = "raft/group/"
@@ -139,6 +150,12 @@ type frameKeyring struct {
 	master       []byte
 	perGroup     bool
 	groupSecrets map[GroupID][]byte
+	// identity enables pairwise X25519 sender authentication (wire version 3).
+	// A member that holds only the shared cluster secret cannot derive another
+	// pair's key, so it cannot forge a frame claiming a different sender. |
+	// identity 启用 X25519 成对发送方认证（线格式版本 3）。只持有集群共享密钥的成员
+	// 无法派生其它节点对的密钥，因此不能伪造声称其它发送方的帧。
+	identity *peerIdentity
 	// wiped marks a keyring whose material was zeroed at transport shutdown.
 	// Every key lookup then fails closed instead of degrading to an unsigned
 	// legacy frame. | wiped 标记传输停止时已清零材料的密钥环。此后所有密钥查询都
@@ -147,6 +164,151 @@ type frameKeyring struct {
 
 	mu      sync.Mutex
 	derived map[GroupID][]byte
+}
+
+// PeerIdentity configures per-node X25519 identity authentication. Every peer
+// is identified by its public key; a pairwise HMAC key is derived from the
+// static ECDH secret plus a key epoch and, when group-bound, the group ID. A
+// member that holds the cluster shared secret but not a peer's private key
+// cannot forge a frame that claims that peer as sender. | PeerIdentity 配置
+// 每节点 X25519 身份认证。每个对端由公钥标识；成对 HMAC 密钥由静态 ECDH 秘密、
+// 密钥 epoch 以及按组模式下的组 ID 派生。只持有集群共享密钥、没有对端私钥的成员
+// 无法伪造声称该对端为发送方的帧。
+type PeerIdentity struct {
+	// LocalID is this node's Raft ID and must be non-zero. | LocalID 是本节点
+	// Raft ID，必须非零。
+	LocalID NodeID
+	// PrivateKey is the 32-byte X25519 private key. | PrivateKey 是 32 字节
+	// X25519 私钥。
+	PrivateKey []byte
+	// Peers maps every expected peer to its 32-byte X25519 public key. |
+	// Peers 把每个预期对端映射到其 32 字节 X25519 公钥。
+	Peers map[NodeID][]byte
+	// Epoch separates key generations. Peers must use the same epoch; the
+	// receiver derives with the epoch carried in the authenticated frame header.
+	// | Epoch 区分密钥代次。对端必须使用相同 epoch；接收方使用被认证帧头中携带的
+	// epoch 派生。
+	Epoch uint64
+}
+
+// peerIdentity holds validated identity material and a bounded pairwise-key
+// cache. | peerIdentity 保存已校验的身份材料与有界成对密钥缓存。
+type peerIdentity struct {
+	local NodeID
+	epoch uint64
+	priv  *ecdh.PrivateKey
+	peers map[NodeID]*ecdh.PublicKey
+	mu    sync.Mutex
+	cache map[peerKey][]byte
+}
+
+// peerKey identifies one cached pairwise subkey. | peerKey 标识一个缓存的成对子密钥。
+type peerKey struct {
+	peer  NodeID
+	group GroupID
+	epoch uint64
+}
+
+// peerIdentityInfo is the HKDF info string for pairwise keys. | peerIdentityInfo
+// 是成对密钥的 HKDF info 字符串。
+const peerIdentityInfo = "raft/peer/v1"
+
+// maxPeerKeyCache bounds the pairwise-key cache. | maxPeerKeyCache 限制成对密钥缓存。
+const maxPeerKeyCache = 4096
+
+// newPeerIdentity validates and copies identity material. | newPeerIdentity 校验
+// 并复制身份材料。
+func newPeerIdentity(cfg *PeerIdentity) (*peerIdentity, error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	if cfg.LocalID == 0 {
+		return nil, errs.Detail(ErrInvalidConfig, "PeerIdentity.LocalID must be non-zero")
+	}
+	if len(cfg.PrivateKey) != 32 {
+		return nil, errs.Detail(ErrInvalidConfig, "PeerIdentity.PrivateKey must be 32 bytes")
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(cfg.PrivateKey)
+	if err != nil {
+		return nil, errs.Wrap(err, ErrInvalidConfig)
+	}
+	p := &peerIdentity{
+		local: cfg.LocalID,
+		epoch: cfg.Epoch,
+		priv:  priv,
+		peers: make(map[NodeID]*ecdh.PublicKey, len(cfg.Peers)),
+		cache: make(map[peerKey][]byte, 8),
+	}
+	for id, raw := range cfg.Peers {
+		if id == 0 || id == cfg.LocalID {
+			return nil, errs.Detail(ErrInvalidConfig, "PeerIdentity peer %d is invalid", uint64(id))
+		}
+		if len(raw) != 32 {
+			return nil, errs.Detail(ErrInvalidConfig, "PeerIdentity peer %d public key must be 32 bytes", uint64(id))
+		}
+		pub, perr := ecdh.X25519().NewPublicKey(raw)
+		if perr != nil {
+			return nil, errs.Wrap(perr, ErrInvalidConfig)
+		}
+		p.peers[id] = pub
+	}
+	return p, nil
+}
+
+// key returns the pairwise HMAC key for one peer, group and epoch. The same
+// secret is used in both directions because X25519 ECDH is symmetric. |
+// key 返回某个对端、组与 epoch 的成对 HMAC 密钥。X25519 ECDH 对称，因此两个方向
+// 使用同一秘密。
+func (p *peerIdentity) key(peer NodeID, group GroupID, epoch uint64) ([]byte, error) {
+	if p == nil {
+		return nil, errs.Detail(ErrKeyNotFound, "peer identity is not configured")
+	}
+	pub, ok := p.peers[peer]
+	if !ok {
+		return nil, errs.Detail(ErrKeyNotFound, "no identity public key for peer %d | 对端 %d 没有身份公钥", uint64(peer), uint64(peer))
+	}
+	ck := peerKey{peer: peer, group: group, epoch: epoch}
+	p.mu.Lock()
+	if key, ok := p.cache[ck]; ok {
+		p.mu.Unlock()
+		return key, nil
+	}
+	p.mu.Unlock()
+	shared, err := p.priv.ECDH(pub)
+	if err != nil {
+		return nil, errs.Wrap(err, ErrInvalidConfig)
+	}
+	defer zero(shared)
+	var salt [8]byte
+	binary.LittleEndian.PutUint64(salt[:], epoch)
+	info := peerIdentityInfo + "/group/" + strconv.FormatUint(uint64(group), 10)
+	key, err := hkdf.Key(sha256.New, shared, salt[:], info, sha256.Size)
+	if err != nil {
+		return nil, errs.Wrap(err, ErrInvalidConfig)
+	}
+	p.mu.Lock()
+	if len(p.cache) >= maxPeerKeyCache {
+		p.cache = make(map[peerKey][]byte, 8)
+	}
+	p.cache[ck] = key
+	p.mu.Unlock()
+	return key, nil
+}
+
+// wipe zeroes the private key and cached pairwise keys. | wipe 清零私钥与缓存的
+// 成对密钥。
+func (p *peerIdentity) wipe() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	for _, key := range p.cache {
+		zero(key)
+	}
+	p.cache = nil
+	p.mu.Unlock()
+	p.priv = nil
+	p.peers = nil
 }
 
 // newFrameKeyring copies one shared secret and optionally enables HKDF
@@ -170,7 +332,23 @@ func newFrameKeyring(secret []byte, perGroup bool) *frameKeyring {
 // 16 字节；GroupSecrets 隐含版本 2 组绑定线格式。调用方的 map 与切片都会被复制，
 // 之后的修改不会改变帧密钥。
 func newFrameKeyringSecrets(secret []byte, derive bool, groupSecrets map[GroupID][]byte) (*frameKeyring, error) {
+	return newFrameKeyringIdentity(secret, derive, groupSecrets, nil)
+}
+
+// newFrameKeyringIdentity builds a keyring with optional per-node X25519
+// identity. Identity mode is a wire-format change (version 3) and must be
+// enabled on every peer serving the transport. | newFrameKeyringIdentity 构建
+// 带可选每节点 X25519 身份的密钥环。身份模式属于线格式变更（版本 3），必须对服务该
+// 传输的每个对端同时启用。
+func newFrameKeyringIdentity(secret []byte, derive bool, groupSecrets map[GroupID][]byte, id *PeerIdentity) (*frameKeyring, error) {
 	kr := newFrameKeyring(secret, derive)
+	if id != nil {
+		identity, err := newPeerIdentity(id)
+		if err != nil {
+			return nil, err
+		}
+		kr.identity = identity
+	}
 	if len(groupSecrets) == 0 {
 		return kr, nil
 	}
@@ -199,7 +377,22 @@ func newFrameKeyringSecrets(secret []byte, derive bool, groupSecrets map[GroupID
 // frames. | secured 报告帧是否携带 MAC。已擦除的密钥环报告 true，使后续每次查询
 // 都直接失败，而不是静默接受无签名帧。
 func (k *frameKeyring) secured() bool {
-	return k != nil && (k.wiped || len(k.master) > 0 || len(k.groupSecrets) > 0)
+	return k != nil && (k.wiped || len(k.master) > 0 || len(k.groupSecrets) > 0 || k.identity != nil)
+}
+
+// peerBound reports whether frames must use the version 3 sender-bound header.
+// | peerBound 报告帧是否必须使用版本 3 的发送方绑定帧头。
+func (k *frameKeyring) peerBound() bool { return k != nil && k.identity != nil && !k.wiped }
+
+// frameKey selects the MAC key for an outgoing frame. With peer identity the
+// key is pairwise and depends on the destination; without it the group key is
+// used. | frameKey 为出站帧选择 MAC 密钥。启用对等身份时密钥是成对的并依赖目的方；
+// 否则使用组密钥。
+func (k *frameKeyring) frameKey(dest NodeID, group GroupID, epoch uint64) ([]byte, error) {
+	if k.peerBound() {
+		return k.identity.key(dest, group, epoch)
+	}
+	return k.key(group)
 }
 
 // groupBound reports whether frames must use the version 2 group header. |
@@ -230,6 +423,8 @@ func (k *frameKeyring) wipe() {
 	}
 	k.derived = nil
 	k.mu.Unlock()
+	k.identity.wipe()
+	k.identity = nil
 	k.perGroup = false
 	k.wiped = true
 }
@@ -248,6 +443,14 @@ func (k *frameKeyring) key(group GroupID) ([]byte, error) {
 		return nil, errs.Detail(ErrKeyNotFound,
 			"frame keyring is wiped | 帧密钥环已擦除")
 	}
+	if k.peerBound() {
+		// A destination-free lookup cannot select a pairwise key. Failing closed
+		// prevents an identity-enabled transport from silently using a shared key.
+		// | 无目的方的查询无法选择成对密钥；失败关闭可防止启用身份的传输静默使用
+		// 共享密钥。
+		return nil, errs.Detail(ErrInvalidConfig,
+			"peer identity requires a destination key | 对等身份需要目的方才能选择密钥")
+	}
 	if secret, ok := k.groupSecrets[group]; ok {
 		return secret, nil
 	}
@@ -265,10 +468,12 @@ func (k *frameKeyring) key(group GroupID) ([]byte, error) {
 }
 
 // checkGroup reports whether a frame for group can be authenticated before any
-// queueing happens. Insecure transports allow every group; group-bound
-// transports without a key for the group fail closed with ErrKeyNotFound. |
-// checkGroup 在入队前报告某个组的帧能否被认证。不加密传输允许所有组；组绑定传输
-// 缺少该组密钥时以 ErrKeyNotFound 直接拒绝。
+// queueing happens. Insecure and peer-bound transports allow every group
+// because peer identity selects a pairwise key rather than a group key.
+// Group-bound transports without a key for the group fail closed with
+// ErrKeyNotFound. | checkGroup 在入队前报告某个组的帧能否被认证。不加密传输与对等
+// 绑定传输允许所有组，因为对等身份按对端选择成对密钥而非组密钥。组绑定传输缺少该组
+// 密钥时以 ErrKeyNotFound 直接拒绝。
 func (k *frameKeyring) checkGroup(group GroupID) error {
 	if k == nil {
 		return nil
@@ -278,6 +483,12 @@ func (k *frameKeyring) checkGroup(group GroupID) error {
 			"frame keyring is wiped | 帧密钥环已擦除")
 	}
 	if !k.secured() {
+		return nil
+	}
+	if k.peerBound() {
+		// Peer identity selects a pairwise key for any group, so no group
+		// secret or shared secret is required for queueing. | 对等身份可为任意组选择
+		// 成对密钥，因此入队不需要组密钥或共享密钥。
 		return nil
 	}
 	if _, ok := k.groupSecrets[group]; ok {
@@ -330,6 +541,24 @@ func (k *frameKeyring) keyForFrame(frame []byte) ([]byte, error) {
 		return nil, errs.Detail(ErrKeyNotFound,
 			"frame keyring is wiped | 帧密钥环已擦除")
 	}
+	if k.peerBound() {
+		if meta.version != httpFrameVersionPeerKey {
+			return nil, errs.Detail(ErrCorrupt,
+				"peer identity requires frame version %d, got %d",
+				httpFrameVersionPeerKey, meta.version)
+		}
+		if meta.dest != k.identity.local {
+			return nil, errs.Detail(ErrCorrupt,
+				"frame destination %d is not local node %d | 帧目的方 %d 不是本地节点 %d",
+				uint64(meta.dest), uint64(k.identity.local), uint64(meta.dest), uint64(k.identity.local))
+		}
+		return k.identity.key(meta.sender, meta.group, meta.epoch)
+	}
+	if meta.version == httpFrameVersionPeerKey {
+		return nil, errs.Detail(ErrUnsupported,
+			"frame version %d requires PeerIdentity | 帧版本 %d 需要 PeerIdentity",
+			httpFrameVersionPeerKey, httpFrameVersionPeerKey)
+	}
 	if k.groupBound() && !k.secured() {
 		return nil, errs.Detail(ErrInvalidConfig, "per-group frame keys require a shared secret")
 	}
@@ -352,6 +581,36 @@ func (k *frameKeyring) keyForFrame(frame []byte) ([]byte, error) {
 			"frame version %d requires DerivePerGroupKeys", meta.version)
 	}
 	return k.master, nil
+}
+
+// keyForOutboundFrame selects the MAC key for a frame this transport is about
+// to send. With peer identity it requires the authenticated sender to be the
+// local node and derives the pairwise key for the destination; inbound key
+// selection (keyForFrame) requires the destination to be local instead. |
+// keyForOutboundFrame 为本传输即将发送的帧选择 MAC 密钥。启用对等身份时要求被认证
+// 发送方是本地节点，并按目的方派生密钥；入站选键（keyForFrame）则要求目的方是本地。
+func (k *frameKeyring) keyForOutboundFrame(frame []byte) ([]byte, error) {
+	if k == nil || !k.peerBound() {
+		return k.keyForFrame(frame)
+	}
+	meta, err := parseFrameMeta(frame)
+	if err != nil {
+		return nil, err
+	}
+	if k.wiped {
+		return nil, errs.Detail(ErrKeyNotFound, "frame keyring is wiped | 帧密钥环已擦除")
+	}
+	if meta.version != httpFrameVersionPeerKey {
+		return nil, errs.Detail(ErrCorrupt,
+			"peer identity requires frame version %d, got %d",
+			httpFrameVersionPeerKey, meta.version)
+	}
+	if meta.sender != k.identity.local {
+		return nil, errs.Detail(ErrCorrupt,
+			"outbound frame sender %d is not local node %d | 出站帧发送方 %d 不是本地节点 %d",
+			uint64(meta.sender), uint64(k.identity.local), uint64(meta.sender), uint64(k.identity.local))
+	}
+	return k.identity.key(meta.dest, meta.group, meta.epoch)
 }
 
 // frameWatermark is the highest accepted counter for one sender incarnation. |

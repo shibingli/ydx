@@ -24,9 +24,9 @@ var (
 // v2 handshake and ACK frames. | RingConfig 配置单边 RDMA Ring。Addr 是 TCP 握手
 // 地址，RDMA 设备由 Config 选择；v2 握手与 ACK 帧必须配置 Secret。
 type RingConfig struct {
-	Config   Config
 	Addr     string
 	Secret   []byte
+	Config   Config
 	SlotSize int
 	Slots    int
 	Timeout  time.Duration
@@ -49,10 +49,10 @@ type RingInfo struct {
 // payload and then call Ring.Ack(seq). | RingMessage 是一次收到的单边写；调用方
 // 持久化后必须调用 Ring.Ack(seq)。
 type RingMessage struct {
-	Seq  uint32
-	Slot int
-	Imm  uint32
 	Data []byte
+	Slot int
+	Seq  uint32
+	Imm  uint32
 }
 
 const (
@@ -81,14 +81,56 @@ func normalizeRingConfig(cfg RingConfig) (RingConfig, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 10 * time.Second
 	}
-	if cfg.Config.Port == 0 {
-		cfg.Config = DefaultConfig()
-	}
+	cfg.Config = ringDeviceConfig(cfg.Config)
 	if cfg.Config.CQDepth < cfg.Config.QueueDepth {
 		cfg.Config.CQDepth = cfg.Config.QueueDepth
 	}
 	cfg.Config.CQDepth = cfg.Config.QueueDepth
 	return cfg, nil
+}
+
+// ringDeviceConfig fills the zero-value device fields from DefaultConfig
+// without discarding an explicitly configured Device, NetDev, GID or MTU.
+// Replacing the whole Config whenever Port was zero silently moved every Ring
+// onto the default device and GID. GIDIndex zero now means "use the default
+// automatic selection", so an explicit GID table entry 0 must be requested by
+// Device or NetDev selection instead. | ringDeviceConfig 从 DefaultConfig 填充
+// 设备的零值字段，不丢弃调用方显式配置的 Device、NetDev、GID 或 MTU。此前 Port
+// 为零就整体替换 Config，会让所有 Ring 静默落到默认设备与 GID。GIDIndex 零值表示
+// 使用默认自动选择，因此无法表达“表项 0”；请改用 Device 或 NetDev 选择。
+func ringDeviceConfig(cfg Config) Config {
+	def := DefaultConfig()
+	if cfg.Port == 0 {
+		cfg.Port = def.Port
+	}
+	if cfg.GIDIndex == 0 {
+		cfg.GIDIndex = def.GIDIndex
+	}
+	if cfg.HopLimit == 0 {
+		cfg.HopLimit = def.HopLimit
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = def.Timeout
+	}
+	if cfg.RetryCount == 0 {
+		cfg.RetryCount = def.RetryCount
+	}
+	if cfg.RNRRetry == 0 {
+		cfg.RNRRetry = def.RNRRetry
+	}
+	if cfg.MinRNRTimer == 0 {
+		cfg.MinRNRTimer = def.MinRNRTimer
+	}
+	if cfg.MaxRDMAtomic == 0 {
+		cfg.MaxRDMAtomic = def.MaxRDMAtomic
+	}
+	if cfg.MaxDestRDMAtomic == 0 {
+		cfg.MaxDestRDMAtomic = def.MaxDestRDMAtomic
+	}
+	if cfg.QueueDepth == 0 {
+		cfg.QueueDepth = def.QueueDepth
+	}
+	return cfg
 }
 
 func writeRingFrame(w io.Writer, secret []byte, value any) error {

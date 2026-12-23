@@ -457,31 +457,36 @@ func sidecarVersionAt(path string) (uint16, error) {
 	}
 	version := binary.LittleEndian.Uint16(hdr[8:])
 	flags := binary.LittleEndian.Uint16(hdr[10:])
-	if err := checkFormatVersion(version, flags); err == nil {
+	versionErr := checkFormatVersion(version, flags)
+	unknownFlags := flags&^sidecarKnownFlags != 0
+	if versionErr == nil && !unknownFlags {
 		return version, nil
-	} else {
-		// A version outside the window may be a torn byte. Only a CRC-valid
-		// artifact is treated as a genuine future/legacy version; otherwise the
-		// caller sees a damaged derived index and rebuilds it. | 窗口外版本可能
-		// 是撕裂字节。只有 CRC 有效的产物才视为真正的未来/历史版本；否则调用方
-		// 视为损坏的派生索引并重建。
-		data, rerr := readFileLimited(path, maxSidecarBytes)
-		if rerr != nil {
-			return 0, rerr
-		}
-		trailer := sidecarTrailer
-		if flags&sidecarFlagMAC != 0 {
-			trailer += sidecarMACSize
-		}
-		if len(data) < int(sidecarHeaderSize)+trailer {
-			return 0, errs.Detail(ErrCorrupt, "sidecar is only %[1]d bytes | 侧车仅 %[1]d 字节", len(data))
-		}
-		body := data[:len(data)-trailer]
-		if binary.LittleEndian.Uint32(data[len(data)-trailer:]) != checksum(body) {
-			return 0, errs.Detail(ErrCorrupt, "sidecar CRC mismatch | 侧车 CRC 不匹配")
-		}
-		return version, err
 	}
+	// A version or flag set outside this build's window may be a torn byte. Only
+	// a CRC-valid artifact is treated as a genuine future/legacy sidecar;
+	// otherwise the caller sees a damaged derived index and rebuilds it. |
+	// 版本或标志超出本构建窗口可能是撕裂字节。只有 CRC 有效的产物才视为真正的
+	// 未来/历史侧车；否则调用方视为损坏的派生索引并重建。
+	data, rerr := readFileLimited(path, maxSidecarBytes)
+	if rerr != nil {
+		return 0, rerr
+	}
+	trailer := sidecarTrailer
+	if flags&sidecarFlagMAC != 0 {
+		trailer += sidecarMACSize
+	}
+	if len(data) < int(sidecarHeaderSize)+trailer {
+		return 0, errs.Detail(ErrCorrupt, "sidecar is only %[1]d bytes | 侧车仅 %[1]d 字节", len(data))
+	}
+	body := data[:len(data)-trailer]
+	if binary.LittleEndian.Uint32(data[len(data)-trailer:]) != checksum(body) {
+		return 0, errs.Detail(ErrCorrupt, "sidecar CRC mismatch | 侧车 CRC 不匹配")
+	}
+	if versionErr != nil {
+		return version, versionErr
+	}
+	return version, errs.Detail(ErrUnsupported,
+		"sidecar flags 0x%[1]04x are newer than this reader | 侧车 flags 0x%[1]04x 高于本读取方支持", flags)
 }
 
 // loadSidecar reads and decodes one .idx file. | loadSidecar 读取并解码一个 .idx 文件。

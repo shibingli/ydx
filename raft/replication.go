@@ -44,7 +44,15 @@ func (n *Node) maybeSendAppend(to NodeID) {
 		return
 	}
 	if next > n.log.lastIndex {
-		if pr.match < n.log.lastIndex {
+		// Probe only when no in-flight append already covers the tail. Probing
+		// while one is in flight made every probe response trigger another probe:
+		// a self-sustaining empty-append loop that multiplied messages by ~6x per
+		// proposal and dominated CPU. The in-flight response advances match or
+		// rejects, so the lost-ack recovery path still runs when it is needed. |
+		// 仅在没有任何在途追加覆盖尾部时才探测。在途时继续探测会让每个探测响应再触发
+		// 探测：形成自持空追加循环，使每提案消息放大约 6 倍并主导 CPU。在途响应会推进
+		// match 或拒绝，因此丢失 ack 的恢复路径仍会在需要时运行。
+		if pr.match < n.log.lastIndex && pr.inflights.end() < n.log.lastIndex {
 			// The final AppendEntries response for the suffix was lost, so next
 			// already passed the tail while match still lags. An empty append at
 			// the acknowledged position re-opens the acknowledgement path without
@@ -171,8 +179,21 @@ func (n *Node) handleAppend(m *Message) {
 		n.resetElection()
 	}
 	oldLast := n.log.lastIndex
-	lastNew, commit, truncatedAt, conflict := n.log.maybeAppend(m.LogIndex, m.LogTerm, m.Commit, m.Entries)
+	lastNew, commit, truncatedAt, conflict := n.log.maybeAppendCommitted(m.LogIndex, m.LogTerm, m.Commit, n.committed, m.Entries)
 	if conflict != nil {
+		if conflict.committed {
+			// No legitimate leader overwrites committed history. Rejecting with a
+			// hint would let a malicious leader drive an endless probe loop, so drop
+			// the request and surface the protocol violation. |
+			// 合法领导者不会覆盖已提交历史。带提示拒绝会让恶意领导者驱动无休止的探测
+			// 循环，因此丢弃请求并暴露协议违规。
+			n.metrics.messagesDropped.Add(1)
+			n.logf("error", "raft dropped append that would truncate committed entries | raft 丢弃会截断已提交日志项的追加请求",
+				ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("from", uint64(m.From)),
+				ydlog.Uint64("index", conflict.index), ydlog.Uint64("term", conflict.term),
+				ydlog.Uint64("committed", n.committed))
+			return
+		}
 		resp := Message{
 			Type:       MsgAppResp,
 			To:         m.From,
@@ -226,7 +247,47 @@ func (n *Node) handleAppend(m *Message) {
 		n.maybeCompleteConf()
 	}
 	if !termChanged && len(m.Entries) == 0 && truncatedAt == 0 {
-		n.send(Message{Type: MsgAppResp, To: m.From, Term: n.term, Index: lastNew})
+		// An empty probe may only be acknowledged once its position is durable.
+		// Acknowledging an in-memory tail let a leader count a follower in a
+		// majority for an entry the follower had not fsynced; a crash could then
+		// elect a leader without that committed entry. If a persist is already
+		// pending it will send the cumulative acknowledgement; otherwise persist
+		// the unscheduled range before replying. |
+		// 空探测只能在该位置已持久化后确认。确认仅存在于内存的尾部会让领导者把尚未
+		// fsync 的跟随者计入多数派；该跟随者崩溃后可能选出不含已提交日志项的领导者。
+		// 若已有持久化在途，它会发送累计确认；否则先持久化尚未调度的区间再回复。
+		if lastNew <= n.persistedIndex {
+			n.send(Message{Type: MsgAppResp, To: m.From, Term: n.term, Index: lastNew})
+			return
+		}
+		if lastNew <= n.persistPendingIndex {
+			return
+		}
+		start := n.persistPendingIndex + 1
+		if min := n.persistedIndex + 1; start < min {
+			start = min
+		}
+		if start < 1 {
+			start = 1
+		}
+		var pending []Entry
+		if start <= lastNew {
+			entries, err := n.log.slice(start, lastNew+1, 0)
+			if err != nil {
+				// The range is no longer available from this log epoch; do not
+				// acknowledge it. A later probe or snapshot will recover. |
+				// 该区间已不在当前日志代次中；不得确认。后续探测或快照会恢复。
+				return
+			}
+			pending = entries
+		}
+		batchHS := n.hardStateDurable(lastNew)
+		term, sender, epoch := m.Term, m.From, n.logEpoch
+		seq := n.persist(PersistBatch{HardState: &batchHS, Entries: pending}, 0, nil)
+		n.persistPendingIndex = lastNew
+		n.deferAction(seq, func(err error) {
+			n.appendPersisted(err, term, sender, lastNew, epoch)
+		})
 		return
 	}
 	// A leader retries AppendEntries when its acknowledgement is delayed. If the

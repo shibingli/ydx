@@ -31,13 +31,16 @@ func RDMAAvailable() bool { return ydxrdma.Supported() }
 // NewRDMATransport binds an RDMA message listener and returns a stream-framed
 // transport. It requires Linux/amd64 or Linux/arm64 with -tags rdma; ydx/rdma is
 // pure Go and does not require cgo. Every peer must serve on its own
-// ListenAddr. | NewRDMATransport 绑定 RDMA 消息监听并返回流式帧传输。它需要
-// Linux/amd64 或 Linux/arm64 与 -tags rdma；ydx/rdma 为纯 Go，不需要 cgo。每个
-// 对端都必须在其 ListenAddr 上服务。
+// ListenAddr. PeerIdentity enables pairwise X25519 sender authentication; RDMA
+// does not encrypt, so use IPsec/MACsec for confidentiality. |
+// NewRDMATransport 绑定 RDMA 消息监听并返回流式帧传输。它需要 Linux/amd64 或
+// Linux/arm64 与 -tags rdma；ydx/rdma 为纯 Go，不需要 cgo。每个对端都必须在其
+// ListenAddr 上服务。PeerIdentity 启用 X25519 成对发送方认证；RDMA 不加密，保密性
+// 请使用 IPsec/MACsec。
 func NewRDMATransport(opts RDMATransportOptions) (*RDMATransport, error) {
-	// Validate options before probing the device so an empty or short secret
-	// fails closed on every platform, matching TCP and HTTP. | 在探测设备前校验选项，
-	// 使空密钥或过短密钥在所有平台都与 TCP/HTTP 一样直接拒绝。
+	// Validate options before probing the device so bad authentication options
+	// fail closed on every platform, matching TCP and HTTP. | 在探测设备前校验选项，
+	// 使错误的认证配置在所有平台都与 TCP/HTTP 一样直接拒绝。
 	if err := validateRDMAOptions(opts); err != nil {
 		return nil, err
 	}
@@ -45,12 +48,12 @@ func NewRDMATransport(opts RDMATransportOptions) (*RDMATransport, error) {
 		return nil, errs.Detail(ErrUnsupported, "libibverbs is not available | libibverbs 不可用")
 	}
 	frameAge, err := resolveFrameMaxAge(opts.FrameMaxAge,
-		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0)
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0 || opts.PeerIdentity != nil)
 	if err != nil {
 		return nil, err
 	}
 	backend := &rdmaBackend{opts: opts}
-	keys, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets)
+	keys, err := newFrameKeyringIdentity(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets, opts.PeerIdentity)
 	if err != nil {
 		return nil, err
 	}

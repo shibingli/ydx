@@ -90,7 +90,7 @@ func TestConnCrossHost(t *testing.T) {
 		t.Logf("server recv=%v send=%v | 服务端耗时",
 			time.Duration(recvNS/rounds), time.Duration(sendNS/rounds))
 	case "client":
-		c, err := ydx.Dial(addr, cfg)
+		c, err := dialRetry(addr, cfg)
 		if err != nil {
 			t.Fatalf("Dial = %v | 拨号失败", err)
 		}
@@ -204,7 +204,7 @@ func TestConnBandwidthCrossHost(t *testing.T) {
 		t.Logf("server received %d messages in %v: %.1f Gb/s | 服务端吞吐",
 			rounds, elapsed, bits/elapsed.Seconds()/1e9)
 	case "client":
-		c, err := ydx.Dial(addr, cfg)
+		c, err := dialRetry(addr, cfg)
 		if err != nil {
 			t.Fatalf("Dial = %v | 拨号失败", err)
 		}

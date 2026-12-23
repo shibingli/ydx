@@ -48,7 +48,16 @@ const (
 	// “曾经受元数据 MAC 保护”的目录与 MAC 之前的目录，使把全部已认证槽替换为仅 CRC
 	// 的仅 CRC 槽无法静默降级。
 	metaFlagAuthenticated = uint16(1 << 7)
-	metaKnownFlags        = uint16(0x80DF)
+	// metaFlagAttested records that every durable sealed segment in this
+	// directory has a verified sibling .att attestation at the current format
+	// version. The bit is sticky: it may be added but never cleared, so a later
+	// open cannot silently drop segment-header authentication. It is only set
+	// after every eligible .att write was synchronized and read back. |
+	// metaFlagAttested 记录本目录内每个已持久封印的分段都具有当前格式版本且校验通过的
+	// 旁挂 .att。该位具有粘性：只可新增、绝不清除，避免后续打开静默放弃段头认证。
+	// 只有全部合格 .att 写入同步并重读校验通过后才会置位。
+	metaFlagAttested = uint16(1 << 8)
+	metaKnownFlags   = uint16(0x81DF)
 )
 
 // META field offsets inside one 128-byte slot. | 单个 128 字节槽内的字段偏移。
@@ -291,6 +300,23 @@ type metaStore struct {
 	// that the next Open would reject. | forceRewrite 要求把同一代次写入两个槽，
 	// 避免被允许的 NoSync 回退在旧槽留下更高代次，导致下次打开被拒绝。
 	forceRewrite bool
+	// untrusted marks a state loaded from a CRC-only META that recovery refused
+	// to trust in an authenticated directory. Transition checks compare against
+	// attacker-controlled watermarks, so the next write must only preserve the
+	// generation ordering and then replace the untrusted state. |
+	// untrusted 标记从仅 CRC META 读取、但恢复在已认证目录中拒绝信任的状态。
+	// 代次转换检查会比较受攻击者控制的水位，因此下一次写入只保留代次顺序，随后替换
+	// 该不可信状态。
+	untrusted bool
+}
+
+// markUntrusted prevents watermark transition checks against a CRC-only state
+// that recovery rejected. Generation ordering is still enforced by write. |
+// markUntrusted 阻止针对恢复拒绝的仅 CRC 状态进行水位转换检查；写入仍强制代次顺序。
+func (s *metaStore) markUntrusted() {
+	if s != nil {
+		s.untrusted = true
+	}
 }
 
 // openMetaStore reads both META files and selects the newest valid generation. | openMetaStore
@@ -492,7 +518,7 @@ func checkMetaTransition(newer, older metaState) error {
 			return errs.Detail(ErrCorrupt, "META flags were cleared across generations | META flags 跨代被清除")
 		}
 		added := newer.flags &^ older.flags
-		allowed := metaFlagAnchor | metaFlagDurableHWM | metaFlagAuthenticated
+		allowed := metaFlagAnchor | metaFlagDurableHWM | metaFlagAuthenticated | metaFlagAttested
 		enableSerializable := added&metaFlagSerializable != 0
 		if enableSerializable {
 			// SHA256 is encoded as 0, so only nonzero hash bits are additions. |
@@ -536,8 +562,10 @@ func (s *metaStore) write(st metaState) error {
 		st.flags |= metaFlagAuthenticated
 	}
 	if s.hasState {
-		if err := checkMetaTransition(st, s.state); err != nil {
-			return err
+		if !s.untrusted {
+			if err := checkMetaTransition(st, s.state); err != nil {
+				return err
+			}
 		}
 		if st.generation <= s.state.generation {
 			st.generation = s.state.generation + 1
@@ -587,6 +615,7 @@ func (s *metaStore) write(st metaState) error {
 	}
 	if committed {
 		s.upgrade = false
+		s.untrusted = false
 	}
 	return firstErr
 }

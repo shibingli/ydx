@@ -179,6 +179,9 @@ type WAL struct {
 	backupNowMu sync.Mutex
 
 	readMu sync.Mutex
+	// aeadScratch pools the nonce/AAD buffers used by encrypted record reads. |
+	// aeadScratch 池化加密记录读取使用的 nonce/AAD 缓冲。
+	aeadScratch sync.Pool
 	// idxWriteMu serializes on-demand sidecar upgrades with Close. A Query may
 	// rebuild a segment index concurrently with Close; Close waits here before
 	// releasing the directory lock so no sidecar write can land after a new
@@ -203,6 +206,12 @@ type WAL struct {
 	recoveredFromAnchor bool
 	autoRepaired        bool
 	anchorPersisted     bool
+	// attested records that every durable sealed segment in this directory has
+	// a verified .att attestation at the current format version. It mirrors the
+	// sticky META flag and is only published after all files verify. |
+	// attested 记录本目录内每个已持久封印的分段都具有当前格式版本且校验通过的
+	// .att 认证。它镜像粘性 META 标志，仅在全部文件校验通过后发布。
+	attested bool
 	// metaRollback records a sanctioned NoSync high-water rollback; the anchor
 	// must be clamped instead of max-merged on the next persist. | metaRollback
 	// 记录被允许的 NoSync 水位回退；后续持久化锚点时必须收窄而不是取最大值合并。
@@ -309,6 +318,7 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		appendQ:          make(chan *appendRequest, o.queueSize),
 		writerDone:       make(chan struct{}),
 	}
+	w.aeadScratch.New = func() any { return new(aeadScratch) }
 	if o.backup != nil {
 		w.backupItems = make(map[uint64]*backupItem)
 	}
@@ -391,6 +401,15 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 			return nil, err
 		}
 		w.relaxNoSyncMetaBaseline()
+		// Attest every eligible sealed segment before META can publish the
+		// sticky flag. A crash after META would otherwise claim full attestation
+		// while some .att files were never durable. |
+		// 在 META 发布粘性标志前认证每个合格封段。否则 META 之后崩溃会在部分 .att
+		// 尚未持久时声称完整认证。
+		if err := w.reconcileSegmentAttestations(); err != nil {
+			w.abortOpen()
+			return nil, err
+		}
 		if err := w.persistMetaIfChanged(); err != nil {
 			w.abortOpen()
 			return nil, err
@@ -579,6 +598,11 @@ func (w *WAL) metaSnapshot() metaState {
 		// Open/Close 都会重写 META 与其锚点。
 		st.flags |= metaFlagAuthenticated
 	}
+	if w.attested {
+		// Sticky: published only after every eligible .att verified. |
+		// 粘性：仅在全部合格 .att 校验通过后发布。
+		st.flags |= metaFlagAttested
+	}
 	return st
 }
 
@@ -748,10 +772,33 @@ func (w *WAL) Append(ctx context.Context, rec Record) (uint64, error) {
 	defer w.releaseRequest(req)
 	req.one[0] = rec
 	req.recs = req.one[:1]
-	if err := w.admit(ctx, req, false); err != nil {
-		return 0, err
+	// An uncontended Append commits directly on the caller goroutine. The queue
+	// wake-up and result channel cost more than the append itself when no other
+	// writer is active; under concurrency TryLock fails and the request joins the
+	// group commit normally, so batching and fsync sharing are unchanged. |
+	// 无竞争的 Append 在调用方协程直接提交：没有其它写者时，队列唤醒与结果通道
+	// 比追加本身更贵；并发时 TryLock 失败，请求照常进入组提交，合批与 fsync 共享不变。
+	w.ensureWorkers()
+	var res appendResult
+	if w.commitMu.TryLock() {
+		if w.isClosed() {
+			w.commitMu.Unlock()
+			return 0, ErrClosed
+		}
+		if err := w.poisonedErr(); err != nil {
+			w.commitMu.Unlock()
+			return 0, err
+		}
+		req.direct = true
+		w.commitBatch([]*appendRequest{req})
+		w.commitMu.Unlock()
+		res = req.directRes
+	} else {
+		if err := w.admit(ctx, req, false); err != nil {
+			return 0, err
+		}
+		res = <-req.done
 	}
-	res := <-req.done
 	if res.err != nil {
 		return 0, res.err
 	}

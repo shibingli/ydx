@@ -24,9 +24,10 @@ type RDMATransportOptions struct {
 	// 为空时由 ydx/rdma 选择第一个存在活动端口的设备。
 	Device string
 	// SharedSecret enables frame-level HMAC-SHA256 authentication. It is required
-	// unless AllowInsecure is set; RDMA provides reliable delivery, not encryption,
-	// so use IPsec/MACsec for encryption. | SharedSecret 启用帧级 HMAC-SHA256 认证，
-	// 除非设置 AllowInsecure，否则必须提供；RDMA 提供可靠传输，不提供加密，加密请使用
+	// unless AllowInsecure is set or PeerIdentity is configured; RDMA provides
+	// reliable delivery, not encryption, so use IPsec/MACsec for encryption. |
+	// SharedSecret 启用帧级 HMAC-SHA256 认证，除非设置 AllowInsecure 或配置
+	// PeerIdentity，否则必须提供；RDMA 提供可靠传输，不提供加密，加密请使用
 	// IPsec/MACsec。
 	SharedSecret []byte
 	// AllowInsecure permits an empty SharedSecret. Use it only on a trusted fabric
@@ -85,9 +86,10 @@ type RDMATransportOptions struct {
 	ReadTimeout time.Duration
 	// FrameMaxAge enables HMAC-covered frame freshness and replay rejection;
 	// see TCPTransportOptions.FrameMaxAge. Zero selects a five-minute window
-	// when a secret is configured and a negative value disables it. |
-	// FrameMaxAge 启用 HMAC 覆盖的帧新鲜度与重放拒绝；见
-	// TCPTransportOptions.FrameMaxAge。配置密钥时零值选择五分钟窗口，负值关闭。
+	// when a secret or PeerIdentity is configured and a negative value disables
+	// it. | FrameMaxAge 启用 HMAC 覆盖的帧新鲜度与重放拒绝；见
+	// TCPTransportOptions.FrameMaxAge。配置密钥或 PeerIdentity 时零值选择五分钟窗口，
+	// 负值关闭。
 	FrameMaxAge time.Duration
 	// DerivePerGroupKeys derives one HKDF-SHA256 HMAC subkey per Raft group and
 	// binds the group ID into the authenticated frame header (wire version 2);
@@ -107,6 +109,18 @@ type RDMATransportOptions struct {
 	// HKDF(SharedSecret) 或直接拒绝，且 GroupSecrets 隐含版本 2 组绑定线格式。每个
 	// 密钥至少 16 字节，并在构造时复制。
 	GroupSecrets map[GroupID][]byte
+	// PeerIdentity enables per-node X25519 sender authentication (wire version
+	// 3); see TCPTransportOptions.PeerIdentity. Every peer must configure the
+	// same mode, its own private key and every other member's public key, so a
+	// member that holds only a shared secret cannot forge another sender. When
+	// PeerIdentity is set SharedSecret may be empty, every frame must be version
+	// 3, and legacy frames are rejected. RDMA still does not encrypt; use
+	// IPsec/MACsec for confidentiality. | PeerIdentity 启用每节点 X25519 发送方
+	// 认证（线格式版本 3）；见 TCPTransportOptions.PeerIdentity。每个对端必须配置相同
+	// 模式、自己的私钥与其它成员的公钥，因此只持有共享密钥的成员无法伪造其它发送方。
+	// 配置 PeerIdentity 时 SharedSecret 可为空，所有帧必须是版本 3，旧帧会被拒绝。
+	// RDMA 仍不加密；保密性请使用 IPsec/MACsec。
+	PeerIdentity *PeerIdentity
 	// BusyPoll is retained for compatibility. ydx/rdma polls completion queues on
 	// the hot path with a bounded spin before yielding. | BusyPoll 为兼容保留。
 	// ydx/rdma 热路径轮询完成队列，并在有限自旋后让出处理器。
@@ -129,20 +143,24 @@ func validateRDMAOptions(opts RDMATransportOptions) error {
 	if len(opts.SharedSecret) > 0 && len(opts.SharedSecret) < 16 {
 		return errs.Detail(ErrInvalidConfig, "shared secret must be at least 16 bytes")
 	}
-	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
-		return errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
+	// PeerIdentity authenticates with X25519 pairwise keys and needs no shared
+	// secret. It accepts an empty secret exactly like the TCP and HTTP paths. |
+	// PeerIdentity 使用 X25519 成对密钥认证，不需要共享密钥。与 TCP、HTTP 路径一致，
+	// 它允许空的共享密钥。
+	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && opts.PeerIdentity == nil && !opts.AllowInsecure {
+		return errs.Detail(ErrInvalidConfig, "shared secret, GroupSecrets or PeerIdentity is required unless AllowInsecure is set")
 	}
 	if _, err := resolveFrameMaxAge(opts.FrameMaxAge,
-		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0); err != nil {
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0 || opts.PeerIdentity != nil); err != nil {
 		return err
 	}
 	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
 		return errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
 	}
-	// Validate group secrets on every build, including the stub, so a bad map
-	// fails closed before the platform check. | 在所有构建（含桩）中校验组密钥，
-	// 使错误配置在平台检查前直接失败。
-	if _, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets); err != nil {
+	// Validate identity and group secrets on every build, including the stub, so
+	// a bad key or group map fails closed before the platform check. |
+	// 在所有构建（含桩）中校验身份与组密钥，使错误的密钥或组表在平台检查前直接失败。
+	if _, err := newFrameKeyringIdentity(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets, opts.PeerIdentity); err != nil {
 		return err
 	}
 	return nil

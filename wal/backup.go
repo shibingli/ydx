@@ -3,6 +3,7 @@ package wal
 import (
 	"container/heap"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -247,9 +248,17 @@ func (w *WAL) runBackup(item *backupItem) error {
 		idx = idf
 		defer idx.Close()
 	}
+	var att *os.File
+	if af, err := openMetadataRead(seg.attPath); err == nil {
+		att = af
+		defer att.Close()
+	}
 	bundle := SegmentBundle{Meta: meta, Data: f}
 	if idx != nil {
 		bundle.Index = idx
+	}
+	if att != nil {
+		bundle.Attestation = att
 	}
 	if err := safeBackup(w.backupCtx, w.opts.backup, bundle); err != nil {
 		return errs.WrapDetail(err, ErrBackup, "backup segment %d | 备份分段 %d 失败", seg.seq, seg.seq)
@@ -437,6 +446,15 @@ func (w *WAL) BackupNow(ctx context.Context) error {
 		return errs.Detail(ErrBackup, "no backup set was captured | 未捕获到备份集")
 	}
 	if err := w.waitBackups(ctx, backupSetSeqs(set), set); err != nil {
+		return err
+	}
+	// Authenticate every segment before any target can publish the set. The tag
+	// covers the complete segment bytes, so a forged CRC32 equation can no longer
+	// substitute a payload that keeps the sealed CRC. |
+	// 在任何目标发布集合前认证每个分段。标签覆盖完整分段字节，伪造 CRC32 方程不再能
+	// 替换保持封段 CRC 的负载。
+	if err := w.populateBackupSegmentHMACs(ctx, set); err != nil {
+		w.counters.backupSnapshotErr.Add(1)
 		return err
 	}
 	if err := w.verifyBackupSet(ctx, set); err != nil {
@@ -944,6 +962,15 @@ func (b *dirBackup) Backup(ctx context.Context, bundle SegmentBundle) error {
 			}
 		}
 	}
+	if bundle.Attestation != nil {
+		// .att is not referenced by BACKUP.snap (restore regenerates it), but a
+		// target that keeps it can audit segment provenance. |
+		// .att 不被 BACKUP.snap 引用（恢复会重新生成），但保留它的目标可以审计分段来源。
+		attPath := filepath.Join(b.dir, zeroPad20(bundle.Meta.Seq)+attestSuffix)
+		if err := copyBackupFile(ctx, attPath, bundle.Attestation); err != nil {
+			return errs.WrapDetail(err, ErrBackup, "copy attestation %d | 复制认证文件 %d 失败", bundle.Meta.Seq, bundle.Meta.Seq)
+		}
+	}
 	return nil
 }
 
@@ -1081,6 +1108,119 @@ func segmentFileCRC(ctx context.Context, path string) (uint32, error) {
 		off += n
 	}
 	return crc, nil
+}
+
+// backupSegmentHMAC computes the data-version 3 segment tag over
+// domain || walID || seq || size || complete segment bytes. The domain and the
+// fixed-width identity fields prevent a tag from being reused for another
+// segment or artifact. | backupSegmentHMAC 计算数据版本 3 分段标签，覆盖
+// domain || walID || seq || size || 完整分段字节。域与定宽身份字段防止标签被
+// 重用于其它分段或产物。
+func backupSegmentHMAC(ctx context.Context, f *os.File, meta SegmentMeta, key []byte) ([32]byte, error) {
+	var out [32]byte
+	if len(key) == 0 {
+		return out, errs.Detail(ErrInvalidKey, "backup segment HMAC requires a metadata key | 备份分段 HMAC 需要元数据密钥")
+	}
+	h := hmac.New(sha256.New, key)
+	_, _ = h.Write([]byte(backupSegmentHMACDomain))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(meta.WalID[:])
+	var width [16]byte
+	binary.LittleEndian.PutUint64(width[0:], meta.Seq)
+	binary.LittleEndian.PutUint64(width[8:], meta.Bytes)
+	_, _ = h.Write(width[:])
+	info, err := f.Stat()
+	if err != nil {
+		return out, errs.WrapDetail(err, ErrStorage, "stat backup segment | 检查备份分段失败")
+	}
+	if uint64(info.Size()) != meta.Bytes {
+		return out, errs.Detail(ErrBackup,
+			"backup segment %[1]d is %[2]d bytes, want %[3]d | 备份分段 %[1]d 为 %[2]d 字节，期望 %[3]d",
+			meta.Seq, info.Size(), meta.Bytes)
+	}
+	buf := buffpool.Get(64 << 10)
+	buf = buf[:64<<10]
+	defer buffpool.Put(buf[:0])
+	for off := int64(0); off < info.Size(); {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		n := int64(len(buf))
+		if off+n > info.Size() {
+			n = info.Size() - off
+		}
+		if err := readFullAt(f, buf[:n], off); err != nil {
+			return out, errs.WrapDetail(err, ErrStorage, "read backup segment %d | 读取备份分段 %d 失败", meta.Seq, meta.Seq)
+		}
+		_, _ = h.Write(buf[:n])
+		off += n
+	}
+	copy(out[:], h.Sum(nil))
+	return out, nil
+}
+
+// segmentFileHMAC opens path and computes its v3 segment tag. |
+// segmentFileHMAC 打开 path 并计算其 v3 分段标签。
+func segmentFileHMAC(ctx context.Context, path string, meta SegmentMeta, key []byte) ([32]byte, error) {
+	f, err := openMetadataRead(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer f.Close()
+	return backupSegmentHMAC(ctx, f, meta, key)
+}
+
+// verifyBackupSegmentHMACFile proves a source or target segment matches the
+// tag sealed into BACKUP.snap. A missing tag or tag under no configured key
+// fails closed; candidate keys are tried so a snapshot signed by another key in
+// the ring still restores. | verifyBackupSegmentHMACFile 证明源或目标分段与
+// BACKUP.snap 中封印的标签一致。标签缺失或没有已配置密钥能校验时失败关闭；逐个尝试
+// 候选密钥，使环中其它密钥签名的快照仍可恢复。
+func verifyBackupSegmentHMACFile(ctx context.Context, path string, meta SegmentMeta, mac *metadataMAC) error {
+	if mac == nil || !mac.enabled {
+		return nil
+	}
+	var zero [32]byte
+	if meta.SegmentHMAC == zero {
+		return errs.Detail(ErrAuth,
+			"backup segment %[1]d has no segment HMAC; restore it explicitly with legacy segments allowed | 备份分段 %[1]d 没有分段 HMAC；需显式允许旧分段后恢复", meta.Seq)
+	}
+	for _, key := range mac.candidates {
+		if len(key) == 0 {
+			continue
+		}
+		got, err := segmentFileHMAC(ctx, path, meta, key)
+		if err != nil {
+			return err
+		}
+		if hmac.Equal(got[:], meta.SegmentHMAC[:]) {
+			return nil
+		}
+	}
+	return errs.Detail(ErrAuth,
+		"backup segment %[1]d failed segment HMAC verification | 备份分段 %[1]d 分段 HMAC 校验失败", meta.Seq)
+}
+
+// populateBackupSegmentHMACs attaches a segment tag to every entry of an
+// authenticated set. It runs on the BackupNow caller goroutine after every
+// segment upload completed, before any target can publish the snapshot. |
+// populateBackupSegmentHMACs 为已认证集合的每个条目附加分段标签。它在 BackupNow
+// 调用协程上、全部段上传完成后、任何目标发布快照前运行。
+func (w *WAL) populateBackupSegmentHMACs(ctx context.Context, set *BackupSet) error {
+	if set == nil || len(set.macKey) == 0 {
+		return nil
+	}
+	for i := range set.Segments {
+		m := &set.Segments[i]
+		path := segmentPath(w.dir, m.Seq)
+		tag, err := segmentFileHMAC(ctx, path, *m, set.macKey)
+		if err != nil {
+			return errs.WrapDetail(err, ErrBackup,
+				"compute segment HMAC for %d | 计算分段 %d 的 HMAC 失败", m.Seq, m.Seq)
+		}
+		m.SegmentHMAC = tag
+	}
+	return nil
 }
 
 // copyBackupFile copies src to dst atomically, preferring reflink. | copyBackupFile

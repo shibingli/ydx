@@ -189,6 +189,27 @@ type Config struct {
 	// MaxFrameBytes/MaxBodyBytes；RDMA 分块不受槽位限制），确保已接受的日志项总能被
 	// 复制。MaxBatchBytes 必须至少为 MaxProposalBytes 加一条日志项头。
 	MaxProposalBytes int
+	// MaxLogBytes caps the estimated heap footprint of the in-memory log window,
+	// counting entry payloads, entry headers and segment overhead. Default
+	// 256 MiB; zero selects the default and negative values are rejected. When an
+	// append would exceed the budget the log is left unchanged: a local proposal
+	// fails with ErrBusy (or ErrTooLarge for an entry that can never fit) and an
+	// inbound AppendEntries is rejected so the leader retries. A budget rejection
+	// also requests the existing automatic snapshot, which compacts applied
+	// entries and releases whole segments. Already accepted entries are never
+	// dropped to satisfy the budget. | MaxLogBytes 限制内存日志窗口的估算堆占用，
+	// 计入日志项负载、日志项头与段开销。默认 256 MiB；零值选择默认值，负值被拒绝。
+	// 追加将超限时日志保持不变：本地提案返回 ErrBusy（永远放不下的日志项返回
+	// ErrTooLarge），入站 AppendEntries 被拒绝并由领导者重试。预算拒绝还会请求既有的
+	// 自动快照，压缩已应用日志项并整段释放内存。已接受的日志项绝不会为满足预算而
+	// 被丢弃。
+	MaxLogBytes int64
+	// MaxLogEntries optionally caps the number of entries retained in the
+	// in-memory log window, including the catch-up prefix kept below the snapshot
+	// base. Zero disables the count limit; the byte budget still applies. |
+	// MaxLogEntries 可选地限制内存日志窗口保留的日志项数量，包括快照基点之下保留的
+	// 追赶前缀。零值关闭条数限制；字节预算仍然生效。
+	MaxLogEntries uint64
 	// MaxInflightMsgs caps pipelined AppendEntries messages per follower.
 	// Default 512; values above 1048576 are rejected. A deeper pipeline keeps
 	// small-entry replication busy across heartbeat intervals; the byte cap
@@ -403,6 +424,16 @@ const (
 	// 上限，它也让单条快照消息保持有界，使大于 4 MiB 的镜像总能被投递。分块要求所有
 	// 对端理解 MsgSnapChunk。
 	defaultSnapshotAutoChunkBytes = 4 << 20
+	// defaultMaxLogBytes is the default in-memory log budget. It bounds a
+	// follower that keeps up with a fast writer or a leader pinned by a slow
+	// FSM, while leaving ample room for normal replication windows. |
+	// defaultMaxLogBytes 是默认内存日志预算。它约束追赶快速写入者的跟随者或被慢速
+	// FSM 拖住的领导者，同时为正常复制窗口留出充足空间。
+	defaultMaxLogBytes = 256 << 20
+	// maxLogBytesLimit rejects absurd budgets that cannot be backed by memory and
+	// would overflow the int64 segment accounting. | maxLogBytesLimit 拒绝无法由内存
+	// 支撑且会使 int64 段记账溢出的荒谬预算。
+	maxLogBytesLimit = int64(1) << 40
 )
 
 // defaults fills unset fields. | defaults 填充未设置的字段。
@@ -436,6 +467,9 @@ func (c *Config) defaults() {
 		// largest accepted proposal is always durably replicable. | 在默认批次预算内
 		// 预留一条日志项头的空间，使最大的已接受提案总能被持久复制。
 		c.MaxProposalBytes = (1 << 20) - entryOverhead
+	}
+	if c.MaxLogBytes == 0 {
+		c.MaxLogBytes = defaultMaxLogBytes
 	}
 	if c.MaxInflightMsgs <= 0 {
 		c.MaxInflightMsgs = 512
@@ -570,6 +604,18 @@ func (c *Config) validate() error {
 	if c.MaxProposalBytes > maxEntryBytes {
 		return errs.Detail(ErrInvalidConfig, "MaxProposalBytes %d exceeds wire entry limit %d",
 			c.MaxProposalBytes, maxEntryBytes)
+	}
+	if c.MaxLogBytes < 0 {
+		return errs.Detail(ErrInvalidConfig, "MaxLogBytes %d must not be negative",
+			c.MaxLogBytes)
+	}
+	if c.MaxLogBytes > maxLogBytesLimit {
+		return errs.Detail(ErrInvalidConfig, "MaxLogBytes %d exceeds limit %d",
+			c.MaxLogBytes, maxLogBytesLimit)
+	}
+	if c.MaxLogEntries > maxSafeCounter {
+		return errs.Detail(ErrInvalidConfig, "MaxLogEntries %d exceeds counter bound %d",
+			c.MaxLogEntries, maxCounter)
 	}
 	if c.MaxBatchEntries > 1<<20 {
 		return errs.Detail(ErrInvalidConfig, "MaxBatchEntries %d exceeds safety limit", c.MaxBatchEntries)

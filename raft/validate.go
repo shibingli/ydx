@@ -82,6 +82,14 @@ func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnaps
 	if m.Type != MsgApp && len(m.Entries) > 0 {
 		return false
 	}
+	// Only snapshot delivery may carry a snapshot image. A heartbeat or vote
+	// carrying one would be routed to the small control lane while pinning the
+	// full image, bypassing the data-message receive budget entirely. |
+	// 只有快照投递可以携带快照镜像。心跳或投票携带镜像会被路由到小型控制通道，却钉住
+	// 完整镜像，完全绕过数据消息的接收预算。
+	if m.Snapshot != nil && m.Type != MsgSnap && m.Type != MsgSnapChunk {
+		return false
+	}
 	// Counters exactly at the ceiling are rejected too: accepting maxCounter as
 	// a term exhausts term+1 on every future election, and accepting it as a
 	// log or snapshot index makes the log permanently unable to append. A

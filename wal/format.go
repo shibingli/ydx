@@ -5,10 +5,11 @@ import "github.com/shibingli/ydx/errs"
 // On-disk format version policy. | 磁盘格式版本策略。
 //
 // Every WAL artifact — segment headers, MANIFEST records, META slots, recovery
-// anchors, TAIL slots, .idx sidecars, .bak markers and BACKUP.snap — stores the
-// same FormatVersion. There are no per-artifact version numbers. Writers always
-// emit the highest version this build knows; readers accept FormatVersion and
-// the three previous minor versions and fail closed on anything older or newer.
+// anchors, TAIL slots, .idx sidecars, .att attestations, .bak markers and
+// BACKUP.snap — stores the same FormatVersion. There are no per-artifact version
+// numbers. Writers always emit the highest version this build knows; readers
+// accept FormatVersion and the three previous minor versions and fail closed on
+// anything older or newer.
 //
 // The formatFlagUnified bit distinguishes artifacts written by this unified
 // scheme from pre-unification files. This repository carries no legacy data, so
@@ -17,9 +18,9 @@ import "github.com/shibingli/ydx/errs"
 // v3, BACKUP.snap v8, ...) that cannot be mapped onto one sequence.
 //
 // 所有 WAL 产物——段头、MANIFEST 记录、META 槽、恢复锚点、TAIL 槽、.idx 侧车、
-// .bak 标记与 BACKUP.snap——都存储同一个 FormatVersion，不再有按产物各自编号的
-// 版本。写方总是写本构建已知的最高版本；读方接受当前版本与向前 3 个小版本，更旧或
-// 更新一律失败关闭。
+// .att 分段认证、.bak 标记与 BACKUP.snap——都存储同一个 FormatVersion，不再有按
+// 产物各自编号的版本。写方总是写本构建已知的最高版本；读方接受当前版本与向前 3 个
+// 小版本，更旧或更新一律失败关闭。
 //
 // formatFlagUnified 位用于区分统一方案写出的产物与统一之前的文件。本仓库不携带
 // 历史数据，因此没有该位的文件直接拒绝，而不是猜测解释：统一之前的产物使用分散的
@@ -32,12 +33,21 @@ const (
 	// constant alone. | FormatVersion 是本构建写入的唯一磁盘格式版本。提升它必须
 	// 同时实现 README 中的迁移路径（重写可变元数据、校验本地摘要、逐副本校验后切换）
 	// 与“旧版本可迁移且校验一致”的测试，不得只改常量。
-	// Version 9 adds the authenticated MANIFEST: record flag bit 6 marks a
+	// Version 9 added the authenticated MANIFEST: record flag bit 6 marks a
 	// shard covered by a sibling .mac file, and every v9 record is bound to its
-	// shard index, record index and active key ID by a truncated HMAC-SHA256. |
-	// 版本 9 增加已认证 MANIFEST：记录标志 bit 6 表示该分片旁挂 .mac 文件，每条
-	// v9 记录都由截断 HMAC-SHA256 绑定分片索引、记录索引与活动密钥 ID。
-	FormatVersion uint16 = 9
+	// shard index, record index and active key ID by a truncated HMAC-SHA256.
+	// Version 10 adds full segment-header authentication: every durably sealed
+	// segment carries a sibling .att file whose HMAC-SHA256 binds its identity,
+	// size and payload CRC, and the MANIFEST tag stream becomes chained and
+	// header-sealed so reordering, truncation and cross-shard replay fail closed.
+	// Backup sets also carry a per-segment HMAC so a forged CRC32 equation can no
+	// longer substitute segment bytes. | 版本 9 增加了已认证 MANIFEST：记录标志 bit 6
+	// 表示该分片旁挂 .mac 文件，每条 v9 记录都由截断 HMAC-SHA256 绑定分片索引、
+	// 记录索引与活动密钥 ID。版本 10 增加段头完整认证：每个已持久封印的分段都带有
+	// 旁挂 .att，其 HMAC-SHA256 绑定身份、长度与负载 CRC；MANIFEST 标签流改为链式
+	// 并由头部封印，重排、截断与跨分片重放都会失败关闭。备份集同时携带逐段 HMAC，
+	// 伪造 CRC32 方程不再能替换分段字节。
+	FormatVersion uint16 = 10
 	// FormatCompatibilityWindow is how many previous minor format versions a
 	// reader accepts. | FormatCompatibilityWindow 是读方接受的向前小版本数。
 	FormatCompatibilityWindow = 3
@@ -75,12 +85,19 @@ const (
 // 窗口外以 ErrUnsupported 失败关闭，与容器格式一致。
 const (
 	// BackupDataVersion is the backup data-semantics version written by this
-	// build. Version 2 adds persisted data-version witnesses and enforcement on
-	// top of v1; the field meanings and restore rules are unchanged, so the
-	// v1→v2 conversion is an identity migration. | BackupDataVersion 是本构建写入
-	// 的备份数据语义版本。版本 2 在 v1 之上增加持久的数据版本见证与强制校验；字段
-	// 含义与恢复规则不变，因此 v1→v2 是恒等迁移。
-	BackupDataVersion uint16 = 2
+	// build. Version 2 added persisted data-version witnesses and enforcement on
+	// top of v1. Version 3 adds a mandatory 32-byte HMAC per segment entry,
+	// computed over walID||seq||size||segment bytes; restore verifies it before
+	// publishing a segment when a metadata key is configured. v1→v2 and v2→v3
+	// are identity conversions for field meaning: v2→v3 only adds authentication
+	// material, and a converted v2 set carries no segment HMACs, so an
+	// authenticated restore refuses it unless the caller explicitly allows
+	// legacy segments. | BackupDataVersion 是本构建写入的备份数据语义版本。版本 2
+	// 在 v1 之上增加了持久数据版本见证与强制校验。版本 3 为每个分段条目增加必需的
+	// 32 字节 HMAC，覆盖 walID||seq||size||分段字节；配置元数据密钥时恢复在发布分段前
+	// 校验。v1→v2 与 v2→v3 对字段含义都是恒等转换：v2→v3 只增加认证材料，转换后的
+	// v2 集合没有分段 HMAC，因此已认证恢复默认拒绝，除非调用方显式允许旧分段。
+	BackupDataVersion uint16 = 3
 	// BackupDataCompatibilityWindow is how many previous data versions a reader
 	// accepts. | BackupDataCompatibilityWindow 是读方接受的向前数据版本数。
 	BackupDataCompatibilityWindow = 3

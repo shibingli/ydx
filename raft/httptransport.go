@@ -48,6 +48,14 @@ const (
 	// flags, an eight-byte group ID and CRC. | httpFrameGroupHeaderLen 是版本 2
 	// 帧头大小：magic、版本、标志、八字节组 ID 与 CRC。
 	httpFrameGroupHeaderLen = 18
+	// httpFramePeerHeaderLen is the version 3 header size: magic, version,
+	// flags, sender, destination, key epoch and CRC. |
+	// httpFramePeerHeaderLen 是版本 3 帧头大小：magic、版本、标志、发送方、目的方、
+	// 密钥 epoch 与 CRC。
+	httpFramePeerHeaderLen = 34
+	// httpFramePeerGroupHeaderLen adds the group ID after the epoch. |
+	// httpFramePeerGroupHeaderLen 在 epoch 之后追加组 ID。
+	httpFramePeerGroupHeaderLen = 42
 	// minMessageWireBytes is the smallest encoded message: protocol version,
 	// type, flags and ten one-byte varints. It bounds a claimed batch count
 	// before the message slice is allocated. | minMessageWireBytes 是最小编码消息：
@@ -159,6 +167,13 @@ type HTTPTransportOptions struct {
 	// HKDF(SharedSecret) 或直接拒绝，且 GroupSecrets 隐含版本 2 组绑定线格式。每个
 	// 密钥至少 16 字节，并在构造时复制。
 	GroupSecrets map[GroupID][]byte
+	// PeerIdentity enables per-node X25519 sender authentication (wire version
+	// 3); see TCPTransportOptions.PeerIdentity. Every peer must configure the same
+	// mode and public keys. SharedSecret may be empty when PeerIdentity is set. |
+	// PeerIdentity 启用每节点 X25519 发送方认证（线格式版本 3）；见
+	// TCPTransportOptions.PeerIdentity。每个对端必须配置相同模式与公钥。配置
+	// PeerIdentity 时 SharedSecret 可为空。
+	PeerIdentity *PeerIdentity
 }
 
 // HTTPTransport carries Raft messages as authenticated binary POST bodies. It is
@@ -249,18 +264,18 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 	if len(opts.SharedSecret) > 0 && len(opts.SharedSecret) < 16 {
 		return nil, errs.Detail(ErrInvalidConfig, "shared secret must be at least 16 bytes")
 	}
-	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
-		return nil, errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
+	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && opts.PeerIdentity == nil && !opts.AllowInsecure {
+		return nil, errs.Detail(ErrInvalidConfig, "shared secret, GroupSecrets or PeerIdentity is required unless AllowInsecure is set")
 	}
 	frameAge, err := resolveFrameMaxAge(opts.FrameMaxAge,
-		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0)
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0 || opts.PeerIdentity != nil)
 	if err != nil {
 		return nil, err
 	}
 	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
 	}
-	keys, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets)
+	keys, err := newFrameKeyringIdentity(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets, opts.PeerIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -570,7 +585,7 @@ func (t *HTTPTransport) nextAuth() *frameAuth {
 // 响应拖住 peerLoop。
 func (t *HTTPTransport) post(addr string, frame []byte) {
 	t.keysMu.RLock()
-	key, err := t.keys.keyForFrame(frame)
+	key, err := t.keys.keyForOutboundFrame(frame)
 	signature := ""
 	if err == nil && len(key) > 0 {
 		signature = signFrame(key, frame)
@@ -723,6 +738,10 @@ func (t *HTTPTransport) Handler() http.Handler {
 			http.Error(w, "bad frame", http.StatusBadRequest)
 			return
 		}
+		if err := validateFrameBinding(body, msgs); err != nil {
+			http.Error(w, "bad frame binding", http.StatusUnauthorized)
+			return
+		}
 		if t.frameMaxAge > 0 {
 			if len(msgs) == 0 || !t.replay.accept(msgs[0].From, auth) {
 				http.Error(w, "stale or replayed frame", http.StatusUnauthorized)
@@ -846,7 +865,52 @@ func encodeHTTPFrameBatchesKeys(dst []byte, batches [][]Message, keys *frameKeyr
 		}
 		group = &g
 	}
-	return encodeFrameSegmentsInto(dst, batches, auth, group)
+	binding, err := frameBindingForBatches(batches, keys)
+	if err != nil {
+		return nil, err
+	}
+	return encodeFrameSegmentsBound(dst, batches, auth, group, binding)
+}
+
+// frameBindingForBatches derives the version 3 binding from a destination
+// batch. Every message in the frame must share one sender and one destination;
+// otherwise a frame could carry messages whose authenticated sender header
+// disagrees with their own From field. | frameBindingForBatches 从目的批次推导
+// 版本 3 绑定。帧内每条消息必须共享同一发送方与目的方；否则帧可携带与已认证发送方
+// 帧头不一致的 From 字段。
+func frameBindingForBatches(batches [][]Message, keys *frameKeyring) (*frameBinding, error) {
+	if !keys.peerBound() {
+		return nil, nil
+	}
+	var sender, dest NodeID
+	first := true
+	for _, batch := range batches {
+		for i := range batch {
+			m := &batch[i]
+			if first {
+				sender, dest, first = m.From, m.To, false
+				continue
+			}
+			if m.From != sender || m.To != dest {
+				return nil, errs.Detail(ErrInvalidConfig,
+					"peer-bound frame mixes senders or destinations | 对等绑定帧混合了发送方或目的方")
+			}
+		}
+	}
+	if first || sender == 0 || dest == 0 {
+		return nil, errs.Detail(ErrInvalidConfig, "peer-bound frame requires a sender and destination")
+	}
+	if sender != keys.identity.local {
+		// A transport may only sign frames whose authenticated sender is its own
+		// identity. Without this check a misconfigured From produces frames every
+		// peer rejects at HMAC verification, which is hard to diagnose. |
+		// 传输只能为已认证发送方等于自身身份的帧签名。缺少该检查时，误配的 From 会
+		// 产生对端 HMAC 必然拒绝的帧，难以诊断。
+		return nil, errs.Detail(ErrInvalidConfig,
+			"outbound frame sender %d is not local identity %d | 出站帧发送方 %d 不是本地身份 %d",
+			uint64(sender), uint64(keys.identity.local), uint64(sender), uint64(keys.identity.local))
+	}
+	return &frameBinding{sender: sender, dest: dest, epoch: keys.identity.epoch}, nil
 }
 
 // encodeFrameInto appends one frame. A nil group writes the legacy version 1
@@ -865,6 +929,15 @@ func encodeFrameInto(dst []byte, msgs []Message, auth *frameAuth, group *GroupID
 // 帧。写入前精确计算整帧长度，因此每帧最多分配一次，每条消息直接编码进帧内；不再
 // 存在逐消息的 MarshalMessage 缓冲。
 func encodeFrameSegmentsInto(dst []byte, segments [][]Message, auth *frameAuth, group *GroupID) ([]byte, error) {
+	return encodeFrameSegmentsBound(dst, segments, auth, group, nil)
+}
+
+// encodeFrameSegmentsBound appends one frame with an optional sender-bound
+// version 3 header. A non-nil binding writes sender, destination and epoch into
+// the authenticated header and selects the version 3 layout. |
+// encodeFrameSegmentsBound 追加一个帧，可选发送方绑定的版本 3 帧头。binding 非空时
+// 把发送方、目的方与 epoch 写入被认证帧头并选择版本 3 布局。
+func encodeFrameSegmentsBound(dst []byte, segments [][]Message, auth *frameAuth, group *GroupID, binding *frameBinding) ([]byte, error) {
 	count := 0
 	payload := 0
 	if auth != nil {
@@ -888,6 +961,14 @@ func encodeFrameSegmentsInto(dst []byte, segments [][]Message, auth *frameAuth, 
 	if group != nil {
 		headerLen = httpFrameGroupHeaderLen
 	}
+	var groupOff int
+	if binding != nil {
+		if group != nil {
+			headerLen = httpFramePeerGroupHeaderLen
+		} else {
+			headerLen = httpFramePeerHeaderLen
+		}
+	}
 	total := headerLen + payload
 	if cap(dst)-len(dst) < total {
 		grown := make([]byte, len(dst), len(dst)+total)
@@ -895,7 +976,7 @@ func encodeFrameSegmentsInto(dst []byte, segments [][]Message, auth *frameAuth, 
 		dst = grown
 	}
 	start := len(dst)
-	var header [httpFrameGroupHeaderLen]byte
+	var header [httpFramePeerGroupHeaderLen]byte
 	dst = append(dst, header[:headerLen]...)
 	payloadStart := len(dst)
 	flags := byte(0)
@@ -905,9 +986,22 @@ func encodeFrameSegmentsInto(dst []byte, segments [][]Message, auth *frameAuth, 
 		dst = binary.LittleEndian.AppendUint64(dst, auth.counter)
 		dst = binary.LittleEndian.AppendUint64(dst, auth.incarnation)
 	}
+	if binding != nil {
+		flags |= httpFlagPeerKey
+		if binding.sender == 0 || binding.dest == 0 {
+			return nil, errs.Detail(ErrInvalidConfig, "peer-bound frame needs sender and destination")
+		}
+		binary.LittleEndian.PutUint64(dst[start+6:start+14], uint64(binding.sender))
+		binary.LittleEndian.PutUint64(dst[start+14:start+22], uint64(binding.dest))
+		binary.LittleEndian.PutUint64(dst[start+22:start+30], binding.epoch)
+	}
 	if group != nil {
 		flags |= httpFlagGroupKey
-		binary.LittleEndian.PutUint64(dst[start+6:start+14], uint64(*group))
+		groupOff = start + 6
+		if binding != nil {
+			groupOff = start + 30
+		}
+		binary.LittleEndian.PutUint64(dst[groupOff:groupOff+8], uint64(*group))
 	}
 	dst = binary.AppendUvarint(dst, uint64(count))
 	for _, segment := range segments {
@@ -923,13 +1017,26 @@ func encodeFrameSegmentsInto(dst []byte, segments [][]Message, auth *frameAuth, 
 	}
 	copy(dst[start:start+4], httpFrameMagic)
 	dst[start+5] = flags
-	if group != nil {
+	switch {
+	case binding != nil && group != nil:
+		checksum := crc32.New(castagnoli)
+		_, _ = checksum.Write(dst[start+6 : start+38])
+		_, _ = checksum.Write(dst[payloadStart:])
+		binary.LittleEndian.PutUint32(dst[start+38:start+42], checksum.Sum32())
+		dst[start+4] = httpFrameVersionPeerKey
+	case binding != nil:
+		checksum := crc32.New(castagnoli)
+		_, _ = checksum.Write(dst[start+6 : start+30])
+		_, _ = checksum.Write(dst[payloadStart:])
+		binary.LittleEndian.PutUint32(dst[start+30:start+34], checksum.Sum32())
+		dst[start+4] = httpFrameVersionPeerKey
+	case group != nil:
 		checksum := crc32.New(castagnoli)
 		_, _ = checksum.Write(dst[start+6 : start+14])
 		_, _ = checksum.Write(dst[payloadStart:])
 		binary.LittleEndian.PutUint32(dst[start+14:start+18], checksum.Sum32())
 		dst[start+4] = httpFrameVersionGroupKey
-	} else {
+	default:
 		crc := crc32.Checksum(dst[payloadStart:], castagnoli)
 		binary.LittleEndian.PutUint32(dst[start+6:start+10], crc)
 		dst[start+4] = httpFrameVersion
@@ -943,7 +1050,19 @@ type frameMeta struct {
 	version   byte
 	flags     byte
 	group     GroupID
+	sender    NodeID
+	dest      NodeID
+	epoch     uint64
 	headerLen int
+}
+
+// frameBinding carries the authenticated sender, destination and key epoch for
+// a version 3 frame. | frameBinding 保存版本 3 帧中被认证的发送方、目的方与
+// 密钥 epoch。
+type frameBinding struct {
+	sender NodeID
+	dest   NodeID
+	epoch  uint64
 }
 
 // parseFrameMeta validates the magic, version and flags and returns the header
@@ -984,6 +1103,37 @@ func parseFrameMeta(frame []byte) (frameMeta, error) {
 			group:     GroupID(binary.LittleEndian.Uint64(frame[6:14])),
 			headerLen: httpFrameGroupHeaderLen,
 		}, nil
+	case httpFrameVersionPeerKey:
+		if flags&^(httpFlagHMAC|flagFrameAuth|httpFlagGroupKey|httpFlagPeerKey) != 0 {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "http frame flags %d", flags)
+		}
+		if flags&httpFlagPeerKey == 0 {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "http frame missing peer flag")
+		}
+		// Validate the full header length before reading any bound field. |
+		// 读取任何绑定字段前先校验完整帧头长度。
+		required := httpFramePeerHeaderLen
+		if flags&httpFlagGroupKey != 0 {
+			required = httpFramePeerGroupHeaderLen
+		}
+		if len(frame) < required {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "short http frame header")
+		}
+		meta := frameMeta{
+			version:   version,
+			flags:     flags,
+			sender:    NodeID(binary.LittleEndian.Uint64(frame[6:14])),
+			dest:      NodeID(binary.LittleEndian.Uint64(frame[14:22])),
+			epoch:     binary.LittleEndian.Uint64(frame[22:30]),
+			headerLen: required,
+		}
+		if flags&httpFlagGroupKey != 0 {
+			meta.group = GroupID(binary.LittleEndian.Uint64(frame[30:38]))
+		}
+		if meta.sender == 0 || meta.dest == 0 {
+			return frameMeta{}, errs.Detail(ErrCorrupt, "invalid peer-bound http frame")
+		}
+		return meta, nil
 	default:
 		return frameMeta{}, errs.Detail(ErrUnsupported, "http frame version %d | http 帧版本 %d", version, version)
 	}
@@ -1009,6 +1159,20 @@ func framePayload(meta frameMeta, frame []byte) ([]byte, error) {
 		if checksum.Sum32() != want {
 			return nil, errs.Detail(ErrCorrupt, "http frame CRC mismatch")
 		}
+	case httpFrameVersionPeerKey:
+		checksum := crc32.New(castagnoli)
+		crcOff := 30
+		boundEnd := 30
+		if meta.flags&httpFlagGroupKey != 0 {
+			crcOff = 38
+			boundEnd = 38
+		}
+		want := binary.LittleEndian.Uint32(frame[crcOff : crcOff+4])
+		_, _ = checksum.Write(frame[6:boundEnd])
+		_, _ = checksum.Write(frame[meta.headerLen:])
+		if checksum.Sum32() != want {
+			return nil, errs.Detail(ErrCorrupt, "http frame CRC mismatch")
+		}
 	default:
 		return nil, errs.Detail(ErrCorrupt, "http frame version %d", meta.version)
 	}
@@ -1029,6 +1193,30 @@ func decodeHTTPFrameAuth(frame []byte) ([]Message, *frameAuth, error) {
 	return msgs, auth, err
 }
 
+// validateFrameBinding ensures every decoded message matches the authenticated
+// version 3 sender and destination. Without this check the header could name one
+// sender while the embedded Raft messages claim another. |
+// validateFrameBinding 保证每条已解码消息与版本 3 被认证的发送方和目的方一致。
+// 缺少该检查时，帧头可声称一个发送方，而内嵌 Raft 消息声称另一个。
+func validateFrameBinding(frame []byte, msgs []Message) error {
+	meta, err := parseFrameMeta(frame)
+	if err != nil {
+		return err
+	}
+	if meta.version != httpFrameVersionPeerKey {
+		return nil
+	}
+	for i := range msgs {
+		if msgs[i].From != meta.sender || msgs[i].To != meta.dest {
+			return errs.Detail(ErrCorrupt,
+				"message sender/destination %d/%d does not match authenticated frame %d/%d | 消息发送方/目的方 %d/%d 与已认证帧 %d/%d 不一致",
+				uint64(msgs[i].From), uint64(msgs[i].To), uint64(meta.sender), uint64(meta.dest),
+				uint64(msgs[i].From), uint64(msgs[i].To), uint64(meta.sender), uint64(meta.dest))
+		}
+	}
+	return nil
+}
+
 // decodeFrameAuthMode validates one frame and returns its optional freshness
 // metadata and authenticated group. requireGroup selects the accepted wire
 // version: true accepts only version 2 with a group binding, false only the
@@ -1044,13 +1232,18 @@ func decodeFrameAuthMode(frame []byte, requireGroup bool) ([]Message, *frameAuth
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	if requireGroup {
+	switch {
+	case meta.version == httpFrameVersionPeerKey:
+		// Version 3 is authenticated by the keyring's pairwise key before this
+		// decoder runs; the group flag is part of the bound header. |
+		// 版本 3 在本解码器运行前由密钥环的成对密钥认证；组标志属于被绑定帧头。
+	case requireGroup:
 		if meta.version != httpFrameVersionGroupKey {
 			return nil, nil, 0, errs.Detail(ErrCorrupt,
 				"per-group keys require frame version %d, got %d",
 				httpFrameVersionGroupKey, meta.version)
 		}
-	} else if meta.version != httpFrameVersion {
+	case meta.version != httpFrameVersion:
 		return nil, nil, 0, errs.Detail(ErrCorrupt,
 			"frame version %d requires DerivePerGroupKeys", meta.version)
 	}

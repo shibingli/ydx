@@ -48,12 +48,19 @@ func readManifestMACForTest(t *testing.T, dir string, index int) (manifestMACHea
 	if len(raw) < manifestMACHeaderSize {
 		t.Fatalf(".mac %d is %d bytes", index, len(raw))
 	}
-	h, err := decodeManifestMACHeader(raw[:manifestMACHeaderSize])
+	headerSize := manifestMACHeaderSize
+	if _, chained := manifestMACFileVersion(raw); chained {
+		headerSize = manifestMACV10HeaderSize
+	}
+	if len(raw) < headerSize {
+		t.Fatalf(".mac %d is %d bytes, need header %d", index, len(raw), headerSize)
+	}
+	h, err := decodeManifestMACHeader(raw[:headerSize])
 	if err != nil {
 		t.Fatalf("decode .mac header %d: %v", index, err)
 	}
 	var tags [][]byte
-	for off := int(manifestMACHeaderSize); off+manifestMACSize <= len(raw); off += manifestMACSize {
+	for off := headerSize; off+manifestMACSize <= len(raw); off += manifestMACSize {
 		tags = append(tags, append([]byte(nil), raw[off:off+manifestMACSize]...))
 	}
 	return h, tags
@@ -64,6 +71,17 @@ func fixManifestRecordCRCForTest(rec []byte) {
 }
 
 func fixManifestMACHeaderCRCForTest(raw []byte) {
+	// v10 headers hold two alternating slots; repair both so a mutation cannot
+	// survive in the slot the reader falls back to. | v10 头部包含两个交替槽；
+	// 两个都修复，避免改动在读取方回退的槽中存活。
+	for base := 0; base+manifestMACV10SlotSize <= len(raw); base += manifestMACV10SlotSize {
+		slot := raw[base : base+manifestMACV10SlotSize]
+		binary.LittleEndian.PutUint32(slot[manifestMACCRCOffset:], checksum(slot[:manifestMACCRCOffset]))
+		binary.LittleEndian.PutUint32(slot[manifestMACV10CRCOffset:], checksum(slot[:manifestMACV10CRCOffset]))
+		if len(raw) == manifestMACHeaderSize {
+			break
+		}
+	}
 	binary.LittleEndian.PutUint32(raw[manifestMACCRCOffset:], checksum(raw[:manifestMACCRCOffset]))
 }
 
@@ -236,7 +254,7 @@ func TestManifestMACTamperFailsClosed(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				data[manifestMACHeaderSize] ^= 0x01
+				data[manifestMACV10HeaderSize] ^= 0x01
 				if err := os.WriteFile(path, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -251,7 +269,9 @@ func TestManifestMACTamperFailsClosed(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				binary.LittleEndian.PutUint32(data[manifestMACOffShardIndex:], 1)
+				for base := 0; base+manifestMACV10SlotSize <= len(data); base += manifestMACV10SlotSize {
+					binary.LittleEndian.PutUint32(data[base+manifestMACOffShardIndex:], 1)
+				}
 				fixManifestMACHeaderCRCForTest(data)
 				if err := os.WriteFile(path, data, 0o600); err != nil {
 					t.Fatal(err)
@@ -267,7 +287,9 @@ func TestManifestMACTamperFailsClosed(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				binary.LittleEndian.PutUint32(data[manifestMACOffActiveKeyID:], 999)
+				for base := 0; base+manifestMACV10SlotSize <= len(data); base += manifestMACV10SlotSize {
+					binary.LittleEndian.PutUint32(data[base+manifestMACOffActiveKeyID:], 999)
+				}
 				fixManifestMACHeaderCRCForTest(data)
 				if err := os.WriteFile(path, data, 0o600); err != nil {
 					t.Fatal(err)
@@ -276,6 +298,10 @@ func TestManifestMACTamperFailsClosed(t *testing.T) {
 			wantErr: ErrAuth,
 		},
 		{
+			// Tags past the header-sealed count belong to an interrupted append.
+			// A writable open discards them; they never authenticate a record. |
+			// 超出头部封印计数的标签属于中断的追加。可写打开会丢弃它们；它们从未
+			// 认证任何记录。
 			name: "extra tag",
 			mutate: func(t *testing.T, dir string) {
 				path := filepath.Join(dir, manifestDirName, manifestMACName(0))
@@ -288,16 +314,14 @@ func TestManifestMACTamperFailsClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wantErr: ErrAuth,
+			wantErr: nil,
 		},
 		{
-			// A shorter tag stream is indistinguishable from the crash window
-			// between the shard fsync and the .mac fsync. It makes the manifest
-			// unauthenticated (directory scan + regeneration) instead of failing
-			// Open; extra tags and changed tags remain fatal. |
-			// 较短标签流与分片 fsync/.mac fsync 之间的崩溃窗口无法区分。它只让
-			// MANIFEST 未认证（目录扫描并重新生成），而不是让 Open 失败；多余或改动
-			// 的标签仍然致命。
+			// Version 10 appends tags before the header count advances, so a
+			// shorter tag stream cannot be a crash window: it is a truncated or
+			// forged authentication stream and fails closed. |
+			// 版本 10 在头部计数推进前追加标签，因此更短的标签流不可能是崩溃窗口：
+			// 它是被截断或伪造的认证流，失败关闭。
 			name: "missing tag",
 			mutate: func(t *testing.T, dir string) {
 				path := filepath.Join(dir, manifestDirName, manifestMACName(0))
@@ -309,7 +333,7 @@ func TestManifestMACTamperFailsClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 			},
-			wantErr: nil,
+			wantErr: ErrAuth,
 		},
 		{
 			name: "header crc",
@@ -319,7 +343,9 @@ func TestManifestMACTamperFailsClosed(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				data[manifestMACHeaderSize-1] ^= 0x01
+				for base := 0; base+manifestMACV10SlotSize <= len(data); base += manifestMACV10SlotSize {
+					data[base+manifestMACHeaderSize-1] ^= 0x01
+				}
 				if err := os.WriteFile(path, data, 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -563,14 +589,14 @@ func TestManifestFormatV9MigrationWithMAC(t *testing.T) {
 	man.closeHandle()
 }
 
-// TestManifestFormatWindowV9 pins the version, window and boundary behavior. |
-// TestManifestFormatWindowV9 固定版本、窗口与边界行为。
-func TestManifestFormatWindowV9(t *testing.T) {
-	if FormatVersion != 9 {
-		t.Fatalf("FormatVersion = %d, want 9", FormatVersion)
+// TestManifestFormatWindowV10 pins the version, window and boundary behavior. |
+// TestManifestFormatWindowV10 固定版本、窗口与边界行为。
+func TestManifestFormatWindowV10(t *testing.T) {
+	if FormatVersion != 10 {
+		t.Fatalf("FormatVersion = %d, want 10", FormatVersion)
 	}
-	if MinCompatibleFormatVersion != 6 {
-		t.Fatalf("MinCompatibleFormatVersion = %d, want 6", MinCompatibleFormatVersion)
+	if MinCompatibleFormatVersion != 7 {
+		t.Fatalf("MinCompatibleFormatVersion = %d, want 7", MinCompatibleFormatVersion)
 	}
 	if FormatCompatibilityWindow != 3 {
 		t.Fatalf("FormatCompatibilityWindow = %d, want 3", FormatCompatibilityWindow)
@@ -590,19 +616,19 @@ func TestManifestFormatWindowV9(t *testing.T) {
 		return err
 	}
 	if err := decodeWith(func(raw []byte) {
-		binary.LittleEndian.PutUint16(raw[mfOffVersion:], 6)
+		binary.LittleEndian.PutUint16(raw[mfOffVersion:], 7)
 	}); err != nil {
-		t.Fatalf("v6 record rejected: %v", err)
+		t.Fatalf("v7 record rejected: %v", err)
 	}
 	if err := decodeWith(func(raw []byte) {
-		binary.LittleEndian.PutUint16(raw[mfOffVersion:], 5)
+		binary.LittleEndian.PutUint16(raw[mfOffVersion:], 6)
 	}); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("v5 record err = %v, want ErrUnsupported", err)
+		t.Fatalf("v6 record err = %v, want ErrUnsupported", err)
 	}
 	if err := decodeWith(func(raw []byte) {
-		binary.LittleEndian.PutUint16(raw[mfOffVersion:], 10)
+		binary.LittleEndian.PutUint16(raw[mfOffVersion:], 11)
 	}); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("v10 record err = %v, want ErrUnsupported", err)
+		t.Fatalf("v11 record err = %v, want ErrUnsupported", err)
 	}
 	if err := decodeWith(func(raw []byte) {
 		raw[mfOffFlags] |= 1 << 5
@@ -630,11 +656,13 @@ func TestManifestMACUnknownHeaderFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h, err := decodeManifestMACHeader(data[:manifestMACHeaderSize])
+	h, err := decodeManifestMACHeader(data[:manifestMACV10HeaderSize])
 	if err != nil {
 		t.Fatal(err)
 	}
-	binary.LittleEndian.PutUint16(data[manifestMACOffFlags:], h.flags|1<<1)
+	for base := 0; base+manifestMACV10SlotSize <= len(data); base += manifestMACV10SlotSize {
+		binary.LittleEndian.PutUint16(data[base+manifestMACOffFlags:], h.flags|1<<1)
+	}
 	fixManifestMACHeaderCRCForTest(data)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
@@ -701,19 +729,20 @@ func TestBackupCaptureUnderAuthenticatedManifest(t *testing.T) {
 	}
 }
 
-// TestManifestMACTruncatedTagsFallBack verifies a shorter tag stream, which is
-// the crash window between the shard fsync and the .mac fsync, makes the
-// manifest unauthenticated instead of failing Open; a writable open can still
-// serve from the directory scan. | TestManifestMACTruncatedTagsFallBack 验证较短
-// 标签流（分片 fsync 与 .mac fsync 之间的崩溃窗口）只让 MANIFEST 未认证，而不是让
-// Open 失败；可写打开仍可回退目录扫描服务。
-func TestManifestMACTruncatedTagsFallBack(t *testing.T) {
+// TestManifestMACTruncatedTagsFailClosed verifies a shorter tag stream is a
+// truncated authentication stream, not the crash window: version 10 appends
+// tags before the header count advances, so a missing tail tag can only be
+// tampering or damage and must fail closed. |
+// TestManifestMACTruncatedTagsFailClosed 验证较短标签流是被截断的认证流而不是
+// 崩溃窗口：版本 10 在头部计数推进前追加标签，因此缺失尾部标签只能是篡改或损坏，
+// 必须失败关闭。
+func TestManifestMACTruncatedTagsFailClosed(t *testing.T) {
 	dir := t.TempDir()
 	key := metadataTestKey(0xC5)
 	opts := []Option{
 		WithSegmentMaxBytes(240), WithCheckpointBytes(1 << 20), WithMetadataKey(key),
 	}
-	first, _ := writeManifestFixture(t, dir, opts...)
+	writeManifestFixture(t, dir, opts...)
 	_, macs := manifestMACNames(t, dir)
 	truncated := false
 	for _, name := range macs {
@@ -722,7 +751,7 @@ func TestManifestMACTruncatedTagsFallBack(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Size() < int64(manifestMACHeaderSize)+2*manifestMACSize {
+		if info.Size() < int64(manifestMACV10HeaderSize)+2*manifestMACSize {
 			continue
 		}
 		if err := os.Truncate(path, info.Size()-manifestMACSize); err != nil {
@@ -734,15 +763,8 @@ func TestManifestMACTruncatedTagsFallBack(t *testing.T) {
 	if !truncated {
 		t.Fatal("no .mac with at least two tags")
 	}
-	w, err := Open(dir, opts...)
-	if err != nil {
-		t.Fatalf("Open with a truncated tag stream: %v", err)
-	}
-	if _, err := w.Read(first); err != nil {
-		t.Fatalf("read after truncated tag stream: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
+	if _, err := Open(dir, opts...); !errors.Is(err, ErrAuth) {
+		t.Fatalf("Open with a truncated tag stream err = %v, want ErrAuth", err)
 	}
 }
 

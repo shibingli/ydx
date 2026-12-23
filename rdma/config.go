@@ -57,9 +57,12 @@ type Config struct {
 	// GIDIndex selects a GID table entry. AutoGIDIndex picks automatically. |
 	// GIDIndex 选择 GID 表项；AutoGIDIndex 表示自动选择。
 	GIDIndex int
-	// MTU is the path MTU: 256, 512, 1024, 2048 or 4096. Zero uses the port's
-	// active MTU. | MTU 是路径 MTU：256、512、1024、2048 或 4096；零使用端口
-	// 当前活动 MTU。
+	// MTU is the verbs path MTU: 256, 512, 1024, 2048 or 4096. Zero uses the
+	// port's active MTU queried through ibv_query_port. This is not the
+	// Ethernet netdev MTU; a jumbo netdev MTU of 9000 is the L2 frame limit and
+	// is not accepted here. | MTU 是 verbs 路径 MTU：256、512、1024、2048 或
+	// 4096；零使用 ibv_query_port 查询到的端口活动 MTU。它不是以太网 netdev MTU；
+	// netdev MTU 9000 是二层帧上限，此处不接受。
 	MTU int
 	// MaxInline is the maximum inline payload in bytes. Zero uses the device
 	// maximum. | MaxInline 是最大内联负载字节数；零使用设备上限。

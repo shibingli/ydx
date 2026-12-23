@@ -52,17 +52,29 @@ type ringResources struct {
 	mr  *MR
 }
 
-func newRingResources(memory int) (*ringResources, error) {
-	dev, err := Open(DefaultConfig())
+// newRingResources opens the device selected by the caller's Config so the
+// Ring binds to the requested Device, Port, GID and MTU instead of silently
+// falling back to the default device. The queue and completion depths follow
+// cfg.Slots: the receiver posts one receive request per slot, so a fixed small
+// depth would reject the default 64-slot ring at setup. | newRingResources 使用
+// 调用方 Config 打开设备，使 Ring 绑定到请求的 Device、Port、GID 与 MTU，而不是
+// 静默回退到默认设备。队列与完成深度按 cfg.Slots 设置：接收端为每个槽位提交一个
+// 接收请求，固定的小深度会让默认 64 槽 Ring 在建立时即被拒绝。
+func newRingResources(cfg RingConfig, memory int) (*ringResources, error) {
+	dev, err := Open(cfg.Config)
 	if err != nil {
 		return nil, err
 	}
-	cq, err := dev.NewCQ(64)
+	recvSlots := cfg.Slots
+	if recvSlots < 16 {
+		recvSlots = 16
+	}
+	cq, err := dev.NewCQ(recvSlots + 16)
 	if err != nil {
 		_ = dev.Close()
 		return nil, err
 	}
-	qp, err := dev.NewQP(QPConfig{Type: QPTypeRC, SendCQ: cq, RecvCQ: cq, MaxSendWR: 16, MaxRecvWR: 16, MaxSendSGE: 1, MaxRecvSGE: 1, Access: AccessLocalWrite | AccessRemoteWrite})
+	qp, err := dev.NewQP(QPConfig{Type: QPTypeRC, SendCQ: cq, RecvCQ: cq, MaxSendWR: 16, MaxRecvWR: recvSlots, MaxSendSGE: 1, MaxRecvSGE: 1, Access: AccessLocalWrite | AccessRemoteWrite})
 	if err != nil {
 		_ = cq.Close()
 		_ = dev.Close()
@@ -107,7 +119,7 @@ func ListenRing(addr string, cfg RingConfig) (*RingListener, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := newRingResources(memory)
+	res, err := newRingResources(cfg, memory)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +184,7 @@ func DialRing(addr string, cfg RingConfig) (*Ring, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := newRingResources(memory)
+	res, err := newRingResources(cfg, memory)
 	if err != nil {
 		return nil, err
 	}
@@ -193,6 +205,12 @@ func newRing(cfg RingConfig, conn net.Conn, role string, res *ringResources) (*R
 	dev, cq, qp, mr := res.dev, res.cq, res.qp, res.mr
 	psn := uint32(123456)
 	localInfo := qp.LocalInfo(psn)
+	if localInfo.MTU == 0 {
+		// The device reports no active MTU; fall back to the caller's path MTU
+		// before the historical 1024 default. | 设备未报告活动 MTU；先回退到调用方
+		// 路径 MTU，再回退到历史的 1024。
+		localInfo.MTU = cfg.Config.MTU
+	}
 	if localInfo.MTU == 0 {
 		localInfo.MTU = 1024
 	}

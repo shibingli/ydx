@@ -27,7 +27,7 @@ func TestWholeFileSnapshotLoadMovesOffEventLoop(t *testing.T) {
 	}
 	snap.Data = nil
 	recorder := &chunkRecordingTransport{}
-	n := newAsyncSnapshotNode(store, recorder, snap)
+	n := newAsyncSnapshotNode(t, store, recorder, snap)
 	n.wg.Add(1)
 	go n.snapshotLoaderLoop()
 	defer func() {
@@ -71,7 +71,7 @@ func TestSnapshotLoadErrorSurfacesThroughStatus(t *testing.T) {
 		file:     os.TempDir() + string(os.PathSeparator) + "raft-missing-snapshot.snap",
 		dataSize: 16, dataOffset: 106}
 	recorder := &chunkRecordingTransport{}
-	n := newAsyncSnapshotNode(store, recorder, missing)
+	n := newAsyncSnapshotNode(t, store, recorder, missing)
 	n.wg.Add(1)
 	go n.snapshotLoaderLoop()
 	defer func() {
@@ -113,7 +113,7 @@ func TestStaleSnapshotLoadIsDiscarded(t *testing.T) {
 	}
 	newSnap.Data = nil
 	recorder := &chunkRecordingTransport{}
-	n := newAsyncSnapshotNode(store, recorder, oldSnap)
+	n := newAsyncSnapshotNode(t, store, recorder, oldSnap)
 	n.wg.Add(1)
 	go n.snapshotLoaderLoop()
 	defer func() {
@@ -136,7 +136,12 @@ func TestStaleSnapshotLoadIsDiscarded(t *testing.T) {
 
 // newAsyncSnapshotNode builds a minimal leader for the snapshot loader tests. |
 // newAsyncSnapshotNode 为快照加载测试构建最小领导者。
-func newAsyncSnapshotNode(store *FileStorage, transport Transport, snap *Snapshot) *Node {
+func newAsyncSnapshotNode(t *testing.T, store *FileStorage, transport Transport, snap *Snapshot) *Node {
+	t.Helper()
+	log, err := newLog(nil, entriesRange(1, 10, 1))
+	if err != nil {
+		t.Fatalf("build test log: %v", err)
+	}
 	n := &Node{
 		id: 1, state: StateLeader, term: 3, storage: store,
 		metrics: newMetrics(), latestSnapshot: snap,
@@ -147,7 +152,7 @@ func newAsyncSnapshotNode(store *FileStorage, transport Transport, snap *Snapsho
 		transport:           transport,
 		immediateTransport:  true,
 		stopCh:              make(chan struct{}),
-		log:                 &raftLog{firstIndex: 1, lastIndex: 10, entries: entriesRange(1, 10, 1)},
+		log:                 log,
 		maxBatchEntries:     64,
 		maxInflightMsgs:     64,
 		maxInflightBytes:    1 << 20,

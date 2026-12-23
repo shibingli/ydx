@@ -60,35 +60,70 @@ const (
 
 // Authenticated MANIFEST layout. Each v9 shard NNNNNNNN.mf is covered by a
 // sibling NNNNNNNN.mac file: a 24-byte header followed by one 24-byte truncated
-// HMAC-SHA256 tag per record. The sidecar leaves the 120-byte record stride and
-// every published field offset unchanged. Tags bind the shard index, record
-// index, active key ID and record bytes, so a record cannot be reordered or
-// moved to another shard undetected. |
+// HMAC-SHA256 tag per record. Version 10 keeps that record stride and every
+// published field offset, but grows the .mac header to 128 bytes and chains the
+// tags: every tag input contains the previous tag, the walID, the shard index,
+// the record index and the active key ID, and the header carries a rootTag
+// (first tag), recordCount and a sealTag = HMAC(walID||shard||count||keyID||
+// rootTag||lastTag). Reordering, truncation, cross-shard replay and cross-WAL
+// replay therefore fail closed. The first 24 bytes stay byte-compatible with a
+// v9 header so a v9 reader can still report the version instead of misreading
+// the record stream. |
 // 已认证 MANIFEST 布局。每个 v9 分片 NNNNNNNN.mf 由旁挂的 NNNNNNNN.mac 覆盖：
-// 24 字节头部，其后每条记录一个 24 字节截断 HMAC-SHA256 标签。旁挂文件保持
-// 120 字节记录步长与全部已发布字段偏移不变。标签绑定分片索引、记录索引、活动
-// 密钥 ID 与记录字节，因此记录重排或跨分片搬移都会被检测。
+// 24 字节头部，其后每条记录一个 24 字节截断 HMAC-SHA256 标签。版本 10 保持记录
+// 步长与全部已发布字段偏移不变，但把 .mac 头部扩展到 128 字节并链式化标签：每条
+// 标签输入包含前一条标签、walID、分片索引、记录索引与活动密钥 ID，头部携带
+// rootTag（首标签）、recordCount 与 sealTag = HMAC(walID||shard||count||keyID||
+// rootTag||lastTag)。因此重排、截断、跨分片重放与跨 WAL 重放都会失败关闭。前
+// 24 字节与 v9 头部字节兼容，使 v9 读取方仍能报告版本而不是误读记录流。
 const (
 	manifestMACMagic      = "YDXMFM01"
 	manifestMACHeaderSize = 24
 	manifestMACCRCOffset  = 20
 	manifestMACSize       = metadataMACSize
+	// manifestMACV10HeaderSize is the extended header written at v10. It holds
+	// two 128-byte slots so an in-place header update that is torn by a crash
+	// leaves the previous slot valid, exactly like META and the recovery anchor. |
+	// manifestMACV10HeaderSize 是 v10 写出的扩展头长度。它包含两个 128 字节槽，
+	// 使崩溃撕裂的原位头部更新保留上一槽有效，与 META 和恢复锚点一致。
+	manifestMACV10HeaderSize = 256
+	// manifestMACV10SlotSize is one alternating header slot. |
+	// manifestMACV10SlotSize 是一个交替头部槽的长度。
+	manifestMACV10SlotSize = 128
+	// manifestMACV10CRCOffset is the slot CRC that covers the legacy prefix and
+	// the extended fields. | manifestMACV10CRCOffset 是覆盖旧前缀与扩展字段的槽 CRC。
+	manifestMACV10CRCOffset = 124
 	// manifestMACFlag is the header bit claiming a valid authentication tag
 	// stream. | manifestMACFlag 是头部声明有效标签流的标志位。
 	manifestMACFlag = uint16(1 << 0)
-	// manifestMACDomain separates MANIFEST tags from every other metadata tag.
-	// | manifestMACDomain 把 MANIFEST 标签与其它元数据标签域分离。
-	manifestMACDomain = "ydx/wal/manifest/mac/v1"
+	// manifestMACDomain separates v9 MANIFEST tags from every other metadata tag.
+	// Version 10 uses a distinct domain because its tag input contains a chain
+	// link and cannot be confused with a v9 tag. |
+	// manifestMACDomain 把 v9 MANIFEST 标签与其它元数据标签域分离。版本 10 使用
+	// 独立域，因为其标签输入包含链环，不能与 v9 标签混淆。
+	manifestMACDomain    = "ydx/wal/manifest/mac/v1"
+	manifestMACDomainV10 = "ydx/wal/manifest/mac/v2"
+	// manifestMACSealDomain authenticates the v10 header seal. |
+	// manifestMACSealDomain 认证 v10 头部封印。
+	manifestMACSealDomain = "ydx/wal/manifest/seal/v1"
 	// manifestMACMinFormatVersion is the first container version where record
 	// flag bit 6 and .mac sidecars exist. | manifestMACMinFormatVersion 是记录
 	// 标志 bit 6 与 .mac 旁挂文件存在的最小容器版本。
 	manifestMACMinFormatVersion uint16 = 9
+	// manifestMACChainedMinFormatVersion is the first version with chained tags,
+	// the extended header and the header seal. | manifestMACChainedMinFormatVersion
+	// 是链式标签、扩展头与头部封印存在的最小版本。
+	manifestMACChainedMinFormatVersion uint16 = 10
 	// maxManifestMACReadBytes caps a sidecar read at one tag per readable record.
-	// | maxManifestMACReadBytes 按每条可读记录一个标签限制旁挂文件读取。
-	maxManifestMACReadBytes = maxManifestReadBytes/int64(manifestHeaderSize)*int64(manifestMACSize) + int64(manifestMACHeaderSize)
+	// The v10 header is larger than the v9 one, so the bound uses the larger
+	// header plus a full tag stream. |
+	// maxManifestMACReadBytes 按每条可读记录一个标签限制旁挂文件读取。v10 头部
+	// 大于 v9，因此上限使用较大头长度加完整标签流。
+	maxManifestMACReadBytes = maxManifestReadBytes/int64(manifestHeaderSize)*int64(manifestMACSize) + int64(manifestMACV10HeaderSize)
 )
 
-// .mac header offsets. | .mac 头部偏移。
+// .mac header offsets. The first 24 bytes are shared by v9 and v10; the v10
+// extension follows. | .mac 头部偏移。前 24 字节由 v9 与 v10 共享；v10 扩展紧随其后。
 const (
 	macOffMagic       = 0
 	macOffVersion     = 8
@@ -97,24 +132,63 @@ const (
 	macOffActiveKeyID = 16
 	macOffCRC         = 20
 
+	// v10 extension offsets. | v10 扩展偏移。
+	macV10OffHeaderSize  = 24
+	macV10OffReserved    = 28
+	macV10OffWalID       = 32
+	macV10OffRecordCount = 48
+	macV10OffRootTag     = 56
+	macV10OffSealTag     = 80
+	macV10OffReserved2   = 104
+
 	// Test-visible aliases. | 测试可见别名。
 	manifestMACOffFlags       = macOffFlags
 	manifestMACOffShardIndex  = macOffShardIndex
 	manifestMACOffActiveKeyID = macOffActiveKeyID
 )
 
-// manifestMACHeader is the fixed .mac header. | manifestMACHeader 是 .mac 固定头部。
+// manifestMACHeader is the fixed .mac header. v9 fills only the legacy fields;
+// v10 additionally fills walID, recordCount, rootTag and sealTag. |
+// manifestMACHeader 是 .mac 固定头部。v9 只填充旧字段；v10 另外填充 walID、
+// recordCount、rootTag 与 sealTag。
 type manifestMACHeader struct {
 	version     uint16
 	flags       uint16
 	shardIndex  uint32
 	activeKeyID uint32
+	walID       [16]byte
+	recordCount uint64
+	rootTag     [manifestMACSize]byte
+	sealTag     [manifestMACSize]byte
 }
 
-// encodeManifestMACHeader fills one 24-byte sidecar header. |
-// encodeManifestMACHeader 填充一个 24 字节旁挂头部。
+// macTruncate records the authenticated prefix of a .mac whose tail holds tags
+// for records that were never sealed (the interrupted-append crash window). |
+// macTruncate 记录 .mac 的已认证前缀；其尾部是为从未封印的记录写出的标签（追加
+// 中断的崩溃窗口）。
+type macTruncate struct {
+	index int
+	size  int64
+}
+
+// encodeManifestMACHeader fills one v9 24-byte sidecar header. |
+// encodeManifestMACHeader 填充一个 v9 24 字节旁挂头部。
 func encodeManifestMACHeader(dst []byte, h manifestMACHeader) {
 	for i := range dst[:manifestMACHeaderSize] {
+		dst[i] = 0
+	}
+	copy(dst[macOffMagic:], manifestMACMagic)
+	binary.LittleEndian.PutUint16(dst[macOffVersion:], 9)
+	binary.LittleEndian.PutUint16(dst[macOffFlags:], h.flags|formatFlagUnified|manifestMACFlag)
+	binary.LittleEndian.PutUint32(dst[macOffShardIndex:], h.shardIndex)
+	binary.LittleEndian.PutUint32(dst[macOffActiveKeyID:], h.activeKeyID)
+	binary.LittleEndian.PutUint32(dst[macOffCRC:], checksum(dst[:manifestMACCRCOffset]))
+}
+
+// encodeManifestMACV10Slot fills one 128-byte chained header slot. |
+// encodeManifestMACV10Slot 填充一个 128 字节链式头部槽。
+func encodeManifestMACV10Slot(dst []byte, h manifestMACHeader) {
+	for i := range dst[:manifestMACV10SlotSize] {
 		dst[i] = 0
 	}
 	copy(dst[macOffMagic:], manifestMACMagic)
@@ -123,47 +197,185 @@ func encodeManifestMACHeader(dst []byte, h manifestMACHeader) {
 	binary.LittleEndian.PutUint32(dst[macOffShardIndex:], h.shardIndex)
 	binary.LittleEndian.PutUint32(dst[macOffActiveKeyID:], h.activeKeyID)
 	binary.LittleEndian.PutUint32(dst[macOffCRC:], checksum(dst[:manifestMACCRCOffset]))
+	binary.LittleEndian.PutUint32(dst[macV10OffHeaderSize:], manifestMACV10SlotSize)
+	copy(dst[macV10OffWalID:], h.walID[:])
+	binary.LittleEndian.PutUint64(dst[macV10OffRecordCount:], h.recordCount)
+	copy(dst[macV10OffRootTag:], h.rootTag[:])
+	copy(dst[macV10OffSealTag:], h.sealTag[:])
+	binary.LittleEndian.PutUint32(dst[manifestMACV10CRCOffset:], checksum(dst[:manifestMACV10CRCOffset]))
 }
 
-// decodeManifestMACHeader validates one sidecar header. A CRC-valid header with
-// an unknown flag bit or a version outside the unified window is a newer
-// writer's claim this build cannot honor. | decodeManifestMACHeader 校验一个旁挂
-// 头部。CRC 有效但含未知标志位或版本在统一窗口之外的头部，属于本构建无法兑现的
-// 更新写入方声明。
-func decodeManifestMACHeader(p []byte) (manifestMACHeader, error) {
-	if len(p) < manifestMACHeaderSize {
-		return manifestMACHeader{}, errs.Detail(ErrAuth, "manifest .mac header has %[1]d bytes | MANIFEST .mac 头部仅 %[1]d 字节", len(p))
+// encodeManifestMACHeaderV10 fills the complete 256-byte two-slot header. A
+// freshly built sidecar writes identical slots; an append update rewrites only
+// the slot that does not hold the current generation. |
+// encodeManifestMACHeaderV10 填充完整的 256 字节双槽头部。新建旁挂文件写入两个
+// 相同槽；追加更新只重写不持有当前代次的槽。
+func encodeManifestMACHeaderV10(dst []byte, h manifestMACHeader) {
+	encodeManifestMACV10Slot(dst[:manifestMACV10SlotSize], h)
+	encodeManifestMACV10Slot(dst[manifestMACV10SlotSize:manifestMACV10HeaderSize], h)
+}
+
+var zeroManifestMACSlot [manifestMACV10SlotSize]byte
+
+// decodeManifestMACV10Slot decodes one alternating header slot. A torn slot
+// reports valid=false so the surviving slot stays authoritative; a CRC-valid
+// slot with an unknown version/flag is a newer writer and stays fatal. |
+// decodeManifestMACV10Slot 解码一个交替头部槽。撕裂槽返回 valid=false，使幸存槽
+// 继续权威；CRC 有效但版本/标志未知的槽属于更新写入方，仍然致命。
+func decodeManifestMACV10Slot(p []byte) (manifestMACHeader, bool, error) {
+	var h manifestMACHeader
+	if len(p) < manifestMACV10SlotSize {
+		return h, false, nil
+	}
+	if bytes.Equal(p[:manifestMACV10SlotSize], zeroManifestMACSlot[:]) {
+		return h, false, nil
 	}
 	if string(p[macOffMagic:macOffMagic+8]) != manifestMACMagic {
-		return manifestMACHeader{}, errs.Detail(ErrAuth, "bad manifest .mac magic | MANIFEST .mac magic 非法")
+		return h, false, nil
 	}
+	version := binary.LittleEndian.Uint16(p[macOffVersion:])
+	flags := binary.LittleEndian.Uint16(p[macOffFlags:])
 	if got, want := binary.LittleEndian.Uint32(p[macOffCRC:]), checksum(p[:manifestMACCRCOffset]); got != want {
-		return manifestMACHeader{}, errs.Detail(ErrAuth, "manifest .mac header CRC mismatch | MANIFEST .mac 头部 CRC 不匹配")
+		return h, false, nil
 	}
-	h := manifestMACHeader{
-		version:     binary.LittleEndian.Uint16(p[macOffVersion:]),
-		flags:       binary.LittleEndian.Uint16(p[macOffFlags:]),
-		shardIndex:  binary.LittleEndian.Uint32(p[macOffShardIndex:]),
-		activeKeyID: binary.LittleEndian.Uint32(p[macOffActiveKeyID:]),
+	if got, want := binary.LittleEndian.Uint32(p[manifestMACV10CRCOffset:]), checksum(p[:manifestMACV10CRCOffset]); got != want {
+		return h, false, nil
 	}
-	if err := checkFormatVersion(h.version, h.flags); err != nil {
-		return manifestMACHeader{}, err
+	if err := checkFormatVersion(version, flags); err != nil {
+		return h, false, err
 	}
-	if h.flags&manifestMACFlag == 0 {
-		return manifestMACHeader{}, errs.Detail(ErrAuth, "manifest .mac header lacks the MAC flag | MANIFEST .mac 头部缺少 MAC 标志")
+	if version < manifestMACChainedMinFormatVersion {
+		return h, false, errs.Detail(ErrUnsupported,
+			"manifest .mac slot version %[1]d predates chained headers | MANIFEST .mac 槽版本 %[1]d 早于链式头部", version)
 	}
-	if h.flags&^(formatFlagUnified|manifestMACFlag) != 0 {
-		return manifestMACHeader{}, errs.Detail(ErrUnsupported,
-			"manifest .mac flags 0x%[1]04x are newer than this reader | MANIFEST .mac flags 0x%[1]04x 高于本读取方支持",
-			h.flags)
+	if flags&manifestMACFlag == 0 || flags&^(formatFlagUnified|manifestMACFlag) != 0 {
+		return h, false, errs.Detail(ErrUnsupported,
+			"manifest .mac slot flags 0x%[1]04x are newer than this reader or lack the MAC flag | MANIFEST .mac 槽 flags 0x%[1]04x 高于本读取方支持或缺少 MAC 标志",
+			flags)
 	}
-	return h, nil
+	if binary.LittleEndian.Uint32(p[macV10OffHeaderSize:]) != manifestMACV10SlotSize ||
+		binary.LittleEndian.Uint32(p[macV10OffReserved:]) != 0 {
+		return h, false, errs.Detail(ErrUnsupported, "unsupported manifest .mac slot layout | 不支持的 MANIFEST .mac 槽布局")
+	}
+	for _, b := range p[macV10OffReserved2:manifestMACV10CRCOffset] {
+		if b != 0 {
+			return h, false, errs.Detail(ErrUnsupported,
+				"manifest .mac reserved field is newer than this reader | MANIFEST .mac 保留字段高于本读取方支持")
+		}
+	}
+	h.version = version
+	h.flags = flags
+	h.shardIndex = binary.LittleEndian.Uint32(p[macOffShardIndex:])
+	h.activeKeyID = binary.LittleEndian.Uint32(p[macOffActiveKeyID:])
+	h.recordCount = binary.LittleEndian.Uint64(p[macV10OffRecordCount:])
+	copy(h.walID[:], p[macV10OffWalID:])
+	copy(h.rootTag[:], p[macV10OffRootTag:])
+	copy(h.sealTag[:], p[macV10OffSealTag:])
+	if h.walID == ([16]byte{}) {
+		return h, false, errs.Detail(ErrAuth, "manifest .mac walID is zero | MANIFEST .mac walID 为零")
+	}
+	return h, true, nil
 }
 
-// manifestMACData builds the domain-separated tag input in dst. Fixed-width
+// manifestMACFileVersion detects the sidecar layout. A v10 file carries its
+// magic in both alternating header slots, so a torn slot 0 must not hide the
+// surviving slot 1. It returns the declared version and whether the file uses
+// the chained 256-byte layout. |
+// manifestMACFileVersion 探测旁挂文件布局。v10 文件在两个交替头部槽中都带 magic，
+// 因此撕裂的槽 0 不得掩盖幸存的槽 1。它返回声明的版本以及文件是否使用 256 字节
+// 链式布局。
+func manifestMACFileVersion(p []byte) (uint16, bool) {
+	for _, base := range []int{0, manifestMACV10SlotSize} {
+		if len(p) < base+10 {
+			continue
+		}
+		if string(p[base:base+8]) != manifestMACMagic {
+			continue
+		}
+		if v := binary.LittleEndian.Uint16(p[base+8:]); v >= manifestMACChainedMinFormatVersion {
+			return v, true
+		}
+	}
+	if len(p) >= 10 && string(p[:8]) == manifestMACMagic {
+		return binary.LittleEndian.Uint16(p[8:]), false
+	}
+	return 0, false
+}
+
+// decodeManifestMACHeader validates one sidecar header. A legacy v9 header
+// decodes its 24-byte prefix; a v10 file decodes both 128-byte slots and chooses
+// the valid slot with the higher sealed count. |
+// decodeManifestMACHeader 校验一个旁挂头部。旧 v9 头部解码 24 字节前缀；v10 文件
+// 解码两个 128 字节槽并选择封印计数更高的有效槽。
+func decodeManifestMACHeader(p []byte) (manifestMACHeader, error) {
+	version, chained := manifestMACFileVersion(p)
+	if version == 0 {
+		return manifestMACHeader{}, errs.Detail(ErrAuth, "bad manifest .mac magic | MANIFEST .mac magic 非法")
+	}
+	if !chained {
+		if len(p) < manifestMACHeaderSize {
+			return manifestMACHeader{}, errs.Detail(ErrAuth, "manifest .mac header has %[1]d bytes | MANIFEST .mac 头部仅 %[1]d 字节", len(p))
+		}
+		if got, want := binary.LittleEndian.Uint32(p[macOffCRC:]), checksum(p[:manifestMACCRCOffset]); got != want {
+			return manifestMACHeader{}, errs.Detail(ErrAuth, "manifest .mac header CRC mismatch | MANIFEST .mac 头部 CRC 不匹配")
+		}
+		flags := binary.LittleEndian.Uint16(p[macOffFlags:])
+		if err := checkFormatVersion(version, flags); err != nil {
+			return manifestMACHeader{}, err
+		}
+		if flags&manifestMACFlag == 0 {
+			return manifestMACHeader{}, errs.Detail(ErrAuth, "manifest .mac header lacks the MAC flag | MANIFEST .mac 头部缺少 MAC 标志")
+		}
+		if flags&^(formatFlagUnified|manifestMACFlag) != 0 {
+			return manifestMACHeader{}, errs.Detail(ErrUnsupported,
+				"manifest .mac flags 0x%[1]04x are newer than this reader | MANIFEST .mac flags 0x%[1]04x 高于本读取方支持",
+				flags)
+		}
+		return manifestMACHeader{
+			version:     version,
+			flags:       flags,
+			shardIndex:  binary.LittleEndian.Uint32(p[macOffShardIndex:]),
+			activeKeyID: binary.LittleEndian.Uint32(p[macOffActiveKeyID:]),
+		}, nil
+	}
+	if len(p) < manifestMACV10HeaderSize {
+		return manifestMACHeader{}, errs.Detail(ErrAuth,
+			"manifest .mac v10 header has %[1]d bytes, want %[2]d | MANIFEST .mac v10 头部为 %[1]d 字节，期望 %[2]d",
+			len(p), manifestMACV10HeaderSize)
+	}
+	slot0, ok0, err0 := decodeManifestMACV10Slot(p[:manifestMACV10SlotSize])
+	if err0 != nil {
+		return manifestMACHeader{}, err0
+	}
+	slot1, ok1, err1 := decodeManifestMACV10Slot(p[manifestMACV10SlotSize:manifestMACV10HeaderSize])
+	if err1 != nil {
+		return manifestMACHeader{}, err1
+	}
+	if !ok0 && !ok1 {
+		return manifestMACHeader{}, errs.Detail(ErrAuth, "manifest .mac has no valid header slot | MANIFEST .mac 没有有效头部槽")
+	}
+	if ok0 && ok1 {
+		if slot0.recordCount == slot1.recordCount &&
+			(slot0.rootTag != slot1.rootTag || slot0.sealTag != slot1.sealTag ||
+				slot0.walID != slot1.walID || slot0.shardIndex != slot1.shardIndex) {
+			return manifestMACHeader{}, errs.Detail(ErrAuth,
+				"manifest .mac slots disagree at sealed count %[1]d | MANIFEST .mac 槽在封印计数 %[1]d 上不一致", slot0.recordCount)
+		}
+		if slot1.recordCount > slot0.recordCount {
+			return slot1, nil
+		}
+		return slot0, nil
+	}
+	if ok1 {
+		return slot1, nil
+	}
+	return slot0, nil
+}
+
+// manifestMACData builds the domain-separated v9 tag input in dst. Fixed-width
 // fields keep a shard index from being reinterpreted as part of a record index.
 // The caller provides the scratch buffer so verification allocates nothing per
-// record. | manifestMACData 在 dst 中构建域分离的标签输入。定宽字段防止分片
+// record. | manifestMACData 在 dst 中构建域分离的 v9 标签输入。定宽字段防止分片
 // 索引被重新解释为记录索引的一部分。调用方提供暂存缓冲区，使逐记录校验零分配。
 func manifestMACData(dst []byte, shardIndex uint32, recordIndex int, activeKeyID uint32, record []byte) []byte {
 	dst = dst[:12+len(record)]
@@ -172,6 +384,76 @@ func manifestMACData(dst []byte, shardIndex uint32, recordIndex int, activeKeyID
 	binary.LittleEndian.PutUint32(dst[8:12], activeKeyID)
 	copy(dst[12:], record)
 	return dst
+}
+
+// manifestMACDataV10 builds a chained v10 tag input:
+// walID || previous tag || shard index || record index || key ID || record.
+// Including the previous tag makes the stream a hash chain, so deleting,
+// reordering or moving a record breaks every following tag. |
+// manifestMACDataV10 构建链式 v10 标签输入：
+// walID || 前一条标签 || 分片索引 || 记录索引 || 密钥 ID || 记录。包含前一条标签使
+// 标签流成为哈希链，删除、重排或搬移记录都会破坏其后全部标签。
+func manifestMACDataV10(dst []byte, walID [16]byte, prevTag []byte, shardIndex uint32, recordIndex int, keyID uint32, record []byte) []byte {
+	dst = dst[:16+manifestMACSize+12+len(record)]
+	copy(dst[0:16], walID[:])
+	copy(dst[16:16+manifestMACSize], prevTag)
+	binary.LittleEndian.PutUint32(dst[16+manifestMACSize:], shardIndex)
+	binary.LittleEndian.PutUint32(dst[20+manifestMACSize:], uint32(recordIndex))
+	binary.LittleEndian.PutUint32(dst[24+manifestMACSize:], keyID)
+	copy(dst[28+manifestMACSize:], record)
+	return dst
+}
+
+// manifestMACSealData builds the header-seal input:
+// walID || shard index || record count || key ID || rootTag || lastTag. |
+// manifestMACSealData 构建头部封印输入：
+// walID || 分片索引 || 记录数 || 密钥 ID || rootTag || 最后标签。
+func manifestMACSealData(dst []byte, walID [16]byte, shardIndex uint32, count uint64, keyID uint32, rootTag, lastTag []byte) []byte {
+	dst = dst[:16+4+8+4+2*manifestMACSize]
+	copy(dst[0:16], walID[:])
+	binary.LittleEndian.PutUint32(dst[16:20], shardIndex)
+	binary.LittleEndian.PutUint64(dst[20:28], count)
+	binary.LittleEndian.PutUint32(dst[28:32], keyID)
+	copy(dst[32:32+manifestMACSize], rootTag)
+	copy(dst[32+manifestMACSize:], lastTag)
+	return dst
+}
+
+// manifestMACWalID returns the walID carried by the first record of a shard.
+// Every record in a manifest carries the same walID; an empty shard has none. |
+// manifestMACWalID 返回分片首条记录携带的 walID。MANIFEST 中每条记录的 walID
+// 相同；空分片没有记录。
+func manifestMACWalID(records []byte) [16]byte {
+	var id [16]byte
+	if len(records) >= int(manifestHeaderSize) {
+		copy(id[:], records[mfOffWalID:mfOffWalID+16])
+	}
+	return id
+}
+
+// signManifestMACSeal computes the truncated header-seal tag. |
+// signManifestMACSeal 计算截断的头部封印标签。
+func (m *manifest) signManifestMACSeal(walID [16]byte, shardIndex uint32, count uint64, keyID uint32, rootTag, lastTag []byte) ([manifestMACSize]byte, error) {
+	var out [manifestMACSize]byte
+	var scratch [16 + 4 + 8 + 4 + 2*manifestMACSize]byte
+	tag, err := m.mac.sign(manifestMACSealDomain,
+		manifestMACSealData(scratch[:], walID, shardIndex, count, keyID, rootTag, lastTag), keyID)
+	if err != nil {
+		return out, err
+	}
+	if len(tag) < manifestMACSize {
+		return out, errs.Detail(ErrInvalidKey, "metadata MAC produced %[1]d bytes | 元数据 MAC 仅产生 %[1]d 字节", len(tag))
+	}
+	copy(out[:], tag[:manifestMACSize])
+	return out, nil
+}
+
+// verifyManifestMACSeal checks a header seal against any configured key. |
+// verifyManifestMACSeal 用任意已配置密钥校验头部封印。
+func (m *manifest) verifyManifestMACSeal(walID [16]byte, shardIndex uint32, count uint64, keyID uint32, rootTag, lastTag []byte, seal []byte) bool {
+	var scratch [16 + 4 + 8 + 4 + 2*manifestMACSize]byte
+	return m.mac.verify(manifestMACSealDomain,
+		manifestMACSealData(scratch[:], walID, shardIndex, count, keyID, rootTag, lastTag), seal)
 }
 
 // manifestMACName returns %08d.mac. | manifestMACName 返回 %08d.mac。
@@ -314,6 +596,15 @@ func decodeManifestRecord(p []byte) (manifestRecord, error) {
 		return manifestRecord{}, errs.Detail(ErrCorrupt, "unsupported manifest layout | 不支持的 MANIFEST 布局")
 	}
 	dataVersion := binary.LittleEndian.Uint16(p[mfOffDataVersion:])
+	if version < 9 && dataVersion == 0 {
+		// The data-version field was introduced with the unified v9 record. A
+		// v6-v8 record predates it and carries zero in that reserved slot; treat
+		// it as BackupDataVersion 1 instead of rejecting the compatibility
+		// window the format policy promises. | 数据版本字段随统一 v9 记录引入。
+		// v6-v8 记录早于该字段，保留槽为零；按 BackupDataVersion 1 处理，而不是
+		// 拒绝格式策略承诺的兼容窗口。
+		dataVersion = 1
+	}
 	if err := checkBackupDataVersion(dataVersion); err != nil {
 		return manifestRecord{}, err
 	}
@@ -755,6 +1046,7 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 	authenticated := m.mac != nil
 	validEnds := make([]int64, 0, len(names))
 	shardBytes := make([]int64, 0, len(names))
+	var macTruncates []macTruncate
 	for _, name := range names {
 		index, _ := parseManifestShardIndex(name)
 		path := filepath.Join(m.dir, name)
@@ -764,11 +1056,13 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 		}
 		shardBytes = append(shardBytes, int64(len(data)))
 		var (
-			macRaw       []byte
-			macHeader    manifestMACHeader
-			macHeaderErr error
-			macPresent   bool
-			macTagCount  int
+			macRaw        []byte
+			macHeader     manifestMACHeader
+			macHeaderErr  error
+			macPresent    bool
+			macTagCount   int
+			macHeaderSize int
+			chained       bool
 		)
 		if m.mac != nil {
 			macPath := filepath.Join(m.dir, manifestMACName(index))
@@ -776,19 +1070,21 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 			switch {
 			case err == nil:
 				macPresent = true
-				if len(macRaw) < manifestMACHeaderSize || (len(macRaw)-manifestMACHeaderSize)%manifestMACSize != 0 {
-					macHeaderErr = errs.Detail(ErrAuth,
-						"manifest .mac %[1]d has invalid length %[2]d | MANIFEST .mac %[1]d 长度 %[2]d 非法",
-						index, len(macRaw))
+				_, chainedLayout := manifestMACFileVersion(macRaw)
+				if chainedLayout && (len(macRaw) < manifestMACV10HeaderSize ||
+					(len(macRaw)-manifestMACV10HeaderSize)%manifestMACSize != 0) {
+					// A tag append interrupted mid-write leaves a non-boundary file.
+					// It cannot authenticate anything, so ignore the sidecar and let
+					// the unauthenticated path fall back to the directory scan;
+					// truncation on a tag boundary remains fatal below. |
+					// 追加标签中途崩溃会留下非边界长度文件。它无法认证任何内容，因此忽略
+					// 旁挂文件并让未认证路径回退目录扫描；在标签边界上的截断仍在下方法
+					// 失败关闭。
+					macPresent = false
 					break
 				}
-				macHeader, macHeaderErr = decodeManifestMACHeader(macRaw[:manifestMACHeaderSize])
-				if macHeaderErr == nil && macHeader.shardIndex != uint32(index) {
-					macHeaderErr = errs.Detail(ErrAuth,
-						"manifest .mac %[1]d claims shard %[2]d | MANIFEST .mac %[1]d 声称分片 %[2]d",
-						index, macHeader.shardIndex)
-				}
-				macTagCount = (len(macRaw) - manifestMACHeaderSize) / manifestMACSize
+				macHeader, macHeaderSize, macTagCount, macHeaderErr = decodeManifestMACFile(index, macRaw)
+				chained = macHeaderErr == nil && macHeader.version >= manifestMACChainedMinFormatVersion
 				if macHeaderErr == nil && m.keyIDHint == 0 && macHeader.activeKeyID != 0 {
 					// A signed header is the only key identity available when META
 					// is gone; carry it into the rewrite so a derived key can sign. |
@@ -804,11 +1100,45 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 				return nil, false, false, false, errs.WrapDetail(err, ErrStorage, "read %s | 读取 %s 失败", macPath, macPath)
 			}
 		}
+		sealedCount := -1
+		if chained {
+			sealedCount = int(macHeader.recordCount)
+			if sealedCount < 0 || int64(sealedCount)*int64(manifestHeaderSize) > int64(len(data)) || macTagCount < sealedCount {
+				// A shard whose records claim authentication but is shorter than the
+				// sealed count is a truncated authenticated stream: fail closed. A
+				// shard that carries no MAC flag at all is a CRC-only replacement of
+				// the authentic shard; it cannot match the sidecar, so ignore the
+				// sidecar and let the unauthenticated path fall back to the
+				// directory scan. | 记录声明已认证却短于封印计数的分片是被截断的
+				// 认证流：失败关闭。完全不带 MAC 标志的分片是认证分片的仅 CRC 替换；
+				// 它与旁挂文件不可能匹配，因此忽略旁挂文件，让未认证路径回退目录扫描。
+				if len(data) >= int(manifestHeaderSize) && data[mfOffFlags]&manifestFlagMAC != 0 {
+					return nil, false, false, false, errs.Detail(ErrAuth,
+						"manifest shard %[1]d has %[2]d records and %[3]d tags for its sealed count %[4]d | MANIFEST 分片 %[1]d 只有 %[2]d 条记录与 %[3]d 个标签，封印计数为 %[4]d",
+						index, len(data)/int(manifestHeaderSize), macTagCount, sealedCount)
+				}
+				chained = false
+				macPresent = false
+				macTagCount = 0
+				authenticated = false
+				sealedCount = -1
+			}
+		}
 		validInShard := 0
 		flaggedInShard := 0
+		var prevTag [manifestMACSize]byte
 		var macInput [12 + int(manifestHeaderSize)]byte
+		var macInputV10 [16 + manifestMACSize + 12 + int(manifestHeaderSize)]byte
 		off := 0
 		for ; off+int(manifestHeaderSize) <= len(data); off += int(manifestHeaderSize) {
+			if chained && validInShard >= sealedCount {
+				// Records past the authenticated count were never sealed. A crash
+				// between the shard fsync and the .mac header update leaves them;
+				// they are an unconfirmed tail, not authenticated records. |
+				// 超出认证计数的记录从未被封印。分片 fsync 与 .mac 头部更新之间崩溃会
+				// 留下它们；它们属于未确认尾部，不是已认证记录。
+				break
+			}
 			rec := data[off : off+int(manifestHeaderSize)]
 			r, err := decodeManifestRecord(rec)
 			if err != nil {
@@ -818,18 +1148,70 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 					// 记录：那会破坏向前兼容的证据。
 					return nil, false, false, false, err
 				}
+				if chained {
+					// The header seals this record index, so a damaged sealed
+					// record is authentication failure, not a recoverable tail. |
+					// 头部封印了该记录索引，因此损坏的已封印记录属于认证失败，而非
+					// 可恢复尾部。
+					return nil, false, false, false, errs.Detail(ErrAuth,
+						"manifest shard %[1]d sealed record %[2]d is corrupt | MANIFEST 分片 %[1]d 的已封印记录 %[2]d 损坏",
+						index, validInShard)
+				}
 				// A valid record after the invalid one means middle corruption; a
-				// pure tail is an append that was never confirmed. | 无效记录之后仍有
-				// 有效记录说明中间损坏；单纯的尾部是未确认的追加。
-				if hasValidManifestAfter(data, off+int(manifestHeaderSize)) {
+				// pure tail is an append that was never confirmed. A CRC-valid
+				// record from a newer writer after the damaged bytes is forward
+				// evidence: truncating the tail would destroy it, so fail closed
+				// instead of treating the shard as a recoverable corrupt tail. |
+				// 无效记录之后仍有有效记录说明中间损坏；单纯的尾部是未确认的追加。
+				// 损坏字节之后若存在更新写入方的 CRC 有效记录，那是向前兼容证据；截断
+				// 尾部会销毁它，因此失败关闭，而不是按可恢复损坏尾处理。
+				validAfter, futureAfter := hasValidManifestAfter(data, off+int(manifestHeaderSize))
+				if futureAfter {
+					return nil, false, false, false, errs.Detail(ErrUnsupported,
+						"manifest shard %[1]d has a newer record after damaged bytes | MANIFEST 分片 %[1]d 在损坏字节之后存在更新版本的记录",
+						index)
+				}
+				if validAfter {
 					corrupt = true
 				}
 				break
 			}
 			if r.flags&manifestFlagMAC != 0 {
 				flaggedInShard++
-				if m.mac != nil && macPresent && macHeaderErr == nil && validInShard < macTagCount {
-					tagOff := manifestMACHeaderSize + validInShard*manifestMACSize
+				if m.mac == nil {
+					// A shard that claims per-record authentication cannot be
+					// reinterpreted as a CRC-only witness when the caller opened
+					// without a metadata key: an attacker could then forge the
+					// MANIFEST that drives recovery. Fail closed. | 声明逐记录认证的
+					// 分片不能因调用方未提供元数据密钥而被重新解释为仅 CRC 见证：否则
+					// 攻击者可伪造驱动恢复的 MANIFEST。直接失败关闭。
+					return nil, false, false, false, errs.Detail(ErrAuth,
+						"manifest shard %[1]d is authenticated; open with WithMetadataMAC or a metadata key | MANIFEST 分片 %[1]d 已认证；请使用 WithMetadataMAC 或元数据密钥打开",
+						index)
+				}
+				if chained {
+					if macHeaderErr != nil {
+						return nil, false, false, false, macHeaderErr
+					}
+					if r.walID != macHeader.walID {
+						return nil, false, false, false, errs.Detail(ErrAuth,
+							"manifest shard %[1]d record %[2]d walID disagrees with its header | MANIFEST 分片 %[1]d 记录 %[2]d 的 walID 与头部不一致",
+							index, validInShard)
+					}
+					tagOff := macHeaderSize + validInShard*manifestMACSize
+					input := manifestMACDataV10(macInputV10[:], macHeader.walID, prevTag[:], uint32(index), validInShard, macHeader.activeKeyID, rec)
+					if !m.mac.verify(manifestMACDomainV10, input, macRaw[tagOff:tagOff+manifestMACSize]) {
+						return nil, false, false, false, errs.Detail(ErrAuth,
+							"manifest shard %[1]d record %[2]d failed chained MAC verification | MANIFEST 分片 %[1]d 记录 %[2]d 链式 MAC 校验失败",
+							index, validInShard)
+					}
+					copy(prevTag[:], macRaw[tagOff:tagOff+manifestMACSize])
+					if validInShard == 0 && !hmacEqual(prevTag[:], macHeader.rootTag[:]) {
+						return nil, false, false, false, errs.Detail(ErrAuth,
+							"manifest shard %[1]d root tag mismatch | MANIFEST 分片 %[1]d 根标签不匹配", index)
+					}
+				} else if macPresent && macHeaderErr == nil && validInShard < macTagCount {
+					tagOff := macHeaderSize + validInShard*manifestMACSize
 					input := manifestMACData(macInput[:], uint32(index), validInShard, macHeader.activeKeyID, rec)
 					if !m.mac.verify(manifestMACDomain, input, macRaw[tagOff:tagOff+manifestMACSize]) {
 						return nil, false, false, false, errs.Detail(ErrAuth,
@@ -837,6 +1219,10 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 							index, validInShard)
 					}
 				}
+			} else if chained {
+				return nil, false, false, false, errs.Detail(ErrAuth,
+					"manifest shard %[1]d sealed record %[2]d lacks the MAC flag | MANIFEST 分片 %[1]d 的已封印记录 %[2]d 缺少 MAC 标志",
+					index, validInShard)
 			}
 			if v := binary.LittleEndian.Uint16(data[off+8:]); v < FormatVersion {
 				m.sawOldFormat = true
@@ -853,7 +1239,32 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 			validInShard++
 			validRecords++
 		}
-		if m.mac != nil && validInShard > 0 {
+		if chained {
+			if macHeaderErr != nil {
+				return nil, false, false, false, macHeaderErr
+			}
+			if validInShard != sealedCount {
+				return nil, false, false, false, errs.Detail(ErrAuth,
+					"manifest shard %[1]d holds %[2]d sealed records, header names %[3]d | MANIFEST 分片 %[1]d 实际有 %[2]d 条封印记录，头部声明 %[3]d",
+					index, validInShard, sealedCount)
+			}
+			if !m.verifyManifestMACSeal(macHeader.walID, uint32(index), macHeader.recordCount,
+				macHeader.activeKeyID, macHeader.rootTag[:], prevTag[:], macHeader.sealTag[:]) {
+				return nil, false, false, false, errs.Detail(ErrAuth,
+					"manifest shard %[1]d header seal mismatch | MANIFEST 分片 %[1]d 头部封印不匹配", index)
+			}
+			if macTagCount > sealedCount {
+				// Tags beyond the sealed count belong to an interrupted append;
+				// they were never referenced by a durable header. Discard them on a
+				// writable open so the pair is consistent again. |
+				// 超出封印计数的标签属于中断的追加，从未被持久头部引用。可写打开时丢弃，
+				// 使分片与标签重新一致。
+				macTruncates = append(macTruncates, macTruncate{index: index, size: int64(macHeaderSize + sealedCount*manifestMACSize)})
+			}
+			if flaggedInShard != validInShard {
+				authenticated = false
+			}
+		} else if m.mac != nil && validInShard > 0 {
 			switch {
 			case flaggedInShard == 0 || flaggedInShard != validInShard:
 				// Old or mixed shards are not authenticated; a writable open
@@ -920,6 +1331,24 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 			}
 			if err := f.Close(); err != nil {
 				return nil, false, false, false, wrapStorage("close truncated manifest shard", err)
+			}
+		}
+		for _, mt := range macTruncates {
+			path := filepath.Join(m.dir, manifestMACName(mt.index))
+			f, err := os.OpenFile(path, os.O_RDWR, fileMode)
+			if err != nil {
+				return nil, false, false, false, errs.WrapDetail(err, ErrStorage, "open manifest .mac for truncate | 打开待截断 MANIFEST .mac 失败")
+			}
+			if err := f.Truncate(mt.size); err != nil {
+				_ = f.Close()
+				return nil, false, false, false, wrapStorage("truncate manifest .mac", err)
+			}
+			if err := f.Sync(); err != nil {
+				_ = f.Close()
+				return nil, false, false, false, wrapStorage("sync truncated manifest .mac", err)
+			}
+			if err := f.Close(); err != nil {
+				return nil, false, false, false, wrapStorage("close truncated manifest .mac", err)
 			}
 		}
 	}
@@ -1016,33 +1445,61 @@ func (m *manifest) signingKeyID() uint32 {
 	return m.keyIDHint
 }
 
-// buildMACFile builds one complete .mac sidecar for records (a whole shard of
-// exact 120-byte records). | buildMACFile 为 records（完整的 120 字节记录分片）
-// 构建一个完整的 .mac 旁挂文件。
+// buildMACFile builds one complete v10 .mac sidecar for records (a whole shard
+// of exact 120-byte records): the extended header, a chained truncated tag per
+// record, and the header seal. | buildMACFile 为 records（完整的 120 字节记录分片）
+// 构建一个完整的 v10 .mac 旁挂文件：扩展头、逐记录的链式截断标签与头部封印。
 func (m *manifest) buildMACFile(index int, records []byte, keyID uint32) ([]byte, error) {
 	count := len(records) / int(manifestHeaderSize)
-	out := make([]byte, manifestMACHeaderSize, manifestMACHeaderSize+count*manifestMACSize)
-	encodeManifestMACHeader(out, manifestMACHeader{version: FormatVersion, shardIndex: uint32(index), activeKeyID: keyID})
-	var macInput [12 + int(manifestHeaderSize)]byte
+	if count == 0 {
+		return nil, errs.Detail(ErrCorrupt, "refusing to build a .mac for an empty shard | 拒绝为空分片构建 .mac")
+	}
+	walID := manifestMACWalID(records)
+	if walID == ([16]byte{}) {
+		return nil, errs.Detail(ErrCorrupt, "manifest shard %[1]d has a zero walID | MANIFEST 分片 %[1]d 的 walID 为零", index)
+	}
+	out := make([]byte, manifestMACV10HeaderSize, manifestMACV10HeaderSize+count*manifestMACSize)
+	var prev [manifestMACSize]byte
+	var root [manifestMACSize]byte
+	var scratch [16 + manifestMACSize + 12 + int(manifestHeaderSize)]byte
 	for i := 0; i < count; i++ {
 		rec := records[i*int(manifestHeaderSize) : (i+1)*int(manifestHeaderSize)]
-		tag, err := m.mac.sign(manifestMACDomain, manifestMACData(macInput[:], uint32(index), i, keyID, rec), keyID)
+		tag, err := m.mac.sign(manifestMACDomainV10,
+			manifestMACDataV10(scratch[:], walID, prev[:], uint32(index), i, keyID, rec), keyID)
 		if err != nil {
 			return nil, err
 		}
 		if len(tag) < manifestMACSize {
 			return nil, errs.Detail(ErrInvalidKey, "metadata MAC produced %[1]d bytes | 元数据 MAC 仅产生 %[1]d 字节", len(tag))
 		}
-		out = append(out, tag[:manifestMACSize]...)
+		copy(prev[:], tag[:manifestMACSize])
+		if i == 0 {
+			root = prev
+		}
+		out = append(out, prev[:]...)
 	}
+	seal, err := m.signManifestMACSeal(walID, uint32(index), uint64(count), keyID, root[:], prev[:])
+	if err != nil {
+		return nil, err
+	}
+	encodeManifestMACHeaderV10(out[:manifestMACV10HeaderSize], manifestMACHeader{
+		version: FormatVersion, shardIndex: uint32(index), activeKeyID: keyID,
+		walID: walID, recordCount: uint64(count), rootTag: root, sealTag: seal,
+	})
 	return out, nil
 }
 
-// appendMACTagsLocked appends tags for records that were just written at
-// firstIndex in shard index. A missing, stale or key-retired sidecar is rebuilt
-// from the shard bytes so the writable path always leaves a consistent pair. |
-// appendMACTagsLocked 为刚写入分片 index 中 firstIndex 起的记录追加标签。缺失、
-// 陈旧或密钥已退役的旁挂文件会从分片字节重建，使可写路径始终留下一致的一对文件。
+// appendMACTagsLocked appends chained tags for records that were just written
+// at firstIndex in shard index, then advances the header seal. A missing,
+// stale, v9 or key-retired sidecar is rebuilt from the shard bytes so the
+// writable path always leaves a consistent pair. Tags are durable before the
+// header count advances: a crash in between leaves extra tags beyond the sealed
+// count, which the next open treats as an unconfirmed tail instead of trusting
+// them. |
+// appendMACTagsLocked 为刚写入分片 index 中 firstIndex 起的记录追加链式标签，随后
+// 推进头部封印。缺失、陈旧、v9 或密钥已退役的旁挂文件会从分片字节重建，使可写路径
+// 始终留下一致的一对文件。标签先于头部计数持久：两者之间崩溃会留下超出封印计数的
+// 多余标签，下一次打开把它们视为未确认尾部而不是信任。
 func (m *manifest) appendMACTagsLocked(index, firstIndex int, records []byte) error {
 	path := filepath.Join(m.dir, manifestMACName(index))
 	keyID := m.signingKeyID()
@@ -1067,22 +1524,29 @@ func (m *manifest) appendMACTagsLocked(index, firstIndex int, records []byte) er
 		return closeWithErr(wrapStorage("stat manifest .mac", err))
 	}
 	size := info.Size()
-	rebuild := size < manifestMACHeaderSize || (size-manifestMACHeaderSize)%manifestMACSize != 0
+	rebuild := size < manifestMACV10HeaderSize || (size-manifestMACV10HeaderSize)%manifestMACSize != 0
 	var hdr manifestMACHeader
+	var raw [manifestMACV10HeaderSize]byte
 	if !rebuild {
-		var raw [manifestMACHeaderSize]byte
 		if err := readFullAt(f, raw[:], 0); err != nil {
 			return closeWithErr(wrapStorage("read manifest .mac header", err))
 		}
 		hdr, err = decodeManifestMACHeader(raw[:])
-		if err != nil || hdr.shardIndex != uint32(index) {
+		if err != nil || hdr.version < manifestMACChainedMinFormatVersion ||
+			hdr.shardIndex != uint32(index) || hdr.walID == ([16]byte{}) {
 			rebuild = true
-		} else if tagCount := int((size - manifestMACHeaderSize) / manifestMACSize); tagCount != firstIndex {
+		} else if tagCount := int((size - manifestMACV10HeaderSize) / manifestMACSize); tagCount != firstIndex {
+			rebuild = true
+		} else if hdr.recordCount != uint64(firstIndex) {
 			rebuild = true
 		} else if keyID != 0 && hdr.activeKeyID != keyID {
 			// The active key rotated. Rebuild the sidecar under the new identity
 			// so retiring the old key does not make this shard unverifiable. |
 			// 活动密钥已轮换。以新身份重建旁挂文件，使退役旧密钥后该分片仍可校验。
+			rebuild = true
+		} else if wid := manifestMACWalID(records); wid != ([16]byte{}) && wid != hdr.walID {
+			// A tag chain must never cross a WAL identity. |
+			// 标签链绝不能跨 WAL 身份。
 			rebuild = true
 		}
 	}
@@ -1090,16 +1554,35 @@ func (m *manifest) appendMACTagsLocked(index, firstIndex int, records []byte) er
 		// Tags bind the header's key ID. With an explicit key the active ID may
 		// legitimately be zero; continue under the header's identity then. |
 		// 标签绑定头部密钥 ID。显式密钥下活动 ID 可以合法为零；此时沿用头部身份。
+		s0, ok0, _ := decodeManifestMACV10Slot(raw[:manifestMACV10SlotSize])
+		s1, ok1, _ := decodeManifestMACV10Slot(raw[manifestMACV10SlotSize:manifestMACV10HeaderSize])
+		current := 0
+		if ok1 && (!ok0 || s1.recordCount >= s0.recordCount) {
+			current = 1
+		}
+		target := 1 - current
+		var prev [manifestMACSize]byte
+		if firstIndex > 0 {
+			if err := readFullAt(f, prev[:], int64(manifestMACV10HeaderSize+(firstIndex-1)*manifestMACSize)); err != nil {
+				return closeWithErr(wrapStorage("read previous manifest .mac tag", err))
+			}
+		}
+		root := hdr.rootTag
+		var scratch [16 + manifestMACSize + 12 + int(manifestHeaderSize)]byte
 		buf := make([]byte, 0, (len(records)/int(manifestHeaderSize))*manifestMACSize)
-		var macInput [12 + int(manifestHeaderSize)]byte
 		for i := 0; i < len(records)/int(manifestHeaderSize); i++ {
 			rec := records[i*int(manifestHeaderSize) : (i+1)*int(manifestHeaderSize)]
-			tag, terr := m.mac.sign(manifestMACDomain, manifestMACData(macInput[:], uint32(index), firstIndex+i, hdr.activeKeyID, rec), hdr.activeKeyID)
+			tag, terr := m.mac.sign(manifestMACDomainV10,
+				manifestMACDataV10(scratch[:], hdr.walID, prev[:], uint32(index), firstIndex+i, hdr.activeKeyID, rec), hdr.activeKeyID)
 			if terr != nil {
 				rebuild = true
 				break
 			}
-			buf = append(buf, tag[:manifestMACSize]...)
+			copy(prev[:], tag[:manifestMACSize])
+			if firstIndex == 0 && i == 0 {
+				root = prev
+			}
+			buf = append(buf, prev[:]...)
 		}
 		if !rebuild {
 			if err := writeFullAt(f, buf, size); err != nil {
@@ -1107,6 +1590,25 @@ func (m *manifest) appendMACTagsLocked(index, firstIndex int, records []byte) er
 			}
 			if err := f.Sync(); err != nil {
 				return closeWithErr(wrapStorage("sync manifest .mac tags", err))
+			}
+			seal, serr := m.signManifestMACSeal(hdr.walID, uint32(index),
+				uint64(firstIndex+len(records)/int(manifestHeaderSize)), hdr.activeKeyID, root[:], prev[:])
+			if serr != nil {
+				return closeWithErr(serr)
+			}
+			var head [manifestMACV10SlotSize]byte
+			hdr.recordCount = uint64(firstIndex + len(records)/int(manifestHeaderSize))
+			hdr.rootTag = root
+			hdr.sealTag = seal
+			encodeManifestMACV10Slot(head[:], hdr)
+			// Write the slot that does not hold the current generation, so a torn
+			// update leaves the previous header valid. | 写入不持有当前代次的槽，
+			// 使撕裂更新保留上一头部有效。
+			if err := writeFullAt(f, head[:], int64(target*manifestMACV10SlotSize)); err != nil {
+				return closeWithErr(wrapStorage("update manifest .mac header", err))
+			}
+			if err := f.Sync(); err != nil {
+				return closeWithErr(wrapStorage("sync manifest .mac header", err))
 			}
 			return f.Close()
 		}
@@ -1221,23 +1723,52 @@ func verifyManifestMACDir(dir string, mac *metadataMAC) error {
 	return nil
 }
 
-// verifyManifestShardMAC verifies one shard's sidecar against raw shard bytes. |
-// verifyManifestShardMAC 用原始分片字节校验一个分片的旁挂文件。
-func verifyManifestShardMAC(mac *metadataMAC, index int, raw, macRaw []byte) error {
-	if len(macRaw) < manifestMACHeaderSize || (len(macRaw)-manifestMACHeaderSize)%manifestMACSize != 0 {
-		return errs.Detail(ErrAuth, "manifest .mac %[1]d has invalid length %[2]d | MANIFEST .mac %[1]d 长度 %[2]d 非法",
+// decodeManifestMACFile parses one .mac sidecar's header and tag count. |
+// decodeManifestMACFile 解析一个 .mac 旁挂文件的头部与标签数量。
+func decodeManifestMACFile(index int, macRaw []byte) (manifestMACHeader, int, int, error) {
+	var zero manifestMACHeader
+	version, chained := manifestMACFileVersion(macRaw)
+	if version == 0 {
+		return zero, 0, 0, errs.Detail(ErrAuth,
+			"manifest .mac %[1]d has no valid magic | MANIFEST .mac %[1]d 缺少有效 magic", index)
+	}
+	headerSize := manifestMACHeaderSize
+	if chained {
+		headerSize = manifestMACV10HeaderSize
+	}
+	if len(macRaw) < headerSize || (len(macRaw)-headerSize)%manifestMACSize != 0 {
+		return zero, 0, 0, errs.Detail(ErrAuth, "manifest .mac %[1]d has invalid length %[2]d | MANIFEST .mac %[1]d 长度 %[2]d 非法",
 			index, len(macRaw))
 	}
-	h, err := decodeManifestMACHeader(macRaw[:manifestMACHeaderSize])
+	h, err := decodeManifestMACHeader(macRaw[:headerSize])
+	if err != nil {
+		return zero, 0, 0, err
+	}
+	if h.shardIndex != uint32(index) {
+		return zero, 0, 0, errs.Detail(ErrAuth,
+			"manifest .mac %[1]d claims shard %[2]d | MANIFEST .mac %[1]d 声称分片 %[2]d",
+			index, h.shardIndex)
+	}
+	tags := (len(macRaw) - headerSize) / manifestMACSize
+	return h, headerSize, tags, nil
+}
+
+// verifyManifestShardMAC verifies one shard's sidecar against raw shard bytes,
+// selecting the v10 chained layout or the legacy v9 stream by version. |
+// verifyManifestShardMAC 用原始分片字节校验一个分片的旁挂文件，按版本选择 v10
+// 链式布局或旧 v9 标签流。
+func verifyManifestShardMAC(mac *metadataMAC, index int, raw, macRaw []byte) error {
+	if len(raw) < int(manifestHeaderSize) {
+		return nil
+	}
+	h, headerSize, tags, err := decodeManifestMACFile(index, macRaw)
 	if err != nil {
 		return err
 	}
-	if h.shardIndex != uint32(index) {
-		return errs.Detail(ErrAuth, "manifest .mac %[1]d claims shard %[2]d | MANIFEST .mac %[1]d 声称分片 %[2]d",
-			index, h.shardIndex)
-	}
 	records := len(raw) / int(manifestHeaderSize)
-	tags := (len(macRaw) - manifestMACHeaderSize) / manifestMACSize
+	if h.version >= manifestMACChainedMinFormatVersion {
+		return verifyManifestShardMACV10(mac, index, raw, macRaw, h, headerSize, tags)
+	}
 	if tags != records {
 		return errs.Detail(ErrAuth, "manifest .mac %[1]d has %[2]d tags for %[3]d records | MANIFEST .mac %[1]d 有 %[2]d 个标签但记录数为 %[3]d",
 			index, tags, records)
@@ -1248,13 +1779,74 @@ func verifyManifestShardMAC(mac *metadataMAC, index int, raw, macRaw []byte) err
 		if rec[mfOffFlags]&manifestFlagMAC == 0 {
 			return errs.Detail(ErrAuth, "manifest shard %[1]d record %[2]d lacks the MAC flag | MANIFEST 分片 %[1]d 记录 %[2]d 缺少 MAC 标志", index, i)
 		}
-		tagOff := manifestMACHeaderSize + i*manifestMACSize
+		tagOff := headerSize + i*manifestMACSize
 		input := manifestMACData(macInput[:], uint32(index), i, h.activeKeyID, rec)
 		if !mac.verify(manifestMACDomain, input, macRaw[tagOff:tagOff+manifestMACSize]) {
 			return errs.Detail(ErrAuth, "manifest shard %[1]d record %[2]d failed MAC verification | MANIFEST 分片 %[1]d 记录 %[2]d MAC 校验失败", index, i)
 		}
 	}
 	return nil
+}
+
+// verifyManifestShardMACV10 checks the chained tag stream, root tag and header
+// seal of one complete shard. |
+// verifyManifestShardMACV10 校验一个完整分片的链式标签流、根标签与头部封印。
+func verifyManifestShardMACV10(mac *metadataMAC, index int, raw, macRaw []byte, h manifestMACHeader, headerSize, tags int) error {
+	records := len(raw) / int(manifestHeaderSize)
+	if uint64(records) != h.recordCount {
+		return errs.Detail(ErrAuth,
+			"manifest shard %[1]d has %[2]d records, header seals %[3]d | MANIFEST 分片 %[1]d 有 %[2]d 条记录，头部封印 %[3]d",
+			index, records, h.recordCount)
+	}
+	if tags != records {
+		return errs.Detail(ErrAuth, "manifest .mac %[1]d has %[2]d tags for %[3]d sealed records | MANIFEST .mac %[1]d 有 %[2]d 个标签但封印记录数为 %[3]d",
+			index, tags, records)
+	}
+	var prev [manifestMACSize]byte
+	var scratch [16 + manifestMACSize + 12 + int(manifestHeaderSize)]byte
+	for i := 0; i < records; i++ {
+		rec := raw[i*int(manifestHeaderSize) : (i+1)*int(manifestHeaderSize)]
+		if rec[mfOffFlags]&manifestFlagMAC == 0 {
+			return errs.Detail(ErrAuth, "manifest shard %[1]d record %[2]d lacks the MAC flag | MANIFEST 分片 %[1]d 记录 %[2]d 缺少 MAC 标志", index, i)
+		}
+		var gotWAL [16]byte
+		copy(gotWAL[:], rec[mfOffWalID:mfOffWalID+16])
+		if gotWAL != h.walID {
+			return errs.Detail(ErrAuth, "manifest shard %[1]d record %[2]d walID mismatch | MANIFEST 分片 %[1]d 记录 %[2]d walID 不匹配", index, i)
+		}
+		tagOff := headerSize + i*manifestMACSize
+		input := manifestMACDataV10(scratch[:], h.walID, prev[:], uint32(index), i, h.activeKeyID, rec)
+		if !mac.verify(manifestMACDomainV10, input, macRaw[tagOff:tagOff+manifestMACSize]) {
+			return errs.Detail(ErrAuth, "manifest shard %[1]d record %[2]d failed chained MAC verification | MANIFEST 分片 %[1]d 记录 %[2]d 链式 MAC 校验失败", index, i)
+		}
+		copy(prev[:], macRaw[tagOff:tagOff+manifestMACSize])
+		if i == 0 && !hmacEqual(prev[:], h.rootTag[:]) {
+			return errs.Detail(ErrAuth, "manifest shard %[1]d root tag mismatch | MANIFEST 分片 %[1]d 根标签不匹配", index)
+		}
+	}
+	if !mac.verify(manifestMACSealDomain,
+		manifestMACSealData(scratch[:manifestMACSealDataSize()], h.walID, uint32(index), h.recordCount, h.activeKeyID, h.rootTag[:], prev[:]),
+		h.sealTag[:]) {
+		return errs.Detail(ErrAuth, "manifest shard %[1]d header seal mismatch | MANIFEST 分片 %[1]d 头部封印不匹配", index)
+	}
+	return nil
+}
+
+// manifestMACSealDataSize returns the fixed seal input length. |
+// manifestMACSealDataSize 返回固定封印输入长度。
+func manifestMACSealDataSize() int { return 16 + 4 + 8 + 4 + 2*manifestMACSize }
+
+// hmacEqual compares two equal-length tags in constant time. |
+// hmacEqual 以常量时间比较两个等长标签。
+func hmacEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var diff byte
+	for i := range a {
+		diff |= a[i] ^ b[i]
+	}
+	return diff == 0
 }
 
 // stageShards copies every live shard into a temporary directory under the
@@ -1459,15 +2051,21 @@ func readManifestDigest(dir string, fileMode os.FileMode) ([32]byte, error) {
 	return digestManifestData(data)
 }
 
-// hasValidManifestAfter searches for a valid record after off. | hasValidManifestAfter
-// 在 off 之后搜索一条有效记录。
-func hasValidManifestAfter(data []byte, off int) bool {
+// hasValidManifestAfter searches for a valid record after off and reports
+// separately whether it found a CRC-valid record from a newer writer. |
+// hasValidManifestAfter 在 off 之后搜索有效记录，并单独报告是否发现更新写入方的
+// CRC 有效记录。
+func hasValidManifestAfter(data []byte, off int) (valid, future bool) {
 	for ; off+int(manifestHeaderSize) <= len(data); off += int(manifestHeaderSize) {
-		if _, err := decodeManifestRecord(data[off : off+int(manifestHeaderSize)]); err == nil {
-			return true
+		_, err := decodeManifestRecord(data[off : off+int(manifestHeaderSize)])
+		if err == nil {
+			return true, future
+		}
+		if errors.Is(err, ErrUnsupported) {
+			future = true
 		}
 	}
-	return false
+	return false, future
 }
 
 // append writes and synchronizes one record, applying it to memory. | append
@@ -1912,6 +2510,13 @@ func (m *manifest) rewrite(data manifestData) error {
 	if !m.enabled {
 		return nil
 	}
+	// Every record this rewrite emits carries BackupDataVersion. Mirror that in
+	// the view so a subsequent capture sees durable evidence for the current
+	// data version instead of treating the freshly written shards as unlabelled. |
+	// 本次重写写出的每条记录都携带 BackupDataVersion。把这一点同步到视图，使后续
+	// 捕获能看到当前数据版本的持久证据，而不是把刚写出的分片当作未标记。
+	data.dataVersion = BackupDataVersion
+	data.dataVersionSet = true
 	m.appendMu.Lock()
 	defer m.appendMu.Unlock()
 	if m.file != nil {

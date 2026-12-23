@@ -75,6 +75,8 @@ type GroupConfig struct {
 	MaxInflightMsgs          int
 	MaxInflightBytes         int
 	MaxInboundBytes          int64
+	MaxLogBytes              int64
+	MaxLogEntries            uint64
 	SnapshotEntries          uint64
 	SnapshotCatchUpEntries   uint64
 	SnapshotChunkBytes       int
@@ -112,6 +114,7 @@ func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, tr
 		MaxProposalBytes: g.MaxProposalBytes,
 		MaxInflightMsgs:  g.MaxInflightMsgs, MaxInflightBytes: g.MaxInflightBytes,
 		MaxInboundBytes: g.MaxInboundBytes,
+		MaxLogBytes:     g.MaxLogBytes, MaxLogEntries: g.MaxLogEntries,
 		SnapshotEntries: g.SnapshotEntries, SnapshotCatchUpEntries: g.SnapshotCatchUpEntries,
 		SnapshotChunkBytes:       g.SnapshotChunkBytes,
 		SnapshotAutoChunkBytes:   g.SnapshotAutoChunkBytes,

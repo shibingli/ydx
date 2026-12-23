@@ -104,7 +104,24 @@ func (w *WAL) prepareUserRecord(p *preparedRecord, active *segment, off int64, r
 	isRef := false
 	var refOffset uint64
 	p.ordinary = true
-	if w.opts.dedupEnabled && len(rec.Data) >= w.opts.dedup.MinBytes && len(rec.Data) > dedupRefBlockSize {
+	// The parallel prepass already hashed dedup candidates and resolved
+	// references against the unchanged table; reuse that decision so the serial
+	// and parallel paths take the identical branch. | 并行预计算阶段已对去重候选
+	// 求摘要并在未变的表上解析引用；复用该决策，使串行与并行路径走完全相同的
+	// 分支。
+	pre := ctx.parWork()
+	if pre != nil {
+		if pre.hasDigest {
+			p.digest = pre.digest
+			p.hasDigest = true
+		}
+		if pre.isRef {
+			isRef = true
+			refOffset = pre.refOffset
+			headerFlags |= recordFlagDedupRef
+			p.ordinary = false
+		}
+	} else if w.opts.dedupEnabled && len(rec.Data) >= w.opts.dedup.MinBytes && len(rec.Data) > dedupRefBlockSize {
 		p.digest = digestKeyData(w.hashAlg, rec.Key, rec.Data)
 		p.hasDigest = true
 		// Dedup references are forbidden inside transactions by the v1 format;
@@ -125,9 +142,9 @@ func (w *WAL) prepareUserRecord(p *preparedRecord, active *segment, off int64, r
 	p.isRef = isRef
 	p.refOffset = refOffset
 	if ctx.staged {
-		return w.prepareUserRecordStaged(p, active, off, rec, lsn, txnID, headerFlags, keyLen, dataLen, ctx)
+		return w.prepareUserRecordStaged(p, active, off, rec, lsn, txnID, headerFlags, keyLen, dataLen, ctx, pre)
 	}
-	return w.prepareUserRecordDirect(p, active, off, rec, lsn, txnID, headerFlags, keyLen, dataLen, ctx)
+	return w.prepareUserRecordDirect(p, active, off, rec, lsn, txnID, headerFlags, keyLen, dataLen, ctx, pre)
 }
 
 // prepareUserRecordDirect encodes one user record on the low-overhead direct
@@ -135,7 +152,7 @@ func (w *WAL) prepareUserRecord(p *preparedRecord, active *segment, off int64, r
 // from the batch arena; caller slices stay zero-copy whenever possible. |
 // prepareUserRecordDirect 在低开销直写路径上编码一条用户记录。加密、压缩与去重
 // 引用的负载缓冲来自批次复用区；调用方切片尽可能保持零拷贝。
-func (w *WAL) prepareUserRecordDirect(p *preparedRecord, active *segment, off int64, rec Record, lsn, txnID uint64, headerFlags uint16, keyLen, dataLen uint32, ctx *batchWriteCtx) (*preparedRecord, error) {
+func (w *WAL) prepareUserRecordDirect(p *preparedRecord, active *segment, off int64, rec Record, lsn, txnID uint64, headerFlags uint16, keyLen, dataLen uint32, ctx *batchWriteCtx, pre *parWork) (*preparedRecord, error) {
 	var payload []byte
 	var plain []byte
 	compressed := false
@@ -146,6 +163,20 @@ func (w *WAL) prepareUserRecordDirect(p *preparedRecord, active *segment, off in
 			return nil, errBatchArenaExhausted
 		}
 		payload = encodeDedupRefPayloadInto(buf, rec.Key, dedupRef{offset: p.refOffset, hashAlg: byte(w.hashAlg), digest: p.digest})
+	} else if pre != nil {
+		// Reuse the parallel prepass result. A codec failure recorded there is
+		// surfaced at this exact record so isolation matches the serial path. |
+		// 复用并行预计算结果。预计算阶段记录的 codec 失败在完全相同的记录上抛出，
+		// 使隔离行为与串行路径一致。
+		if pre.err != nil {
+			return nil, pre.err
+		}
+		if pre.compressed {
+			payload = pre.out
+			compressed = true
+			codec = pre.codec
+			headerFlags |= recordFlagCompressed
+		}
 	} else if w.compressEligible(len(rec.Key), len(rec.Data)) {
 		if codecImpl, err := w.opts.compression.lookup(w.opts.compression.Active); err == nil && codecImpl != nil {
 			plain = ctx.plainKeyData(rec.Key, rec.Data)
@@ -168,7 +199,12 @@ func (w *WAL) prepareUserRecordDirect(p *preparedRecord, active *segment, off in
 			}
 		}
 	}
-	if w.encrypted && plain == nil && !p.isRef {
+	// On the deferred path no single plaintext scratch is built here: the seal
+	// phase concatenates key||data in a per-chunk buffer, so one batch never
+	// aliases every record's plaintext onto the same slice. | 推迟路径不在此构建
+	// 单一明文暂存：封装阶段在逐分块缓冲中拼接 key||data，避免整批记录的明文
+	// 都别名到同一块切片。
+	if w.encrypted && !ctx.parSeal && plain == nil && !p.isRef {
 		plain = ctx.plainKeyData(rec.Key, rec.Data)
 	}
 	headerLen := recordHeaderSize
@@ -188,14 +224,27 @@ func (w *WAL) prepareUserRecordDirect(p *preparedRecord, active *segment, off in
 		if plainText == nil {
 			plainText = plain
 		}
-		binaryPutHeader(p.header[:], uint32(headerLen+len(plainText)+aeadTagSize), lsn, rec.Timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
+		plainLen := len(plainText)
+		if plainText == nil {
+			plainLen = len(rec.Key) + len(rec.Data)
+		}
+		binaryPutHeader(p.header[:], uint32(headerLen+plainLen+aeadTagSize), lsn, rec.Timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
 		copy(p.header[recOffNonce:], p.nonce[:])
-		aad := buildAAD(w.aadScratch[:0], w.walID, active.seq, off, p.header[4:headerLen])
-		out, ok := ctx.allocOut(len(plainText) + aeadTagSize)
+		out, ok := ctx.allocOut(plainLen + aeadTagSize)
 		if !ok {
 			return nil, errBatchArenaExhausted
 		}
-		payload = ctx.bwk.aead.Seal(out[:0], p.nonce[:], plainText, aad)
+		if ctx.parSeal {
+			// The offset, header, and nonce are final now; only the AEAD call
+			// and the ciphertext CRC wait for the parallel seal phase. |
+			// 此时偏移、头部与 nonce 已确定；只有 AEAD 调用与密文 CRC 留到并行
+			// 封装阶段。
+			payload = out
+			ctx.par.tasks = append(ctx.par.tasks, parSealTask{p: p, plain: plainText, key: rec.Key, data: rec.Data})
+		} else {
+			aad := buildAAD(w.aadScratch[:0], w.walID, active.seq, off, p.header[4:headerLen])
+			payload = ctx.bwk.aead.Seal(out[:0], p.nonce[:], plainText, aad)
+		}
 	} else {
 		p.headerLen = recordHeaderSize
 		if payload != nil {
@@ -227,7 +276,9 @@ func (w *WAL) prepareUserRecordDirect(p *preparedRecord, active *segment, off in
 			p.parts[0], p.parts[1], p.parts[2], p.nparts = p.header[:headerLen], rec.Key, rec.Data, 3
 		}
 	}
-	p.fillRecordCRC(w.crcCombineMin())
+	if !ctx.parSeal {
+		p.fillRecordCRC(w.crcCombineMin())
+	}
 	return p, nil
 }
 
@@ -236,7 +287,7 @@ func (w *WAL) prepareUserRecordDirect(p *preparedRecord, active *segment, off in
 // segment checksum is computed once for the whole stream by the caller. |
 // prepareUserRecordStaged 把一条用户记录直接编码进连续的暂存流。记录 CRC 对连续
 // 字节做一次扫描；分段校验由调用方对整个流一次计算。
-func (w *WAL) prepareUserRecordStaged(p *preparedRecord, active *segment, off int64, rec Record, lsn, txnID uint64, headerFlags uint16, keyLen, dataLen uint32, ctx *batchWriteCtx) (*preparedRecord, error) {
+func (w *WAL) prepareUserRecordStaged(p *preparedRecord, active *segment, off int64, rec Record, lsn, txnID uint64, headerFlags uint16, keyLen, dataLen uint32, ctx *batchWriteCtx, pre *parWork) (*preparedRecord, error) {
 	headerLen := recordHeaderSize
 	tag := 0
 	if w.encrypted {
@@ -256,6 +307,20 @@ func (w *WAL) prepareUserRecordStaged(p *preparedRecord, active *segment, off in
 	if p.isRef {
 		payload = encodeDedupRefPayloadInto(payload, rec.Key, dedupRef{offset: p.refOffset, hashAlg: byte(w.hashAlg), digest: p.digest})
 		plainText = payload
+	} else if pre != nil {
+		// Copy the prepass result into the contiguous staged stream instead of
+		// recompressing on the writer goroutine. | 把预计算结果复制进连续暂存流，
+		// 而不是在写协程上重新压缩。
+		if pre.err != nil {
+			return nil, pre.err
+		}
+		if pre.compressed {
+			compressed = true
+			codec = pre.codec
+			headerFlags |= recordFlagCompressed
+			payload = append(payload[:0], pre.out...)
+			plainText = payload
+		}
 	} else if w.compressEligible(len(rec.Key), len(rec.Data)) {
 		if codecImpl, err := w.opts.compression.lookup(w.opts.compression.Active); err == nil && codecImpl != nil {
 			plain := ctx.plainKeyData(rec.Key, rec.Data)
@@ -290,6 +355,24 @@ func (w *WAL) prepareUserRecordStaged(p *preparedRecord, active *segment, off in
 		binaryPutHeader(p.header[:], uint32(size), lsn, rec.Timestamp, txnID, keyLen, dataLen, headerFlags, diskCipher(ctx.bwk.suite), codec, ctx.bwk.id)
 		copy(p.header[recOffNonce:], p.nonce[:])
 		copy(header, p.header[:headerLen])
+		if ctx.parSeal {
+			// The staged position is final, but the AEAD call and the record CRC
+			// wait for a parallel pass over the contiguous stream. | 暂存位置已
+			// 确定，但 AEAD 调用与记录 CRC 留到对连续流的并行处理阶段。
+			record := region[:headerLen+len(plainText)+aeadTagSize]
+			ctx.truncateStaged(stagedStart + len(record))
+			ctx.par.stagedTasks = append(ctx.par.stagedTasks, parStagedTask{
+				record: record, headerLen: headerLen, plainLen: len(plainText),
+				off: off, nonce: p.nonce,
+			})
+			p.size = len(record)
+			p.headerLen = headerLen
+			p.payload = payload
+			p.compressed = compressed
+			p.codec = codec
+			p.parts[0], p.nparts = record, 1
+			return p, nil
+		}
 		aad := buildAAD(w.aadScratch[:0], w.walID, active.seq, off, header[recOffSize:headerLen])
 		payload = ctx.bwk.aead.Seal(payload[:0], p.nonce[:], plainText, aad)
 	} else {
@@ -344,12 +427,20 @@ func (w *WAL) prepareControlRecord(p *preparedRecord, active *segment, off int64
 		p.headerLen = headerLen
 		binaryPutHeader(p.header[:], uint32(headerLen+len(payload)+aeadTagSize), lsn, timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
 		copy(p.header[recOffNonce:], p.nonce[:])
-		aad := buildAAD(w.aadScratch[:0], w.walID, active.seq, off, p.header[4:headerLen])
 		buf, ok := ctx.allocOut(len(payload) + aeadTagSize)
 		if !ok {
 			return nil, errBatchArenaExhausted
 		}
-		out = ctx.bwk.aead.Seal(buf[:0], p.nonce[:], payload, aad)
+		if ctx.parSeal {
+			// Transaction controls follow the same deferred schedule as user
+			// records, keeping the batch CRC contribution in record order. |
+			// 事务控制记录与用户记录使用同一推迟调度，保持批次 CRC 贡献按记录顺序。
+			out = buf
+			ctx.par.tasks = append(ctx.par.tasks, parSealTask{p: p, plain: payload})
+		} else {
+			aad := buildAAD(w.aadScratch[:0], w.walID, active.seq, off, p.header[4:headerLen])
+			out = ctx.bwk.aead.Seal(buf[:0], p.nonce[:], payload, aad)
+		}
 	} else {
 		p.headerLen = recordHeaderSize
 		binaryPutHeader(p.header[:], uint32(recordHeaderSize+len(payload)), lsn, timestamp, txnID, keyLen, dataLen, headerFlags, cipher, codec, keyID)
@@ -357,9 +448,11 @@ func (w *WAL) prepareControlRecord(p *preparedRecord, active *segment, off int64
 	}
 	p.size = int(binary.LittleEndian.Uint32(p.header[recOffSize:]))
 	p.payload = out
-	// Control payloads are tiny; a direct scan is cheaper than CRC combination. |
-	// 控制负载很小，直接扫描比 CRC 合并更便宜。
-	fillRecordCRCPartsDirect(p.header[:headerLen], out)
+	if !ctx.parSeal {
+		// Control payloads are tiny; a direct scan is cheaper than CRC
+		// combination. | 控制负载很小，直接扫描比 CRC 合并更便宜。
+		fillRecordCRCPartsDirect(p.header[:headerLen], out)
+	}
 	p.parts[0], p.parts[1], p.nparts = p.header[:headerLen], out, 2
 	return p, nil
 }

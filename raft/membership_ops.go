@@ -2,6 +2,7 @@ package raft
 
 import (
 	"github.com/shibingli/ydx/errs"
+	ydlog "github.com/shibingli/ydx/log"
 )
 
 // handleProposalIntake drains a bounded number of proposal batches per wakeup so
@@ -120,7 +121,14 @@ func (n *Node) applyLeaderPersist(term, epoch, index uint64) {
 }
 
 // appendNormalChunk appends one already byte-bounded chunk and persists it as
-// one batch. | appendNormalChunk 追加一个已按字节限定的分块并作为一批持久化。
+// one batch. A chunk rejected by the in-memory log budget is split in half and
+// retried so a batch larger than the remaining room does not discard proposals
+// that would fit individually; a single proposal that can never fit fails with
+// ErrTooLarge and a transient capacity rejection fails with ErrBusy, both
+// retryable by the caller. | appendNormalChunk 追加一个已按字节限定的分块并作为
+// 一批持久化。被内存日志预算拒绝的分块会二分重试，使大于剩余空间的分批不会丢弃本可
+// 单独容纳的提案；永远放不下的单条提案以 ErrTooLarge 失败，临时容量拒绝以 ErrBusy
+// 失败，调用方均可重试。
 func (n *Node) appendNormalChunk(batch []*proposal) {
 	if len(batch) == 0 {
 		return
@@ -139,16 +147,26 @@ func (n *Node) appendNormalChunk(batch []*proposal) {
 	entries := make([]Entry, len(batch))
 	for i, p := range batch {
 		entries[i] = Entry{Index: last + 1 + uint64(i), Term: n.term, Type: EntryNormal, Data: p.data}
-		p.future.index.Store(entries[i].Index)
-		p.future.term.Store(n.term)
-		n.futures.add(p.future)
 	}
 	if err := n.log.append(entries); err != nil {
+		if len(batch) > 1 && isLogBudgetError(err) {
+			mid := len(batch) / 2
+			n.appendNormalChunk(batch[:mid])
+			n.appendNormalChunk(batch[mid:])
+			return
+		}
 		for _, p := range batch {
 			n.failProposal(p, errs.Wrap(err, ErrProposalDropped))
 		}
-		n.fatal(err)
+		if !isLogBudgetError(err) {
+			n.fatal(err)
+		}
 		return
+	}
+	for i, p := range batch {
+		p.future.index.Store(entries[i].Index)
+		p.future.term.Store(n.term)
+		n.futures.add(p.future)
 	}
 	n.metrics.proposals.Add(uint64(len(batch)))
 	n.metrics.proposalBatches.Add(1)
@@ -216,7 +234,14 @@ func (n *Node) handleConfProposal(p *proposal) {
 	entry := Entry{Index: n.log.lastIndex + 1, Term: n.term, Type: EntryConfChange, Data: data}
 	if err := n.log.append([]Entry{entry}); err != nil {
 		n.failProposal(p, errs.Wrap(err, ErrProposalDropped))
-		n.fatal(err)
+		// A log budget rejection is retryable backpressure, not a storage or
+		// protocol failure: the configuration above was computed but never
+		// assigned, so it is safe to leave the node running. | 日志预算拒绝是可重试的
+		// 背压，而非存储或协议故障：上面的配置只计算未赋值，因此可以安全地让节点继续
+		// 运行。
+		if !isLogBudgetError(err) {
+			n.fatal(err)
+		}
 		return
 	}
 	oldJoint := n.conf.joint()
@@ -283,7 +308,15 @@ func (n *Node) maybeAutoLeave() {
 	}
 	entry := Entry{Index: n.log.lastIndex + 1, Term: n.term, Type: EntryConfChange, Data: data}
 	if err := n.log.append([]Entry{entry}); err != nil {
-		n.fatal(err)
+		if isLogBudgetError(err) {
+			// The joint configuration stays in place until a later commit or
+			// compaction makes room; the automatic leave retries then. | 联合配置会
+			// 保留到后续提交或压缩腾出空间；届时自动离开会重试。
+			n.logf("warn", "raft deferred auto-leave: log budget exhausted | raft 自动离开延后：日志预算耗尽",
+				ydlog.Uint64("node", uint64(n.id)))
+		} else {
+			n.fatal(err)
+		}
 		return
 	}
 	next, err := n.conf.apply(cc)

@@ -35,14 +35,21 @@ const (
 	// caller handing over a network-sized batch cannot allocate unbounded memory. |
 	// 单个 AppendBatch 请求在写入方分组前就分配自己的 arena。用独立于分组上限的
 	// 请求上限约束它，避免调用方直接传入网络级大批次导致无界内存分配。
-	defaultAppendBatchMaxRecords             = 1 << 20
-	defaultAppendBatchMaxBytes               = int64(64 << 20)
-	defaultMaxWritevParts                    = 512
-	defaultIndexIntervalBytes                = 32 << 10
-	defaultIndexRecordsPerEntry              = 64
-	defaultCheckpointBytes                   = int64(8 << 20)
-	defaultIndexCacheBytes                   = int64(64 << 20)
-	defaultReadFDCacheSize                   = 32
+	defaultAppendBatchMaxRecords = 1 << 20
+	defaultAppendBatchMaxBytes   = int64(64 << 20)
+	defaultMaxWritevParts        = 512
+	defaultIndexIntervalBytes    = 32 << 10
+	defaultIndexRecordsPerEntry  = 64
+	defaultCheckpointBytes       = int64(8 << 20)
+	defaultIndexCacheBytes       = int64(64 << 20)
+	// defaultReadFDCacheSize keeps enough sealed segments open that a random
+	// reader does not evict on every access. At the default 64 MiB segment size,
+	// 32 entries covered only 2 GiB, so larger WALs paid an open/close per read;
+	// 128 covers 8 GiB while staying well below typical descriptor limits. |
+	// defaultReadFDCacheSize 让足够多的封段保持打开，避免随机读每次访问都淘汰。默认
+	// 64 MiB 段下 32 个条目只覆盖 2 GiB，更大的 WAL 每次读取都要开关文件；128 覆盖
+	// 8 GiB，同时远低于常见描述符上限。
+	defaultReadFDCacheSize                   = 128
 	defaultManifestShardRecords              = 4096
 	defaultManifestCompactRatio              = 0.5
 	defaultManifestGapProbeMax               = 64
@@ -147,6 +154,12 @@ type options struct {
 	durableHighWater             bool
 	allowUnauthenticatedMetadata bool
 	resetStaleHighWater          bool
+	// allowLegacyBackupSegments relaxes the restore requirement that every
+	// segment entry carries a data-version 3 HMAC. It exists only for an explicit
+	// one-time restore of a v1/v2 snapshot and must never be set implicitly. |
+	// allowLegacyBackupSegments 放宽“每个分段条目必须携带数据版本 3 HMAC”的恢复
+	// 要求。它只用于显式的一次性 v1/v2 快照恢复，绝不能被隐式设置。
+	allowLegacyBackupSegments bool
 }
 
 // Option customizes Open. | Option 定制 Open 行为。
@@ -562,6 +575,20 @@ func WithRollbackGuard(guard RollbackGuard) Option {
 // 改写 firstLSN 并触发恢复期删段。
 func WithAllowUnauthenticatedMetadata(enabled bool) Option {
 	return func(o *options) { o.allowUnauthenticatedMetadata = enabled }
+}
+
+// WithAllowLegacyBackupSegments permits RestoreBackup to restore a BACKUP.snap
+// whose data version predates 3, when the snapshot carries no per-segment HMAC.
+// It is a deliberate one-time downgrade for migrating old backups: the snapshot
+// itself must still authenticate under the metadata key, and every segment is
+// CRC-verified before publication. It never applies to RestoreDir (which has no
+// key policy) and should not stay enabled after the old backups are restored. |
+// WithAllowLegacyBackupSegments 允许 RestoreBackup 恢复数据版本早于 3、没有逐段
+// HMAC 的 BACKUP.snap。这是为迁移旧备份而显式选择的一次性降级：快照本身仍必须在
+// 元数据密钥下认证，每个分段在发布前仍做 CRC 校验。它不适用于 RestoreDir（没有
+// 密钥策略），旧备份恢复完成后不应继续启用。
+func WithAllowLegacyBackupSegments(enabled bool) Option {
+	return func(o *options) { o.allowLegacyBackupSegments = enabled }
 }
 
 // WithResetStaleHighWater permits discarding a structurally valid TAIL that

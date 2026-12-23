@@ -54,7 +54,7 @@ func main() {
 | 低 RTO | MANIFEST 分片 + 段摘要 + 检查点侧车，启动不扫描全部历史；恢复与索引重建使用 256 KiB 缓冲顺序扫描，而非每条记录两次位置读 |
 | 事务 | 日志级 ACID；快照隔离；声明键的 Serializable OCC |
 | 加密 | AES-256-GCM / SM4-GCM；HKDF 派生；KCV 检测同 ID 换钥 |
-| 元数据认证 | 可选显式密钥或加密密钥环派生；META/锚点/TAIL/`.idx`/`.bak`/`BACKUP.snap` 与 v9 MANIFEST `.mac` 的截断 HMAC-SHA256 |
+| 元数据认证 | 可选显式密钥或加密密钥环派生；META/锚点/TAIL/`.idx`/`.bak`/`BACKUP.snap`、v10 MANIFEST `.mac`（链式+封印）与段 `.att` 的 HMAC-SHA256；备份段另有内容 HMAC |
 | 持久高水位 | 可选独立双槽 `TAIL`；外部截断或旧副本回滚返回 `ErrLSNRollback`，默认关闭 |
 | 压缩 | 内置记录级 flate；可通过 `Codec` 接口注册 zstd 等其他算法 |
 | 去重 | 段内内容去重 + `AppendOnce` 幂等 LRU |
@@ -71,11 +71,12 @@ func main() {
 ## 磁盘格式版本（统一，强制）
 
 所有磁盘产物——段头、MANIFEST 记录、META 槽、恢复锚点、TAIL 槽、`.idx` 侧车、
-`.bak` 标记与 `BACKUP.snap`——共享同一个 `FormatVersion`（当前 **9**），并在各自
-`flags` 的最高位写统一标记 `formatFlagUnified`。不再有按产物各自编号的版本号。
+`.bak` 标记、`BACKUP.snap` 与段认证旁挂 `.att`——共享同一个 `FormatVersion`
+（当前 **10**），并在各自 `flags` 的最高位写统一标记 `formatFlagUnified`。不再有
+按产物各自编号的版本号。
 
 - **写方**总是写当前最高版本；无 MAC 时只清认证标志，不降版本。
-- **读方**接受 `[FormatVersion-3, FormatVersion]`（当前 `[6, 9]`）；窗口之外、
+- **读方**接受 `[FormatVersion-3, FormatVersion]`（当前 `[7, 10]`）；窗口之外、
   缺少统一标记或未知 `flags` 一律 `ErrUnsupported` 失败关闭。
 - 统一之前的分散版本（META v3、侧车 v3、锚点 v2、`BACKUP.snap` v8 等）不在读取
   范围内：本仓库不携带历史数据，旧目录需用旧版本导出后重建。
@@ -87,11 +88,13 @@ func main() {
 
 `BACKUP.snap`、`.bak` 标记与 MANIFEST 记录同时携带两个版本：
 
-- **`FormatVersion`**（容器格式版本）：描述字节布局、尾部与标志位置；当前 **9**。
+- **`FormatVersion`**（容器格式版本）：描述字节布局、尾部与标志位置；当前 **10**。
 - **`BackupDataVersion`**（备份数据语义版本）：描述分段/LSN/高水位/缺口字段的含义
-  与恢复规则；当前 **2**，存放在快照头部保留区（`bsOffReserved`）、`.bak` 标记的
+  与恢复规则；当前 **3**，存放在快照头部保留区（`bsOffReserved`）、`.bak` 标记的
   保留字段与每条 MANIFEST 记录的保留字段。同一 MANIFEST 内所有记录的数据版本必须
-  一致。
+  一致。v3 在备份段条目末尾增加 32 字节 `SegmentHMAC`（覆盖
+  `walID||seq||size||完整段字节`），使能改写备份段文件的攻击者无法再用 CRC32
+  线性方程伪造内容。
 
 两者独立演进：布局变化提升 `FormatVersion`，数据语义变化提升 `BackupDataVersion`，
 两者都变则同时提升。写方总是写两者最高值；读方分别接受
@@ -102,12 +105,16 @@ func main() {
 数据版本迁移：提升 `BackupDataVersion` 时必须为兼容窗口内的每个旧版本保留转换器
 （`convertManifestDataVersion` / `convertBackupSetDataVersion`），且只允许提升到
 当前版本；目标为其它版本、来源为窗口外或未来版本都返回 `ErrUnsupported`，不得
-panic。`v1→v2` 是恒等转换：v2 只增加持久见证与强制校验，不改变任何字段含义或恢复
-规则。可写 `Open` 对旧数据版本先转换、再随格式版本重写全部分片（迁移摘要必须与
-转换后的视图一致）；只读 `Open` 允许读取旧数据版本且不重写。`EncodeBackupSet` 先
-转换显式旧数据版本再写当前版本，未设置（0）按当前版本处理；恢复接受窗口内的旧数据
-版本并在发布前转换。捕获要求 MANIFEST 视图已是当前数据版本，否则 poison 并拒绝
-发布；数据版本达到 3 起还要求 MANIFEST 持久证据。
+panic。`v1→v2` 与 `v2→v3` 都是恒等转换：字段含义与恢复规则不变，v2 增加持久见证
+与强制校验，v3 增加段级 HMAC。可写 `Open` 对旧数据版本先转换、再随格式版本重写
+全部分片（迁移摘要必须与转换后的视图一致）；只读 `Open` 允许读取旧数据版本且不
+重写。`EncodeBackupSet` 先转换显式旧数据版本再写当前版本，未设置（0）按当前版本
+处理；恢复接受窗口内的旧数据版本并在发布前转换。捕获要求 MANIFEST 视图已是当前
+数据版本，否则 poison 并拒绝发布。
+
+旧快照（v1/v2）没有段级 HMAC，恢复时必须显式传入
+`WithAllowLegacyBackupSegments`，否则返回 `ErrAuth`；显式允许时仍会校验 CRC 并
+重建段 `.att`。v3 快照缺少段 HMAC 直接失败关闭，不得静默降级。
 
 严格性例外：`.bak` 标记只接受**当前**容器版本与当前数据版本，旧标记视为过期并触发
 安全重传（标记是可再生成的凭据，不做就地迁移）。恢复会把窗口内的旧段头迁移为当前
@@ -134,10 +141,12 @@ TAIL。
    判断；数据一致性由上层共识/状态机负责。
 5. 切换后不再写旧版本；旧版本产物只读，直到被保留策略回收。
 
-当前统一版本为 9，兼容窗口为 `[6, 9]`。v8→v9 的迁移已实现：读取并校验 v6–v8
-记录后，以 v9 重写全部分片并生成 `.mac` 标签流，随后重读规范摘要并逐条校验
-`.mac` 才对外服务；摘要不一致或认证失败会恢复暂存分片，旧分片保持权威。迁移测试
-覆盖 8→9（含 MAC、检查点摘要与旧数据版本 1）、窗口边界 6/9 与窗口外拒绝。
+当前统一版本为 10，兼容窗口为 `[7, 10]`。v7–v9→v10 的迁移已实现：读取并校验旧
+记录后，以 v10 重写全部分片并生成链式 `.mac`，再重读规范摘要、逐条校验链与封印；
+封段逐段扫描一次并写 `.att`，重读校验后置 `metaFlagAttested` 粘性位。任何摘要、
+标签或 `.att` 不一致都恢复旧数据并拒绝服务。v9 的 24 字节 `.mac` 头在窗口内仍可
+读取（无链、无封印），下次可写打开迁移为 v10。迁移测试覆盖 7/8/9→10、v9 MAC
+窗口、检查点摘要、备份数据版本 1/2→3、只读不重写与窗口外拒绝。
 
 ### 迁移报告与多副本校验
 
@@ -388,20 +397,30 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   原保留区 100..124，锚点、快照与侧车标签追加在 CRC 之后，`.bak` 把标签放在 CRC 之前
   并让 CRC 覆盖标签，MANIFEST 标签写入独立 `.mac` 旁挂文件；**既有槽、120 字节记录
   步长与文件大小不变**。
-- MANIFEST v9 `.mac`：每个 `NNNNNNNN.mf` 对应 `NNNNNNNN.mac`，头部 24 字节（magic
-  `YDXMFM01`、`FormatVersion`、`flags`（统一位 + MAC 位）、分片索引、活动密钥 ID、
-  头部 CRC），其后每条记录一个 24 字节标签。标签域分离为
-  `ydx/wal/manifest/mac/v1`，输入绑定 `分片索引 || 记录索引 || 活动密钥 ID || 记录
-  字节`，因此重排记录、跨分片搬移或改写头部字段都会校验失败。记录 `flags` 的 bit 6
-  表示该分片带 `.mac`；写方仅在启用元数据 MAC 时置位并写旁挂文件，无密钥时不写、
-  不置位。追加、轮转、压缩、重写与迁移全部生成一致的分片/标签对；迁移后先校验
-  `.mac` 再切换。
-- 读方：启用 MAC 时逐分片校验 `.mac` 与每条标签。CRC、分片索引、密钥 ID 不符或
-  标签数量多于记录数时以 `ErrAuth` 失败关闭；标签数量少于记录数（分片 fsync 与
-  `.mac` fsync 之间的崩溃窗口）只让 MANIFEST 未认证，回退目录扫描并由可写打开重建。
-  `.mac` 完全缺失同样只使 MANIFEST 未认证，绝不误判为损坏。认证成功的
-  MANIFEST 是可信见证：分段成员、退休水位、封印同步证据与 `firstLSN`/`commitSeq`
-  可来自它并驱动恢复快路径；未认证的 MANIFEST 仍不得驱动成员、退休、删除或水位。
+- MANIFEST v10 `.mac`：每个 `NNNNNNNN.mf` 对应 `NNNNNNNN.mac`，头部为 **256 字节
+  双 128 字节槽**（magic `YDXMFM01`、版本/标志、walID、分片索引、记录数、rootTag、
+  sealTag、活动密钥 ID、槽 CRC；崩溃只撕裂一个槽）。其后每条记录一个 24 字节标签。
+  标签域分离为 `ydx/wal/manifest/mac/v2`，输入绑定
+  `walID || 前一条 tag || 分片索引 || 记录索引 || 活动密钥 ID || 记录字节`，形成
+  链；`sealTag` 覆盖 `walID + 分片 + 记录数 + keyID + rootTag + 最后一条 tag`。
+  因此重排、跨分片搬移、尾部截断、整分片删除或改写头部字段都会失败关闭。记录
+  `flags` 的 bit 6 表示该分片带 `.mac`；写方仅在启用元数据 MAC 时置位并写旁挂
+  文件。追加、轮转、压缩、重写、迁移与 `SetActiveKey` 全部生成/重签链与封印。
+- 读方：启用 MAC 时逐分片校验槽 CRC、链、rootTag 与 sealTag。CRC、分片索引、
+  密钥 ID、链或封印不符，或标签数量多于封印计数时以 `ErrAuth` 失败关闭；写方在
+  分片 fsync 与 `.mac` fsync 之间崩溃留下的短标签流、非 24 字节边界的撕裂槽只让
+  MANIFEST 未认证，回退目录扫描并由可写打开重建。`.mac` 完全缺失同样只使 MANIFEST
+  未认证，绝不误判为损坏。认证成功的 MANIFEST 是可信见证：分段成员、退休水位、
+  封印同步证据与 `firstLSN`/`commitSeq` 可来自它并驱动恢复快路径；未认证的
+  MANIFEST 仍不得驱动成员、退休、删除或水位。v9 的 24 字节头无链分支在窗口内只读
+  兼容，写方不再生成。
+- 段认证 `.att`：每个封段 `NNNNNNNN.wal` 对应 128 字节 `NNNNNNNN.att`（magic
+  `YDXSAT01`、版本/标志、seq、baseLSN、createdNano、size、walID、segmentCRC、
+  headerCRC、keyID、32 字节 HMAC，域 `ydx/wal/segment/v1`）。封段在数据 fsync 后、
+  侧车与 MANIFEST 之前写入并同步；`metaFlagAttested` 粘性位表示全部封段已认证，
+  置位后缺失/不匹配的 `.att` 以 `ErrAuth` 失败关闭。可写打开迁移 v7–v9 封段时
+  逐段扫描一次、写 `.att`、读回校验并置位；只读打开不写。备份复制 `.att`，恢复
+  重新生成；清理/退休删除；NoSync 下未同步封段不写 `.att`，恢复重扫同步后补写。
 - 覆盖字段：`walID`、`firstLSN`、`nextLSN`、`commitSeq`、`gapFloor`、
   `generation`、`activeKeyID`、KCV、加密/可序列化/哈希标志、TAIL 的全部字段，
   以及备份集的 LSN/seq/walID/分段摘要。锚点标签覆盖头部、缺口列表与 CRC。
@@ -409,7 +428,7 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   `[FormatVersion-3, FormatVersion]`。窗口外、缺少统一标记或未知 `flags` 一律
   `ErrUnsupported`；已认证槽缺少密钥、标签错误，或同一版本上出现未认证的更新槽，
   均以 `ErrAuth` 失败关闭，绝不回退到仅 CRC。
-- 边界与缓解：v9 MANIFEST 记录与 `.mac` 标签绑定，逐条 HMAC 校验；无 `.mac` 的分片
+- 边界与缓解：v10 MANIFEST 记录与链式 `.mac` 标签、封印绑定，逐条 HMAC 校验；无 `.mac` 的分片
   视为未认证，其成员、退休、封印同步证据与水位一概来自目录扫描与已认证
   META/锚点，因此伪造的仅含退休记录的分片既不能隐藏分段、也不能驱动删除或抬高水位。
   已认证 MANIFEST 本身可作为无 META/锚点时的见证，但它不提供单调性：重放旧但合法的
