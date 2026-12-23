@@ -36,6 +36,48 @@ func confStateEqual(a, b ConfState) bool {
 	return true
 }
 
+// dropStaleAppendPersists discards queued append batches whose entries are all
+// covered by an installed snapshot. The snapshot replaces the whole log prefix,
+// so writing those entries first can only delay the snapshot marker and the
+// restore that waits behind it. Their sequence numbers are lower than the
+// marker's, and persist acknowledgements release deferred actions up to the
+// acknowledged sequence, so the dropped callbacks still run in order and observe
+// the new log epoch. Hard-state-only requests are kept: they carry the term and
+// vote. | dropStaleAppendPersists 丢弃已被安装快照覆盖的排队追加批次。快照替换整个
+// 日志前缀，先写这些日志项只会推迟快照标记以及排在它之后的还原。这些请求的序号低于
+// 标记序号，而持久确认会放行截至确认序号的所有延迟动作，因此被丢弃请求的回调仍会按序
+// 运行并观察到新的日志代次。仅含硬状态的请求保留：它们携带任期与选票。
+func (n *Node) dropStaleAppendPersists(index uint64) {
+	if n.immediateStore || index == 0 {
+		return
+	}
+	n.persistMu.Lock()
+	queue := n.persistQueue
+	var freed int64
+	kept := queue[:0]
+	for _, req := range queue {
+		if req != nil && req.batch.Snapshot == nil && !req.markerOnly &&
+			len(req.batch.Entries) > 0 &&
+			req.batch.Entries[len(req.batch.Entries)-1].Index <= index {
+			freed += req.bytes
+			req.batch.Entries = nil
+			continue
+		}
+		kept = append(kept, req)
+	}
+	for i := len(kept); i < len(queue); i++ {
+		queue[i] = nil
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	n.persistQueue = kept
+	n.persistMu.Unlock()
+	if freed > 0 {
+		n.inboundBytes.Add(-freed)
+	}
+}
+
 // handleSnapshot installs a leader snapshot. The image is persisted before the
 // success response; the state machine restore is queued behind the durability
 // barrier so later entries can never be applied before it. | handleSnapshot 安装
@@ -148,6 +190,12 @@ func (n *Node) handleSnapshot(m *Message) {
 	// ack must not resurrect entries the snapshot just discarded. | 使快照替换前
 	// 排队的追加持久化回调失效：它们的确认不得让快照刚丢弃的日志项复活。
 	n.logEpoch++
+	// Entries still queued for durability below the new base can never be read
+	// again. Dropping them keeps the snapshot marker off the slow path behind
+	// obsolete appends, which is what the apply barrier waits on. | 新基点以下仍在
+	// 排队持久化的日志项已不可能再被读取。丢弃它们可让快照标记不必排在失效追加之后，
+	// 而应用屏障正是等待该标记。
+	n.dropStaleAppendPersists(snap.Index)
 	// Entries beyond the snapshot are not durable locally until their own
 	// persist completes; an older persistedIndex must not authorize applying
 	// them early. | 快照之后的日志项在自身持久化完成前并非本地持久化；旧的

@@ -619,7 +619,7 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 	if len(macs) > 0 {
 		s.mac = macs[0]
 	}
-	data, err := readFileLimited(path, int64(anchorFileSize))
+	f, err := openMetadataRead(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return s, nil
@@ -651,14 +651,60 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 		}
 		return nil, errs.WrapDetail(err, ErrStorage, "read recovery anchor | 读取恢复锚点失败")
 	}
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, errs.WrapDetail(err, ErrStorage, "stat recovery anchor | 检查恢复锚点失败")
+	}
+	if info.Size() > anchorFileMaxBytes {
+		// Oversized anchors are rebuilt rather than decoded, and writable opens
+		// shrink them in place so the fixed slot layout is readable again. |
+		// 超大锚点直接重建而不解码；可写打开会就地收缩，使固定槽布局重新可读。
+		_ = f.Close()
+		f = nil
+		if mode != 0 {
+			wf, openErr := os.OpenFile(path, os.O_RDWR, mode)
+			if openErr != nil {
+				return nil, errs.WrapDetail(openErr, ErrStorage, "open oversized recovery anchor | 打开超大恢复锚点失败")
+			}
+			truncErr := wf.Truncate(int64(anchorFileSize))
+			if truncErr == nil {
+				truncErr = wf.Sync()
+			}
+			_ = wf.Close()
+			if truncErr != nil {
+				return nil, errs.WrapDetail(truncErr, ErrStorage, "shrink oversized recovery anchor | 收缩超大恢复锚点失败")
+			}
+		}
+		return s, nil
+	}
+	// Read each slot's meaningful prefix instead of the full fixed-size file.
+	// Both slots are padded to anchorSlotMaxSize, but an anchor usually carries
+	// no gaps, so a 32 KiB full read copied 32 KiB of zero padding on every
+	// Open. Reading the header, then only the recorded gap body, keeps the same
+	// CRC/MAC coverage. | 只读取每个槽的有效前缀，而不是整个定长文件。两个槽都
+	// 填充到 anchorSlotMaxSize，但锚点通常没有缺口；每次 Open 读满 32 KiB 会复制
+	// 32 KiB 零填充。先读头部、再按记录的缺口数读取正文，CRC/MAC 覆盖范围不变。
+	size := info.Size()
 	anyMAC := false
 	var slotErr error
 	for slot := 0; slot < 2; slot++ {
-		off := slot * anchorSlotMaxSize
-		if off >= len(data) {
+		off := int64(slot * anchorSlotMaxSize)
+		if off >= size {
 			continue
 		}
-		st, ok, err := decodeAnchorSlotWithMAC(data[off:], s.mac)
+		data, rerr := readAnchorSlot(f, off, size)
+		if rerr != nil {
+			return nil, errs.WrapDetail(rerr, ErrStorage, "read recovery anchor slot | 读取恢复锚点槽失败")
+		}
+		if data == nil {
+			continue
+		}
+		st, ok, err := decodeAnchorSlotWithMAC(data, s.mac)
 		if err != nil {
 			// A torn tag or CRC invalidates this slot, not the surviving copy.
 			// A future version is different: refusing it prevents a downgrade. |
@@ -675,7 +721,7 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 		if !ok {
 			continue
 		}
-		if v := binary.LittleEndian.Uint16(data[off+ancOffVersion:]); v < FormatVersion {
+		if v := binary.LittleEndian.Uint16(data[ancOffVersion:]); v < FormatVersion {
 			s.sawOldVersion = true
 			if s.oldVersion == 0 || v < s.oldVersion {
 				s.oldVersion = v
@@ -692,6 +738,9 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 			s.macSeen = slotMAC
 		}
 	}
+	if f != nil {
+		_ = f.Close()
+	}
 	// A newer unauthenticated slot than an authenticated one can only be a
 	// downgrade attempt; legitimate writes never move back to an unauthenticated slot. |
 	// 比已认证槽更新的未认证槽只可能是降级尝试；合法写入绝不退回未认证槽。
@@ -703,6 +752,60 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 		return nil, slotErr
 	}
 	return s, nil
+}
+
+// readAnchorSlot reads one slot's header and records-only body. It returns nil
+// when the slot is absent, torn, or declares an impossible gap count; the
+// caller treats those exactly like a slot that failed decoding. | readAnchorSlot
+// 读取一个槽的头部与按记录长度确定的正文。槽缺失、撕裂或声明的缺口数不可信时
+// 返回 nil；调用方按解码失败同样处理。
+func readAnchorSlot(f *os.File, off, size int64) ([]byte, error) {
+	if f == nil || off >= size {
+		return nil, nil
+	}
+	const probeSize = int64(anchorHeaderSize) + anchorTrailerSize + anchorMACSize
+	var probe [probeSize]byte
+	n := probeSize
+	if off+n > size {
+		n = size - off
+	}
+	if n < int64(anchorHeaderSize)+anchorTrailerSize {
+		// A slot shorter than header plus trailer cannot carry CRC/MAC. | 短于
+		// 头部加尾部的槽无法携带 CRC/MAC。
+		return nil, nil
+	}
+	if err := readFullAt(f, probe[:n], off); err != nil {
+		return nil, err
+	}
+	if string(probe[ancOffMagic:ancOffMagic+8]) != anchorMagic {
+		return nil, nil
+	}
+	flags := binary.LittleEndian.Uint16(probe[ancOffFlags:])
+	trailer := int64(anchorTrailerSize)
+	maxGaps := anchorMaxGaps
+	if flags&metaFlagAuthenticated != 0 {
+		trailer += anchorMACSize
+		maxGaps = anchorMaxGapsMAC
+	}
+	gapCount := int(binary.LittleEndian.Uint32(probe[ancOffGapCount:]))
+	if gapCount < 0 || gapCount > maxGaps {
+		return nil, nil
+	}
+	need := int64(anchorHeaderSize) + int64(gapCount)*ancGapSize + trailer
+	if need > int64(anchorSlotMaxSize) || off+need > size {
+		// A truncated slot is invalid; the other slot can still survive. |
+		// 截断的槽无效；另一个槽仍可能幸存。
+		return nil, nil
+	}
+	if need <= n {
+		return probe[:need], nil
+	}
+	data := make([]byte, need)
+	copy(data, probe[:n])
+	if err := readFullAt(f, data[n:], off+n); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // write stores st in the slot not holding the current generation. | write 把 st

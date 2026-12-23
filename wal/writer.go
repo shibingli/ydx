@@ -221,17 +221,33 @@ func (w *WAL) handleControl(req *appendRequest) {
 	switch req.kind {
 	case kindSync:
 		res.err = w.flushPendingSync()
+		if res.err == nil {
+			res.err = w.waitForSeals()
+		}
 	case kindBarrier:
-		// Ordering only. | 仅用于排序。
+		// Ordering only, but backup capture also needs every seal finished so it
+		// cannot miss a segment that is still in the sealer. |
+		// 仅用于排序，但备份捕获还需要全部封段完成，避免遗漏仍在 sealer 中的分段。
+		res.err = w.waitForSeals()
 	case kindRotate:
 		res.err = w.rotate()
+		if res.err == nil {
+			res.err = w.waitForSeals()
+		}
 	case kindSetActiveKey:
 		res.err = w.setActiveKey(req.keyID)
 	case kindTruncate:
 		res.segments, res.err = w.truncate(req.beforeLSN)
 	case kindBackupSnapshot:
-		// A backup set must describe bytes that are already in the file. |
-		// 备份集必须描述已写入文件的字节。
+		// A backup set must describe bytes that are already in the file. Any
+		// segment still in the sealer has no sealed summary yet, so the capture
+		// waits for the queue before taking its snapshot. |
+		// 备份集必须描述已写入文件的字节。仍在 sealer 中的分段尚无封段摘要，因此捕获在
+		// 取快照前等待队列排空。
+		if err := w.waitForSeals(); err != nil {
+			res.err = err
+			break
+		}
 		if err := w.flushWriteBuf(); err != nil {
 			res.err = err
 			break
@@ -253,6 +269,18 @@ func (w *WAL) handleControl(req *appendRequest) {
 func benignControlError(err error) bool {
 	return errors.Is(err, ErrInvalidKey) || errors.Is(err, ErrKeyNotFound) ||
 		errors.Is(err, ErrCipherMismatch) || errors.Is(err, ErrInvalidOptions)
+}
+
+// waitForSeals blocks until every background seal job completed and returns
+// its first error. It is the single barrier used by the writer-side control
+// paths; the worker itself never takes commitMu, so waiting here cannot
+// deadlock. | waitForSeals 阻塞到全部后台封段任务完成并返回首个错误。它是写入侧
+// 控制路径使用的唯一屏障；worker 从不获取 commitMu，因此在此等待不会死锁。
+func (w *WAL) waitForSeals() error {
+	if w.sealer == nil {
+		return nil
+	}
+	return w.sealer.wait()
 }
 
 // finishWriter seals the final segment without writing META. | finishWriter 封存最终分段但不写 META。
@@ -289,6 +317,17 @@ func (w *WAL) finishWriter() {
 		w.setPoison(flushErr)
 		w.setWriterErr(flushErr)
 	}
+	// Close is a durability barrier for every in-flight seal as well: a sealed
+	// sidecar or MANIFEST record must be written before the directory lock is
+	// released. A sealer failure arrives through the same poison/writer-error
+	// path as a synchronous seal failure. |
+	// Close 也是全部在途封段的持久屏障：封段侧车或 MANIFEST 记录必须在释放目录锁前
+	// 写完。sealer 故障与同步封段故障走同一 poison/写入错误路径。
+	sealErr := w.waitForSeals()
+	if sealErr != nil {
+		w.setPoison(sealErr)
+		w.setWriterErr(sealErr)
+	}
 	if w.active != nil {
 		// Never write a sidecar/MANIFEST claim for a segment whose final sync
 		// failed: recovery would trust a size-matched sealed segment without
@@ -297,7 +336,7 @@ func (w *WAL) finishWriter() {
 		// file loses no records. | 最终同步失败的段绝不能写入侧车/MANIFEST 声明：
 		// 恢复会信任大小匹配的已封段而不再扫描。空活动段同样封存：lastLSN=base-1
 		// 的封段记录是“丢失该文件不丢记录”的正面证据。
-		if flushErr == nil {
+		if flushErr == nil && sealErr == nil {
 			if err := w.sealSegment(w.active, true); err != nil {
 				w.setPoison(err)
 				w.setWriterErr(err)
@@ -480,16 +519,27 @@ func (w *WAL) maybeRotateAge() error {
 // the rotation window cannot lose the LSN/commitSeq high-water already returned
 // to callers. The META write precedes the sealed MANIFEST record: recovery can
 // then never observe a durable kind=1 seal whose replacement sequence was not
-// persisted. The sealed sidecar is written before META because it shares the
-// directory sync, but it is only advisory (CRC-checked and rescanned as a
-// prefix), so it cannot advance the WAL head on its own. |
+// persisted.
+//
+// Background sealing: when the sealer has capacity, the writer performs only the
+// mandatory synchronous part here — flush, sync policy, segment state, new
+// segment creation, directory sync, META, and the created record — and hands the
+// full sidecar, attestation, and sealed MANIFEST record to the sealer. The job
+// is enqueued after META is durable, preserving the META-before-sealed order. A
+// crash in the extended window leaves the old segment with durable bytes and no
+// sealed metadata; recovery rescans it. When the queue is full, or background
+// sealing is disabled, the old segment is sealed inline exactly as before. |
 // rotate 执行完整轮转序列。同步顺序使一次目录同步覆盖新段目录项与封段侧车 rename，
 // 一次 MANIFEST 批量提交同时写入封段与 created 记录，并由一次 META 写入记录新头部。
 // 完全同步的轮转因此只付一次 META 写；NoSync 轮转额外在封段前写 META/锚点，使轮转
 // 窗口内的崩溃不会丢失已返回调用方的 LSN/commitSeq 高水位。META 写入先于封段
-// MANIFEST 记录：恢复因此绝不会看到“封段 kind=1 已持久、但其替代序号未持久”的
-// 状态。封段侧车因共享目录同步而写在 META 之前，但它只是建议性的（CRC 校验并按前缀
-// 重扫），无法单独推进 WAL 头部。
+// MANIFEST 记录：恢复因此绝不会看到“封段 kind=1 已持久、但其替代序号未持久”的状态。
+//
+// 后台封段：sealer 有容量时，写入方只完成此处的强制同步部分——刷新、同步策略、分段
+// 状态、创建新段、目录同步、META 与 created 记录——并把完整侧车、认证与封段
+// MANIFEST 记录交给 sealer。任务在 META 持久后入队，保持 META 先于封段记录。延长
+// 窗口内崩溃会留下拥有持久字节但没有封段元数据的旧段，恢复会重扫它。队列已满或关闭
+// 后台封段时，旧段按原样同步封存。
 func (w *WAL) rotate() error {
 	if err := w.poisonedErr(); err != nil {
 		return err
@@ -520,6 +570,7 @@ func (w *WAL) rotate() error {
 	} else {
 		unsyncedSealed = w.pendingSync
 	}
+	synced := w.opts.syncOnRotate || !w.pendingSync
 	// A NoSync rotation leaves acknowledged bytes unsynced. Persist the anchor
 	// and META high-water before any sealing I/O: a crash later in the rotation
 	// window must not lose the only surviving copy of the LSN/commitSeq values
@@ -540,22 +591,47 @@ func (w *WAL) rotate() error {
 			return err
 		}
 	}
-	// Steps 1-2: attest and seal the old segment and write its full sidecar. A
-	// durably sealed segment publishes .att before its sidecar and MANIFEST
-	// record; the sidecar write skips its own fsync because the directory sync
-	// below covers the rename, and a lost or torn sidecar is rebuilt from the
-	// synced segment. The attestation itself is fsynced so an attested
-	// directory never sees a sealed segment without its proof. |
-	// 第 1-2 步：认证并封存旧分段、写完整侧车。已持久封印的分段在侧车与 MANIFEST
-	// 记录之前发布 .att；侧车写入不做自身 fsync，因为下方目录同步覆盖 rename，丢失
-	// 或撕裂的侧车会从已同步分段重建。认证本身会 fsync，使已认证目录绝不会看到缺少
-	// 证明的封段。
-	sealedRec, sealed, err := w.sealSegmentRecord(old, w.opts.syncOnRotate || !w.pendingSync, false)
-	if err != nil {
-		return err
-	}
-	if !sealed {
-		return nil
+	// Decide the seal route before touching the segment state. The route never
+	// weakens durability: a NoSync rotation still hands the job over with
+	// synced=false, which forbids .att and keeps the segment on unsyncedSealed
+	// for a later Sync/Close. |
+	// 在改变分段状态前决定封段路线。路线绝不削弱持久性：NoSync 轮转仍以 synced=false
+	// 入队，该标志禁止写 .att，并让分段留在 unsyncedSealed 中等待之后的 Sync/Close。
+	background := w.sealer != nil && w.sealer.hasCapacity(old.size)
+	var sealedRec manifestRecord
+	if !background {
+		// Steps 1-2: attest and seal the old segment and write its full sidecar. A
+		// durably sealed segment publishes .att before its sidecar and MANIFEST
+		// record; the sidecar write skips its own fsync because the directory sync
+		// below covers the rename, and a lost or torn sidecar is rebuilt from the
+		// synced segment. The attestation itself is fsynced so an attested
+		// directory never sees a sealed segment without its proof. |
+		// 第 1-2 步：认证并封存旧分段、写完整侧车。已持久封印的分段在侧车与 MANIFEST
+		// 记录之前发布 .att；侧车写入不做自身 fsync，因为下方目录同步覆盖 rename，丢失
+		// 或撕裂的侧车会从已同步分段重建。认证本身会 fsync，使已认证目录绝不会看到缺少
+		// 证明的封段。
+		rec, sealed, err := w.sealSegmentRecord(old, synced, false)
+		if err != nil {
+			return err
+		}
+		if !sealed {
+			return nil
+		}
+		sealedRec = rec
+	} else {
+		// The background route only transitions the segment now; finishing it is
+		// the sealer's job. Closing the writer here guarantees no further bytes
+		// can land after the summary the job will advertise. |
+		// 后台路线在此只切换分段状态；完成封段由 sealer 负责。此处关闭写句柄，
+		// 保证任务公布的摘要之后不会再有字节写入。
+		sealed, err := w.beginSeal(old, synced)
+		if err != nil {
+			return err
+		}
+		if !sealed {
+			return nil
+		}
+		old.closeWriter()
 	}
 	if unsyncedSealed {
 		w.unsyncedSealed = append(w.unsyncedSealed, old.path)
@@ -577,6 +653,10 @@ func (w *WAL) rotate() error {
 		seg.closeWriter()
 		return err
 	}
+	createdRec := manifestRecord{
+		kind: manifestKindCreated, seq: seq, baseLSN: base, lastLSN: base - 1,
+		segmentBytes: uint64(segmentHeaderSize), walID: w.walID, createdNano: seg.createdNano,
+	}
 	// Step 5: the META write records commitSeq/nextLSN and the advanced nextSeq.
 	// It holds commitMu, so no commit can move commitSeq between the sealed
 	// sidecar and this write. For fully synchronized rotations this is the only
@@ -594,18 +674,52 @@ func (w *WAL) rotate() error {
 		seg.closeWriter()
 		return err
 	}
-	// Step 6: one MANIFEST batch commits the sealed and created records. A crash
-	// between the two shards leaves the earlier shard synced first; a crash after
-	// META but before this batch is recovered by probing META.nextSeq-1. |
-	// 第 6 步：一次 MANIFEST 批量提交封段与 created 记录。两个分片之间崩溃时前一个
-	// 分片已先同步；META 之后、本批次之前崩溃可由探测 META.nextSeq-1 恢复。
+	// Step 6: the MANIFEST records. A crash between the two shards leaves the
+	// earlier shard synced first; a crash after META but before this batch is
+	// recovered by probing META.nextSeq-1. Inline sealing still commits the
+	// sealed and created records in one batch; background sealing appends the
+	// created record now and the sealed record from the sealer, always after the
+	// META write above. |
+	// 第 6 步：MANIFEST 记录。两个分片之间崩溃时前一个分片已先同步；META 之后、
+	// 本批次之前崩溃可由探测 META.nextSeq-1 恢复。同步封段仍在同一批次提交封段与
+	// created 记录；后台封段现在追加 created 记录，封段记录由 sealer 在上述 META
+	// 写入之后追加。
 	if w.manifest.enabled {
-		if err := w.manifest.appendBatch([]manifestRecord{sealedRec, {
-			kind: manifestKindCreated, seq: seq, baseLSN: base, lastLSN: base - 1,
-			segmentBytes: uint64(segmentHeaderSize), walID: w.walID, createdNano: seg.createdNano,
-		}}); err != nil {
+		var batch []manifestRecord
+		if background {
+			batch = []manifestRecord{createdRec}
+		} else {
+			batch = []manifestRecord{sealedRec, createdRec}
+		}
+		if err := w.manifest.appendBatch(batch); err != nil {
 			seg.closeWriter()
 			return err
+		}
+	}
+	if background {
+		job := &sealJob{seg: old, synced: synced, bytes: old.size}
+		if !w.sealer.enqueue(job) {
+			// The sealer failed between the capacity check and the hand-off.
+			// Finish inline after META so no sealed metadata is dropped. The
+			// segment stays sealing until its record is durable, so a concurrent
+			// query cannot upgrade the sidecar behind a stale MANIFEST entry. |
+			// sealer 在容量检查与交接之间失败。在 META 之后同步完成，避免丢弃封段元数据。
+			// 分段在记录持久前保持 sealing，避免并发查询在陈旧 MANIFEST 条目背后升级侧车。
+			rec, sealed, err := w.finishSeal(old, synced, true, true)
+			if err != nil {
+				seg.closeWriter()
+				return err
+			}
+			if sealed {
+				if w.manifest.enabled {
+					if err := w.manifest.append(rec); err != nil {
+						seg.closeWriter()
+						return err
+					}
+				}
+				w.publishSealed(old)
+				w.enqueueBackup(old)
+			}
 		}
 	}
 	// Step 7: mirror the high-water state into the independent recovery anchor
@@ -635,7 +749,9 @@ func (w *WAL) rotate() error {
 	w.syncedCommitSeq = w.commitSeq
 	w.checkpointBytes = 0
 	w.pendingSync = false
-	w.enqueueBackup(old)
+	if !background {
+		w.enqueueBackup(old)
+	}
 	w.notifyFollow()
 	w.triggerRetention()
 	return nil
@@ -661,12 +777,23 @@ func (w *WAL) rotationAnchorDue() bool {
 	return w.nextSeq%anchorRotateInterval == 0
 }
 
-// preallocateBytes returns the optional fallocate size. | preallocateBytes 返回可选的 fallocate 大小。
+// preallocateBytes returns the optional fallocate size. The option is applied
+// independently of the Linux fast-path mode, is capped so a large segment
+// threshold cannot reserve an unbounded extent, and is a no-op on platforms
+// whose preallocateFile returns nil. The custom fast-path flag remains
+// supported for callers that already use it. |
+// preallocateBytes 返回可选的 fallocate 大小。该选项独立于 Linux 快路径模式生效，
+// 并设有上限，避免大分段阈值预留无界空间；在 preallocateFile 为空实现的平台上无操作。
+// 既有的自定义快路径标志继续受支持。
 func (w *WAL) preallocateBytes() int64 {
-	if w.opts.fastPath.Mode == FastPathCustom && w.opts.fastPath.Preallocate {
-		return w.opts.segmentMaxBytes
+	if !w.opts.preallocate && !(w.opts.fastPath.Mode == FastPathCustom && w.opts.fastPath.Preallocate) {
+		return 0
 	}
-	return 0
+	size := w.opts.segmentMaxBytes
+	if size > defaultPreallocateBytes {
+		size = defaultPreallocateBytes
+	}
+	return size
 }
 
 // sealSegment writes the full sidecar and the sealed MANIFEST record. synced
@@ -687,32 +814,68 @@ func (w *WAL) sealSegment(seg *segment, synced bool) error {
 	return nil
 }
 
-// sealSegmentRecord transitions an active segment to sealed, writes its full
-// sidecar, and returns the kind=1 MANIFEST record for the caller to append.
-// durableIndex selects whether the sidecar write synchronizes the file and
-// directory. Rotation passes false because its trailing directory sync covers
-// the rename and a missing sidecar is rebuilt from the segment; the record must
-// not be made durable before META records the replacement sequence, which is why
-// rotation appends it afterwards in the same batch as the created record. |
-// sealSegmentRecord 把活动段转为封段、写完整侧车，并返回供调用方追加的 kind=1
-// MANIFEST 记录。durableIndex 选择侧车写入是否同步文件与目录。轮转传 false，因为
-// 其末尾目录同步覆盖 rename，且缺失侧车可从分段重建；该记录不得在 META 记录替代
-// 序号之前持久化，因此轮转随后把它与 created 记录放在同一批次追加。
-func (w *WAL) sealSegmentRecord(seg *segment, synced, durableIndex bool) (manifestRecord, bool, error) {
+// beginSeal transitions an active segment to sealing and records whether its
+// bytes were synchronized. It runs on the writer (or close) path and performs no
+// I/O, so the background sealer can do the expensive part later. |
+// beginSeal 把活动段转为 sealing 并记录其字节是否已同步。它在写入（或关闭）路径
+// 运行且不做 I/O，使后台 sealer 稍后承担昂贵部分。
+func (w *WAL) beginSeal(seg *segment, synced bool) (bool, error) {
 	if seg == nil {
-		return manifestRecord{}, false, nil
+		return false, nil
 	}
 	seg.checkpointMu.Lock()
 	if seg.currentState() != segmentActive {
 		seg.checkpointMu.Unlock()
-		return manifestRecord{}, false, nil
+		return false, nil
 	}
 	seg.setState(segmentSealing)
 	seg.checkpointMu.Unlock()
 	seg.metaMu.Lock()
 	seg.syncedSeal = synced
 	seg.metaMu.Unlock()
+	return true, nil
+}
 
+// sealSegmentRecord transitions an active segment to sealed, writes its full
+// sidecar, and returns the kind=1 MANIFEST record for the caller to append.
+// durableIndex selects whether the sidecar write synchronizes the file and
+// directory. Rotation passes false because its trailing directory sync covers
+// the rename and a missing sidecar is rebuilt from the segment; the record must
+// not be made durable before META records the replacement sequence, which is why
+// rotation appends it afterwards in the same batch as the created record. The
+// background sealer calls finishSeal directly with durableIndex=true because no
+// later directory sync covers it. |
+// sealSegmentRecord 把活动段转为封段、写完整侧车，并返回供调用方追加的 kind=1
+// MANIFEST 记录。durableIndex 选择侧车写入是否同步文件与目录。轮转传 false，因为
+// 其末尾目录同步覆盖 rename，且缺失侧车可从分段重建；该记录不得在 META 记录替代
+// 序号之前持久化，因此轮转随后把它与 created 记录放在同一批次追加。后台 sealer 直接
+// 调用 finishSeal 并传 durableIndex=true，因为之后没有目录同步覆盖它。
+func (w *WAL) sealSegmentRecord(seg *segment, synced, durableIndex bool) (manifestRecord, bool, error) {
+	sealed, err := w.beginSeal(seg, synced)
+	if err != nil || !sealed {
+		return manifestRecord{}, false, err
+	}
+	return w.finishSeal(seg, synced, durableIndex, false)
+}
+
+// finishSeal performs the expensive half of a seal: it encodes the full sidecar,
+// publishes the attestation for a synchronized seal, writes the sidecar, and
+// records the sealed MANIFEST entry. deferSealed keeps the segment in
+// segmentSealing instead of publishing segmentSealed; the background sealer uses
+// it so a query cannot upgrade the sidecar after this record was built but
+// before the record is durable, which would leave the MANIFEST advertising a
+// stale idxCRC. The deferred caller must call publishSealed. |
+// finishSeal 执行封段中昂贵的一半：编码完整侧车、为已同步封印发布认证、写侧车，并
+// 生成封段 MANIFEST 条目。deferSealed 让分段保持 segmentSealing 而不发布
+// segmentSealed；后台 sealer 使用它，避免查询在本记录构建之后、记录持久之前升级侧车，
+// 否则 MANIFEST 会公布陈旧的 idxCRC。延后的调用方必须调用 publishSealed。
+func (w *WAL) finishSeal(seg *segment, synced, durableIndex, deferSealed bool) (manifestRecord, bool, error) {
+	if seg == nil {
+		return manifestRecord{}, false, nil
+	}
+	if seg.currentState() != segmentSealing {
+		return manifestRecord{}, false, nil
+	}
 	data, idxCRC, err := w.buildFullSidecar(seg)
 	if err != nil {
 		return manifestRecord{}, false, err
@@ -755,6 +918,20 @@ func (w *WAL) sealSegmentRecord(seg *segment, synced, durableIndex bool) (manife
 		minTime: minTime, maxTime: maxTime, segmentCRC: crc, idxCRC: idxCRC,
 		walID: w.walID, createdNano: seg.createdNano, commitSeq: commitSeq,
 	}
+	if !deferSealed {
+		w.publishSealed(seg)
+	}
+	return rec, true, nil
+}
+
+// publishSealed marks a segment sealed and releases the writer-built index. It
+// must run only after every durable sealed record for the segment was built. |
+// publishSealed 把分段标记为已封并释放写入方构建的索引。它只能在该分段全部持久封段
+// 记录构建完成后运行。
+func (w *WAL) publishSealed(seg *segment) {
+	if seg == nil {
+		return
+	}
 	seg.setState(segmentSealed)
 	seg.closeWriter()
 	// The sealed .idx now owns the full index. Drop the writer-built maps and
@@ -777,7 +954,6 @@ func (w *WAL) sealSegmentRecord(seg *segment, synced, durableIndex bool) (manife
 	if w.opts.backup == nil {
 		w.maybeFadvise(seg)
 	}
-	return rec, true, nil
 }
 
 // maybeFadvise drops a sealed segment's clean page cache when explicitly
@@ -863,9 +1039,21 @@ func (w *WAL) setActiveKey(id uint32) error {
 	if err != nil {
 		return err
 	}
+	// Drain seals queued under the current key before resigning anything, and
+	// drain the rotation below before changing activeKeyID: a seal job reads the
+	// active key when it encodes its sidecar and attestation, so it must finish
+	// under the key it was created with. |
+	// 在重签任何内容前排空当前密钥下的封段，并在改变 activeKeyID 前排空下方的轮转：
+	// 封段任务在编码侧车与认证时读取活动密钥，因此必须以其创建时的密钥完成。
+	if err := w.waitForSeals(); err != nil {
+		return err
+	}
 	if id != w.activeKeyID {
 		if w.active != nil && w.active.size > int64(segmentHeaderSize) {
 			if err := w.rotate(); err != nil {
+				return err
+			}
+			if err := w.waitForSeals(); err != nil {
 				return err
 			}
 		}
@@ -1013,6 +1201,15 @@ func (w *WAL) truncate(beforeLSN uint64) (int, error) {
 		return 0, nil
 	}
 	if err := w.poisonedErr(); err != nil {
+		return 0, err
+	}
+	// A segment whose seal is still in flight is not yet a retire candidate: its
+	// summary and MANIFEST record do not exist, and retiring it from a partial
+	// summary could unlink a segment that still holds live records. Waiting here
+	// also covers the retention path, which scans only sealed segments. |
+	// 封段仍在途的分段还不是退休候选：它的摘要与 MANIFEST 记录尚不存在，按部分摘要
+	// 退休可能删除仍含存活记录的分段。此处等待也覆盖只扫描已封段的保留路径。
+	if err := w.waitForSeals(); err != nil {
 		return 0, err
 	}
 	// META below persists the in-memory nextLSN high-water. Under SyncInterval

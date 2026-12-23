@@ -138,6 +138,32 @@ return conn.SendBuffer(buf, len(msg))
 - 可选等待调优：`ConnConfig.CQPollBudget`、`SpinBeforeGosched`、
   `DeadlineCheckSpins`、`BusyPoll`、`PrePostRecv`；全部零值保持旧行为。
 
+## 多 Conn 共享 Device（ConnSet）
+
+`Conn` 默认每次 `Dial` 打开一个 Device（sysfs 扫描、PD、池）。多连接场景可用：
+
+```go
+dev, err := rdma.Open(cfg)
+defer dev.Close() // 调用方拥有 Device，必须在所有 Conn 关闭后关闭
+
+conn1, err := rdma.DialFromDevice(dev, "192.168.2.2:2030", connCfg)
+conn2, err := rdma.DialFromDevice(dev, "192.168.2.2:2030", connCfg)
+
+// 或一次创建 N 个 Conn（NewConnSet 自己打开并拥有 Device）：
+set, err := rdma.NewConnSet(cfg, 8)
+defer set.Close()
+if err := set.Dial(ctx, "192.168.2.2:2030"); err != nil { return err }
+```
+
+- `DialFromDevice`/`ListenFromDevice` 借用调用方 Device；`Conn.Close`/`Listener.Close`
+  不关闭它。`NewConnSetFromDevice` 同样借用，`NewConnSet` 拥有并在 `Close` 时关闭。
+- 所有 Conn 共享 Device context/PD，各自保留独立 CQ/MR/rx+tx 池，完成隔离不变；
+  共享 PD 也意味着端口 down/驱动重置是共同故障域。
+- 四主机实测（c01↔c02，4 KiB，8 Conn）：1 个 Device、建连 **24.0 ms**，旧
+  “8 次 Dial”为 8 个 Device、**129.9 ms**（约 5.4×）；稳定吞吐与旧路径相同
+  （13.3 Gb/s，受 8 个同步 Conn 的往返上限约束）。Device 有子资源时
+  `Device.Close` 返回 `ErrBusy`，必须先关 ConnSet/Listener。
+
 ## 快速开始：底层 verbs
 
 ```go

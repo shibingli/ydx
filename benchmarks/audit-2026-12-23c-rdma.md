@@ -107,7 +107,24 @@ perftest（c02↔c03，4 KiB，q1，depth64）：SEND 31.5、WRITE 31.8、READ 3
 5. **基准启动竞态**：客户端拨号增加 15s 重试，消除服务端逐用例重建设备时的
    ECONNREFUSED；不改变被测路径。
 
-## 6. 未完成
+## 6. ConnSet 与发布标签复测
+
+- **ConnSet**（`DialFromDevice`/`ListenFromDevice`/`ConnSet`）：N 个 Conn 共享一个
+  Device/PD，CQ/MR/池仍隔离。c01↔c02 4 KiB、8 Conn：Device open 1 次、建连
+  **24.0 ms**；旧路径 8 个 Device、**129.9 ms**（约 5.4×）；稳定吞吐相同
+  （13.3 Gb/s，受 8 个同步 Conn 往返上限约束）。`Device.Close` 在 Conn 存活时
+  返回 `ErrBusy`，借用方必须先关 ConnSet/Listener。
+- **发布标签复测**（P5，`benchmarks/rdma/v0.1.8`）：4 KiB SEND 32.97 Gb/s、
+  1 MiB 32.93、WRITE/READ 30.56/29.06 Gb/s；16 B 11.9M msg/s；Conn 4 KiB
+  1/2/4/8 = 2.85/5.43/10.39/12.02–13.20（c01↔c02）与 2.81/5.38/10.09/15.74
+  （c03↔c04）。gordma v0.3.0 4 KiB 往返 16.03/43.76 µs、21.48 Gb/s；同轮 ydx
+  11.18/18.74 µs、32.97 Gb/s。perftest 4 KiB SEND/WRITE/READ
+  32.77/32.77/32.81 Gb/s、原子 1.245 Mops/s，同一量级；1 MiB 的 perftest 均值
+  异常（peak 仍 32.88–32.95），不作为结论。
+- UC 为不可靠传输：发送端 47–57 Gb/s，但接收端 0.46–2.16 Gb/s 且有丢失
+  （lost 615–13349），不能作为吞吐门禁；RC/SRQ 路径才是可靠吞吐指标。
+
+## 7. 未完成
 
 - `ConnSet`/共享 Device（P0-2）：8 Conn 共享一个 Device/PD/CQ，预期降低 8×
   sysfs/池开销；需新公共 API 与硬件 A/B。

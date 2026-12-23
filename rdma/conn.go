@@ -265,8 +265,11 @@ type Conn struct {
 	ownsDevice bool
 }
 
-// Listener accepts RDMA message connections over a TCP control channel. |
-// Listener 通过 TCP 控制通道接受 RDMA 消息连接。
+// Listener accepts RDMA message connections over a TCP control channel. Every
+// accepted Conn shares the listener's device and PD while keeping its own
+// completion queue, memory registrations and pools. | Listener 通过 TCP 控制
+// 通道接受 RDMA 消息连接。每个被接受的 Conn 共享监听的设备与保护域，同时保留
+// 独立的完成队列、内存注册与内存池。
 type Listener struct {
 	ln        net.Listener
 	closeErr  error
@@ -277,6 +280,11 @@ type Listener struct {
 	acceptWG  sync.WaitGroup
 	mu        sync.Mutex
 	closed    atomic.Bool
+	// ownsDevice reports whether Close must close dev. Listen sets it; the
+	// ListenFromDevice path leaves the caller's device untouched. | ownsDevice
+	// 报告 Close 是否必须关闭 dev。Listen 会置位；ListenFromDevice 路径不触碰
+	// 调用方的设备。
+	ownsDevice bool
 }
 
 // Listen binds a TCP control listener and opens the RDMA device. The RDMA
@@ -290,13 +298,47 @@ func Listen(addr string, cfg ConnConfig) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	ln, err := net.Listen("tcp", addr)
+	l, err := ListenFromDevice(dev, addr, cfg)
 	if err != nil {
 		_ = dev.Close()
+		return nil, err
+	}
+	l.ownsDevice = true
+	return l, nil
+}
+
+// ListenFromDevice binds a TCP control listener on a caller-owned device. The
+// caller must keep dev open until Close returns; Close closes the listener and
+// every accepted Conn but never the device. Accept shares dev and its
+// protection domain across all accepted Conns; each Conn still owns an
+// independent CQ, MRs and pools, so completions never leak between Conns. |
+// ListenFromDevice 在调用方拥有的设备上绑定 TCP 控制监听。调用方必须保持 dev
+// 打开直到 Close 返回；Close 关闭监听及所有已接受 Conn，但绝不关闭设备。Accept
+// 在所有已接受 Conn 间共享 dev 及其保护域；每个 Conn 仍拥有独立的 CQ、MR 与内存
+// 池，因此完成事件不会在 Conn 之间串扰。
+func ListenFromDevice(dev *Device, addr string, cfg ConnConfig) (*Listener, error) {
+	if !dev.usable() {
+		return nil, ErrClosed
+	}
+	if err := cfg.normalize(); err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
 		return nil, errs.Wrap(err, ErrNetwork)
 	}
 	return &Listener{ln: ln, dev: dev, cfg: cfg, conns: make(map[*Conn]struct{}),
 		closeDone: make(chan struct{})}, nil
+}
+
+// Device returns the shared device. The listener never transfers ownership of
+// a device it did not open. | Device 返回共享设备。监听不会转移其未打开的
+// 设备的所有权。
+func (l *Listener) Device() *Device {
+	if l == nil {
+		return nil
+	}
+	return l.dev
 }
 
 // Addr returns the TCP control address. | Addr 返回 TCP 控制地址。
@@ -346,7 +388,9 @@ func (l *Listener) Accept() (*Conn, error) {
 }
 
 // Close closes the listener and every connection it accepted, then releases
-// the device. | Close 关闭监听及其接受的所有连接，然后释放设备。
+// the device when Listen opened it. A listener created by ListenFromDevice
+// leaves the caller-owned device open. | Close 关闭监听及其接受的所有连接，并在
+// Listen 打开设备时释放它。ListenFromDevice 创建的监听保持调用方拥有的设备打开。
 func (l *Listener) Close() error {
 	if l == nil {
 		return nil
@@ -381,7 +425,7 @@ func (l *Listener) Close() error {
 			first = err
 		}
 	}
-	if l.dev != nil {
+	if l.ownsDevice && l.dev != nil {
 		if err := l.dev.Close(); err != nil && first == nil {
 			first = err
 		}
@@ -431,6 +475,12 @@ func Dial(addr string, cfg ConnConfig) (*Conn, error) {
 // handshake and connects both sides. | newConn 创建完成队列、内存池与队列对，
 // 交换握手并连接两端。
 func newConn(dev *Device, tcp net.Conn, cfg ConnConfig, ownsDevice bool) (c *Conn, err error) {
+	// A shared device may be closed by its owner at any time; refuse a nil or
+	// already closed device before allocating anything. | 共享设备可能随时被其
+	// 所有者关闭；在分配任何资源前拒绝 nil 或已关闭的设备。
+	if !dev.usable() {
+		return nil, ErrClosed
+	}
 	slots := cfg.Slots
 	if maxWR := int(dev.Attr().MaxQPWR); maxWR > 0 && slots > maxWR {
 		slots = maxWR

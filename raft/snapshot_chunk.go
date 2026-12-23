@@ -109,10 +109,20 @@ type snapshotStageResult struct {
 // 缓存一次镜像传输的固定头部/配置开销、分块上限以及每对端的发送窗口。
 type snapshotChunkPlan struct {
 	windows map[NodeID]*snapshotChunkWindow
-	index   uint64
-	term    uint64
-	limit   int
-	valid   bool
+	// prefetch holds the per-peer read-ahead readers for the current image. |
+	// prefetch 持有当前镜像每对端的预读读取协程。
+	prefetch map[NodeID]*snapshotChunkPrefetch
+	// roleState/roleTerm record the leadership context the readers were
+	// started in. A state or term change resets every peer's progress, so any
+	// reader still running belongs to a dead transfer and is reaped. |
+	// roleState/roleTerm 记录读取协程启动时的领导上下文。状态或任期变化会重置每个
+	// 对端进度，仍在运行的读取协程都属于已死传输，会被回收。
+	roleState State
+	roleTerm  uint64
+	index     uint64
+	term      uint64
+	limit     int
+	valid     bool
 }
 
 // snapshotChunkWindow tracks the bounded in-flight window for one peer. | snapshotChunkWindow
@@ -323,11 +333,20 @@ func (n *Node) snapshotChunkLimitFor(snap *Snapshot) int {
 	if snap == nil {
 		return 0
 	}
-	if plan := n.snapshotChunkPlan; plan.valid && plan.index == snap.Index && plan.term == snap.Term {
-		return plan.limit
+	if n.snapshotChunkPlan.valid &&
+		n.snapshotChunkPlan.index == snap.Index && n.snapshotChunkPlan.term == snap.Term {
+		return n.snapshotChunkPlan.limit
 	}
 	limit := n.snapshotChunkLimit(snap)
-	n.snapshotChunkPlan = snapshotChunkPlan{index: snap.Index, term: snap.Term, limit: limit, valid: true}
+	// The cached image identity changed: windows and readers describe the old
+	// image and must not be reused for the new one. | 缓存镜像身份变化：窗口与读取
+	// 协程描述的是旧镜像，不得复用于新镜像。
+	n.stopAllSnapshotChunkPrefetches()
+	n.snapshotChunkPlan.windows = nil
+	n.snapshotChunkPlan.index = snap.Index
+	n.snapshotChunkPlan.term = snap.Term
+	n.snapshotChunkPlan.limit = limit
+	n.snapshotChunkPlan.valid = true
 	return limit
 }
 

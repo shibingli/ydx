@@ -47,6 +47,12 @@ type WAL struct {
 	idxcache   *indexCache
 	metaMAC    *metadataMAC
 	hwm        *hwmStore
+	// sealer runs the bounded background seal queue. It is created at Open so
+	// control paths can wait on it even before the worker set starts, and the
+	// worker goroutine starts with the other workers. |
+	// sealer 运行有界后台封段队列。它在 Open 时创建，使控制路径在 worker 集合启动前
+	// 也能等待；其协程随其它 worker 一起启动。
+	sealer *sealQueue
 
 	closing  chan struct{}
 	closedCh chan struct{}
@@ -118,6 +124,7 @@ type WAL struct {
 	cleanerWG    sync.WaitGroup
 	backupWG     sync.WaitGroup
 	retentionWG  sync.WaitGroup
+	sealWG       sync.WaitGroup
 
 	createdNano    int64
 	firstLSN       uint64
@@ -319,6 +326,7 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		writerDone:       make(chan struct{}),
 	}
 	w.aeadScratch.New = func() any { return new(aeadScratch) }
+	w.sealer = newSealQueue(o.backgroundSeal, o.sealQueueJobs, o.sealQueueBytes)
 	if o.backup != nil {
 		w.backupItems = make(map[uint64]*backupItem)
 	}
@@ -689,7 +697,13 @@ func (w *WAL) Stats() Stats {
 	s.FirstLSN = w.firstLSN
 	s.Segments = len(w.segments)
 	for _, seg := range w.segments {
-		if seg.currentState() == segmentSealed {
+		// A segment whose seal metadata is still in the background sealer is
+		// already immutable and its bytes are durable, so it counts as sealed for
+		// this informational snapshot; only the active segment is writable. |
+		// 封段元数据仍在后台 sealer 中的分段已不可变且字节持久，因此在这个信息性快照中
+		// 计入已封；只有活动段可写。
+		switch seg.currentState() {
+		case segmentSealed, segmentSealing:
 			s.SealedSegments++
 		}
 	}
@@ -1251,6 +1265,19 @@ func (w *WAL) doClose() error {
 			<-w.writerDone
 			<-closeReq.done
 
+			// finishWriter already waited for the seal queue; stopping it here
+			// guarantees the worker is gone before MANIFEST/META are closed.
+			// Should a seal still be queued (for example after a panic-free but
+			// failed close path), stop drains it rather than dropping metadata. |
+			// finishWriter 已等待封段队列；此处停止它，保证 worker 在 MANIFEST/META
+			// 关闭前退出。若仍有排队封段（例如关闭路径异常但未 panic），stop 会排空
+			// 而不是丢弃元数据。
+			w.sealer.stop()
+			w.sealWG.Wait()
+			if err := w.sealer.firstError(); err != nil {
+				w.setWriterErr(err)
+			}
+
 			close(w.checkpointStop)
 			w.checkpointWG.Wait()
 
@@ -1553,6 +1580,8 @@ func (w *WAL) startWorkers() {
 func (w *WAL) startWorkersLocked() {
 	w.workersStarted = true
 	w.workersReady.Store(true)
+	w.sealWG.Add(1)
+	w.sealer.start(w)
 	w.checkpointWG.Add(1)
 	go w.checkpointLoop()
 	w.cleanerWG.Add(1)

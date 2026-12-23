@@ -84,9 +84,16 @@ func errUseLastResponse(*http.Request, []*http.Request) error {
 // HTTP 传输。
 type HTTPTransportOptions struct {
 	// Client is the outbound HTTP client. Nil uses a private client with a 30s
-	// timeout. Supply a client with TLS configuration for HTTPS peers. | Client
-	// 是出站 HTTP 客户端。nil 使用带 30 秒超时的私有客户端。为 HTTPS 对端提供带 TLS
-	// 配置的客户端。
+	// timeout. Supply a client with TLS configuration for HTTPS peers. Mutual
+	// TLS is configured on the client's Transport.TLSClientConfig (Certificates
+	// for this node, RootCAs for the server) and on the serving http.Server's
+	// TLSConfig (Certificates, ClientCAs and ClientAuth such as
+	// RequireAndVerifyClientCert); the transport itself never terminates TLS. |
+	// Client 是出站 HTTP 客户端。nil 使用带 30 秒超时的私有客户端。为 HTTPS 对端
+	// 提供带 TLS 配置的客户端。双向 TLS 在客户端的 Transport.TLSClientConfig 上配置
+	// （Certificates 为本节点证书，RootCAs 校验服务端），并在提供服务的 http.Server
+	// 的 TLSConfig 上配置（Certificates、ClientCAs 与 ClientAuth，例如
+	// RequireAndVerifyClientCert）；传输本身不终结 TLS。
 	Client *http.Client
 	// Path is the HTTP endpoint for Raft messages. Default "/raft/message".
 	// | Path 是 Raft 消息的 HTTP 端点，默认 "/raft/message"。
@@ -363,6 +370,75 @@ func (t *HTTPTransport) RemovePeer(id NodeID) {
 	t.mu.Unlock()
 }
 
+// UpdatePeerIdentity atomically replaces one peer's X25519 public key and
+// recorded key epoch without stopping the transport. The peer's cached
+// pairwise keys are invalidated. Inbound requests are verified with the
+// current public key and the epoch carried in each authenticated frame header,
+// so frames from an epoch-only rotation remain verifiable; a frame that no
+// longer authenticates under the installed key fails closed. It returns
+// ErrStopped after Close, and ErrInvalidConfig when the transport was built
+// without PeerIdentity or the key is not a 32-byte X25519 public key. |
+// UpdatePeerIdentity 在不停传输的情况下原子替换某个对端的 X25519 公钥与记录的
+// 密钥 epoch，并使该对端缓存的成对密钥失效。入站请求用当前公钥与每个已认证帧头携带
+// 的 epoch 校验，因此仅轮换 epoch 时在途帧仍可验证；在已安装公钥下无法再认证的帧
+// 直接失败。Close 后返回 ErrStopped；传输构建时未配置 PeerIdentity 或公钥不是
+// 32 字节 X25519 公钥时返回 ErrInvalidConfig。
+func (t *HTTPTransport) UpdatePeerIdentity(id NodeID, publicKey []byte, epoch uint64) error {
+	return t.mutateIdentity(func(keys *frameKeyring) error {
+		return keys.updatePeer(id, publicKey, epoch)
+	})
+}
+
+// RotateLocalIdentity atomically replaces the local X25519 private key and key
+// epoch. Frames encoded after the call carry the new epoch; frames already in
+// flight are still verified by their own header epoch. Rotating only the epoch
+// with the same private key is transparent to peers; changing the key requires
+// every peer to call UpdatePeerIdentity with the new public key, otherwise
+// their verification fails closed. It returns ErrStopped after Close and
+// ErrInvalidConfig without PeerIdentity or with a non-32-byte private key. |
+// RotateLocalIdentity 原子替换本地 X25519 私钥与密钥 epoch。调用后编码的帧携带新
+// epoch；已在途帧仍按自身帧头 epoch 校验。使用同一私钥仅轮换 epoch 对对端透明；更换
+// 密钥则要求每个对端用新公钥调用 UpdatePeerIdentity，否则其校验直接失败。Close 后
+// 返回 ErrStopped；未配置 PeerIdentity 或私钥不是 32 字节时返回 ErrInvalidConfig。
+func (t *HTTPTransport) RotateLocalIdentity(privateKey []byte, epoch uint64) error {
+	return t.mutateIdentity(func(keys *frameKeyring) error {
+		return keys.rotateLocal(privateKey, epoch)
+	})
+}
+
+// RevokePeer removes one peer's public key. Inbound requests claiming
+// that sender fail with ErrKeyNotFound and Send refuses to queue frames for
+// that destination until a new key is installed with UpdatePeerIdentity. It
+// returns ErrStopped after Close, ErrInvalidConfig without PeerIdentity, and
+// ErrKeyNotFound when the peer has no configured key. |
+// RevokePeer 删除某个对端的公钥。声称该发送方的入站请求以 ErrKeyNotFound
+// 失败，Send 在通过 UpdatePeerIdentity 安装新公钥前拒绝为该目的方入队。Close 后
+// 返回 ErrStopped；未配置 PeerIdentity 返回 ErrInvalidConfig；该对端没有已配置公钥
+// 时返回 ErrKeyNotFound。
+func (t *HTTPTransport) RevokePeer(id NodeID) error {
+	return t.mutateIdentity(func(keys *frameKeyring) error {
+		return keys.revokePeer(id)
+	})
+}
+
+// mutateIdentity serializes an identity change against Close's wipe, Send's key
+// checks and the Handler's signature verification. The stopped check is
+// repeated under the lock so a caller racing Close never mutates a wiped
+// keyring. | mutateIdentity 将身份变更与 Close 的擦除、Send 的密钥检查以及
+// Handler 的签名校验串行化。持锁后重复检查 stopped，使与 Close 竞争时绝不会修改已
+// 擦除的密钥环。
+func (t *HTTPTransport) mutateIdentity(mutate func(*frameKeyring) error) error {
+	if t.stopped.Load() {
+		return ErrStopped
+	}
+	t.keysMu.Lock()
+	defer t.keysMu.Unlock()
+	if t.stopped.Load() || t.keys == nil || t.keys.wiped {
+		return ErrStopped
+	}
+	return mutate(t.keys)
+}
+
 // PeerAddress implements PeerDirectory. | PeerAddress 实现 PeerDirectory。
 func (t *HTTPTransport) PeerAddress(id NodeID) (string, bool) {
 	t.mu.RLock()
@@ -421,6 +497,14 @@ func (t *HTTPTransport) Send(_ context.Context, msgs []Message) error {
 // 数据通道。启用按组密钥时，混合多个组的批次会被拆分，使每个 POST 帧只携带一个被
 // 认证的组。
 func (t *HTTPTransport) enqueuePeerBatch(p *httpPeer, id NodeID, batch []Message) error {
+	// A revoked or unknown peer identity fails before queueing, so Send reports
+	// the misconfiguration instead of dropping frames later in peerLoop. |
+	// 已撤销或未知的对端身份在入队前失败，使 Send 直接报告配置问题，而不是稍后在
+	// peerLoop 中丢弃帧。
+	if err := t.keys.checkPeer(id); err != nil {
+		t.drops.Add(uint64(len(batch)))
+		return err
+	}
 	var firstErr error
 	for _, part := range splitMessagesByGroup(batch, t.keys.groupBound()) {
 		if len(part) == 0 {
@@ -910,7 +994,7 @@ func frameBindingForBatches(batches [][]Message, keys *frameKeyring) (*frameBind
 			"outbound frame sender %d is not local identity %d | 出站帧发送方 %d 不是本地身份 %d",
 			uint64(sender), uint64(keys.identity.local), uint64(sender), uint64(keys.identity.local))
 	}
-	return &frameBinding{sender: sender, dest: dest, epoch: keys.identity.epoch}, nil
+	return &frameBinding{sender: sender, dest: dest, epoch: keys.identity.currentEpoch()}, nil
 }
 
 // encodeFrameInto appends one frame. A nil group writes the legacy version 1

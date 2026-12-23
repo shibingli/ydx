@@ -393,6 +393,16 @@ func (s *hwmStore) close() error {
 // WAL ID、LSN 区间与提交序号已知。回滚绝不复用 LSN：Open 失败，只读打开同样失败。
 func (w *WAL) initDurableHighWater(stateFlags uint16, metaValid bool) error {
 	metaEnabled := w.opts.durableHighWater || stateFlags&metaFlagDurableHWM != 0
+	// Without a metadata key the sticky-anchor check below is a no-op, so a
+	// missing TAIL can be established with one stat instead of opening (and
+	// reading both slots of) a file that does not exist on every clean Open. |
+	// 没有元数据密钥时下方的粘性锚点检查是空操作，因此干净 Open 可用一次 stat
+	// 确认 TAIL 缺失，而不必对不存在的文件执行打开并读取两个槽。
+	if !metaEnabled && (w.metaMAC == nil || !w.metaMAC.enabled) {
+		if _, statErr := os.Stat(hwmPath(w.dir)); os.IsNotExist(statErr) {
+			return nil
+		}
+	}
 	mode := w.opts.fileMode
 	if w.opts.readOnly {
 		mode = 0

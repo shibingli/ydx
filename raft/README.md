@@ -203,6 +203,12 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
   `RDMATransportOptions.PeerIdentity` 配置后只接受绑定 sender/dest/epoch 的 v3
   帧，旧 v1/v2 帧以 `ErrCorrupt` 拒绝。RDMA 链路本身不加密，生产环境仍应配合
   IPsec/MACsec（见下文 RDMA 段）。
+- **在线轮换与撤销**：TCP/HTTP/RDMA 传输提供 `UpdatePeerIdentity(id, pub, epoch)`、
+  `RotateLocalIdentity(priv, epoch)` 与 `RevokePeer(id)`。更新原子替换公钥/epoch
+  并使该对端成对密钥缓存失效；撤销后该 sender 的入站帧与发往该 peer 的出站帧都以
+  `ErrKeyNotFound` 失败关闭。换公钥对期间有短暂不可达窗口，应按“先分发新公钥、
+  再切换 epoch/私钥”的顺序滚动。mTLS 可在外层 TCP/HTTP TLS 配置中启用
+  `ClientCAs`/`ClientAuth`，与帧级 `PeerIdentity` 叠加。
 - TCP 的 `MaxFrameBytes` 与 HTTP 的 `MaxBodyBytes` 必须大于最大快照的编码大小
   （快照数据 + 配置 + 帧头/HMAC，建议留 1 MiB 余量）。默认 64 MiB；超过上限的
   快照无法发送，领导者会记录 `snapshot exceeds transport frame limit` 错误而不是
@@ -458,6 +464,10 @@ node.TransferLeader(ctx, 2)
   后再次超过帧上限；发送窗口最多 8 块 / 32 MiB，按连续确认扩大，乱序与重复确认
   可恢复，丢失的分块按跟随者报告的连续偏移重传，最后一块丢失时用零长度探测消息
   重新获取安装响应。分块要求所有对端支持 `MsgSnapChunk`。
+- **异步预取**：每个对端一个常驻 reader 按 `16 MiB/chunkLimit`（1–4 块）预读，
+  事件循环只搬运已就绪块；模拟 2 ms 慢读时事件循环每块成本由 2.53 ms 降到
+  1.78 µs。取消、换像、任期/领导权变化、对端移除和 Close 都会停止 reader 并
+  释放缓冲；安装快照时纯追加且已被镜像覆盖的排队请求会被剪枝（硬状态与标记保留）。
 - `GroupConfig` 同样暴露 `DisableSnapshotAutoChunk`、`MaxInboundBytes` 与
   `ForceNewCluster`，NodeHost 用户无需退回独立的 `Config`。`SnapshotAutoChunkBytes`
   与 `SnapshotChunkBytes` 都不能超过协议快照上限 256 MiB。

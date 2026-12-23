@@ -12,6 +12,25 @@ import (
 const (
 	defaultSegmentMaxBytes = int64(64 << 20)
 	defaultMaxRecordBytes  = 16 << 20
+	// defaultSealQueueJobs bounds how many rotated segments may wait for
+	// background sealing. One seal may always be in flight; this keeps the
+	// writer's rotation path from ever dropping seal metadata while preventing
+	// unbounded index memory growth when rotations outpace the sealer. |
+	// defaultSealQueueJobs 限制等待后台封段的分段数。始终允许一个封段在途；
+	// 它避免写入方轮转路径丢弃封段元数据，同时防止轮转快于封段者时索引内存无界增长。
+	defaultSealQueueJobs = 4
+	// defaultSealQueueBytes bounds the total logical bytes of segments waiting for
+	// background sealing. A queued segment retains its in-memory index until the
+	// seal completes, so the byte budget stands in for that memory. |
+	// defaultSealQueueBytes 限制等待后台封段的分段逻辑字节总数。排队分段在封段完成前
+	// 保留内存索引，因此该字节预算代表这部分内存。
+	defaultSealQueueBytes = int64(256 << 20)
+	// defaultPreallocateBytes caps optional space preallocation for a new
+	// segment. Reserving more than the rotation threshold would waste disk for
+	// segments that never reach it, so the cap tracks the default segment size. |
+	// defaultPreallocateBytes 限制新分段的可选空间预分配。预留超过轮转阈值会为永远
+	// 到不了该大小的分段浪费磁盘，因此上限取默认分段大小。
+	defaultPreallocateBytes = int64(64 << 20)
 	// defaultMaxSegmentReadBytes bounds recovery and read-side scans of one
 	// segment file. The write path never needs more than SegmentMaxBytes plus one
 	// maximum record, so a much larger file can only be a corrupt, sparse, or
@@ -82,55 +101,61 @@ const (
 
 // options is the normalized, private Open configuration. | options 是归一化后的私有 Open 配置。
 type options struct {
-	backup                       Backup
-	indexer                      Indexer
-	ioEngine                     IOEngine
-	keyRing                      *KeyRing
-	errorHandler                 func(error)
-	compression                  Compression
-	syncPolicy                   SyncPolicy
-	dedup                        DedupOptions
-	idempotency                  IdempotencyOptions
-	retention                    Retention
-	metadataKey                  []byte
-	rollbackGuard                RollbackGuard
-	segmentMaxBytes              int64
-	segmentMaxAge                time.Duration
-	segmentMaxRecords            uint64
-	maxRecordBytes               int
-	maxSegmentReadBytes          int64
-	queueSize                    int
-	maxBatchRecords              int
-	maxBatchBytes                int
-	appendBatchMaxRecords        int
-	appendBatchMaxBytes          int64
-	maxWritevParts               int
-	writeBufferBytes             int
-	sizePolicy                   SizePolicy
-	indexIntervalBytes           int
-	checkpointBytes              int64
-	indexCacheBytes              int64
-	readFDCacheSize              int
-	manifestShardRecords         int
-	manifestCompactRatio         float64
-	manifestGapProbeMax          int
-	streamChunkSize              int
-	txnMaxBytes                  int64
-	txnMaxRecords                uint64
-	txnConflictWindow            uint64
-	txnMaxKeys                   int
-	txnConflictMaxEntries        int
-	txnConflictScanBytes         int64
-	keyIndexMaxEntries           int
-	keyIndexMaxKeyBytes          int
-	backupWorkers                int
-	backupMaxPending             int
-	backupVerifyTimeout          time.Duration
-	backupVerifyCacheTTL         time.Duration
-	retentionVerifyTimeout       time.Duration
-	fileMode                     os.FileMode
-	dirMode                      os.FileMode
-	fastPath                     FastPathOptions
+	backup                 Backup
+	indexer                Indexer
+	ioEngine               IOEngine
+	keyRing                *KeyRing
+	errorHandler           func(error)
+	compression            Compression
+	syncPolicy             SyncPolicy
+	dedup                  DedupOptions
+	idempotency            IdempotencyOptions
+	retention              Retention
+	metadataKey            []byte
+	rollbackGuard          RollbackGuard
+	segmentMaxBytes        int64
+	segmentMaxAge          time.Duration
+	segmentMaxRecords      uint64
+	maxRecordBytes         int
+	maxSegmentReadBytes    int64
+	queueSize              int
+	maxBatchRecords        int
+	maxBatchBytes          int
+	appendBatchMaxRecords  int
+	appendBatchMaxBytes    int64
+	maxWritevParts         int
+	writeBufferBytes       int
+	sizePolicy             SizePolicy
+	indexIntervalBytes     int
+	checkpointBytes        int64
+	sealQueueBytes         int64
+	indexCacheBytes        int64
+	readFDCacheSize        int
+	manifestShardRecords   int
+	manifestCompactRatio   float64
+	manifestGapProbeMax    int
+	streamChunkSize        int
+	txnMaxBytes            int64
+	txnMaxRecords          uint64
+	txnConflictWindow      uint64
+	txnMaxKeys             int
+	txnConflictMaxEntries  int
+	txnConflictScanBytes   int64
+	keyIndexMaxEntries     int
+	keyIndexMaxKeyBytes    int
+	backupWorkers          int
+	backupMaxPending       int
+	backupVerifyTimeout    time.Duration
+	backupVerifyCacheTTL   time.Duration
+	retentionVerifyTimeout time.Duration
+	fileMode               os.FileMode
+	dirMode                os.FileMode
+	fastPath               FastPathOptions
+	// sealHook is a test-only observation seam on the background sealer
+	// goroutine; it is never set by the public options. |
+	// sealHook 是后台 sealer 协程上的测试专用观察接缝，公共选项绝不设置它。
+	sealHook                     func(*segment) error
+	sealQueueJobs                int
 	manifestEnabled              bool
 	defaultIsolation             IsolationLevel
 	serializableDurability       bool
@@ -146,6 +171,8 @@ type options struct {
 	monotonicTimestamps          bool
 	macFullFsync                 bool
 	syncOnRotate                 bool
+	backgroundSeal               bool
+	preallocate                  bool
 	readOnly                     bool
 	noLock                       bool
 	allowLSNGaps                 bool
@@ -201,6 +228,9 @@ func defaultOptions() options {
 		fastPath:               FastPathOptions{Mode: FastPathAuto, Pwritev2DSync: true},
 		macFullFsync:           true,
 		syncOnRotate:           true,
+		backgroundSeal:         true,
+		sealQueueJobs:          defaultSealQueueJobs,
+		sealQueueBytes:         defaultSealQueueBytes,
 		autoRepair:             true,
 		fileMode:               defaultFileMode,
 		dirMode:                defaultDirMode,
@@ -448,6 +478,18 @@ func WithMonotonicTimestamps(enabled bool) Option {
 // WithLinuxFastPath configures optional Linux fast paths. | WithLinuxFastPath 配置可选的 Linux 快路径。
 func WithLinuxFastPath(f FastPathOptions) Option { return func(o *options) { o.fastPath = f } }
 
+// WithPreallocate reserves space for a new segment with fallocate on Linux,
+// capped at 64 MiB or SegmentMaxBytes, whichever is smaller. The logical file
+// size is unchanged (FALLOC_FL_KEEP_SIZE) and platforms or filesystems without
+// fallocate ignore it, so the option never changes on-disk semantics. It only
+// trades disk space for fewer block-allocation stalls while appending; the
+// default is off because measurements on NVMe show no clear throughput win. |
+// WithPreallocate 在 Linux 上用 fallocate 为新分段预留空间，上限取 64 MiB 与
+// SegmentMaxBytes 的较小值。逻辑文件大小不变（FALLOC_FL_KEEP_SIZE），不支持 fallocate
+// 的平台或文件系统会忽略它，因此该选项绝不改变磁盘语义。它只用磁盘空间换取追加时更少的
+// 块分配停顿；NVMe 实测没有明确吞吐收益，因此默认关闭。
+func WithPreallocate(enabled bool) Option { return func(o *options) { o.preallocate = enabled } }
+
 // WithIOEngine installs a custom positional I/O engine. | WithIOEngine 安装自定义位置写 I/O 引擎。
 func WithIOEngine(e IOEngine) Option { return func(o *options) { o.ioEngine = e } }
 
@@ -490,6 +532,40 @@ func WithSizePolicy(p SizePolicy) Option { return func(o *options) { o.sizePolic
 // 同一预期：启用（默认）时损坏之后的任何自洽提交标记都视为已确认损坏；禁用时只有
 // 持久证据覆盖的标记才被确认，未覆盖的按未确认尾部截断。
 func WithSyncOnRotate(enabled bool) Option { return func(o *options) { o.syncOnRotate = enabled } }
+
+// WithBackgroundSeal enables sealing rotated segments on the background sealer.
+// Rotation still flushes, synchronizes, creates the new segment, and writes
+// META/created metadata on the writer goroutine; the full sidecar, the segment
+// attestation, and the sealed MANIFEST record are written by the sealer after
+// META is durable. Sync, Close, Truncate, SetActiveKey, explicit Rotate, backup
+// capture, and cleanup wait for the queue to drain, and a full queue falls back
+// to sealing inline. Disabling it restores fully synchronous rotation, which is
+// useful when rotation latency matters less than deterministic directory state
+// at every Rotate return. Default true. |
+// WithBackgroundSeal 启用后台 sealer 封存轮转后的分段。轮转仍在写入协程完成刷新、
+// 同步、创建新段与 META/created 元数据；完整侧车、分段认证与封段 MANIFEST 记录由
+// sealer 在 META 持久后写出。Sync、Close、Truncate、SetActiveKey、显式 Rotate、
+// 备份捕获与清理都会等待队列排空，队列已满时回落为同步封段。关闭该选项恢复完全同步
+// 的轮转，适合“每次 Rotate 返回时目录状态必须确定”优先于轮转延迟的场景。默认 true。
+func WithBackgroundSeal(enabled bool) Option { return func(o *options) { o.backgroundSeal = enabled } }
+
+// WithSealQueueLimit bounds the background seal queue by segment count and by
+// the sum of queued segment bytes. One seal is always allowed to be in flight;
+// a rotation that finds no room seals inline instead of dropping metadata. A
+// non-positive value keeps the default (4 segments, 256 MiB). |
+// WithSealQueueLimit 按分段数与排队分段字节总和限制后台封段队列。始终允许一个封段
+// 在途；找不到空间的轮转改为同步封段，绝不丢弃元数据。非正值保持默认（4 段、
+// 256 MiB）。
+func WithSealQueueLimit(jobs int, maxBytes int64) Option {
+	return func(o *options) {
+		if jobs > 0 {
+			o.sealQueueJobs = jobs
+		}
+		if maxBytes > 0 {
+			o.sealQueueBytes = maxBytes
+		}
+	}
+}
 
 // WithMacOSFullFsync selects F_FULLFSYNC on macOS. | WithMacOSFullFsync 选择 macOS 上使用 F_FULLFSYNC。
 func WithMacOSFullFsync(enabled bool) Option { return func(o *options) { o.macFullFsync = enabled } }
@@ -673,6 +749,12 @@ func (o *options) normalize() error {
 	}
 	if o.segmentMaxBytes > int64(1)<<60 {
 		return errs.Detail(ErrInvalidOptions, "SegmentMaxBytes %[1]d is too large | SegmentMaxBytes %[1]d 过大", o.segmentMaxBytes)
+	}
+	if o.sealQueueJobs <= 0 {
+		o.sealQueueJobs = defaultSealQueueJobs
+	}
+	if o.sealQueueBytes <= 0 {
+		o.sealQueueBytes = defaultSealQueueBytes
 	}
 	minRead := o.segmentMaxBytes + int64(o.maxRecordBytes) + int64(segmentHeaderSize)
 	if o.maxSegmentReadBytes == 0 {

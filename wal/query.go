@@ -611,10 +611,11 @@ func (w *WAL) keyHitsWindow(seg *segment, key string, from, to uint64, buf []key
 // 时直接按精确偏移读取（通常只需一次位置读），否则回退到稀疏定位。它返回尚未处理
 // 的首个 LSN，使索引被淘汰后必须重建的调用方可以续读而不重复投递记录。
 func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, key []byte, from, to uint64, limit int, fn func(Record) error) (count int, resume uint64, ok bool, err error) {
-	if err := w.beginRead(); err != nil {
-		return 0, from, false, err
-	}
-	defer w.endRead()
+	// The only caller (queryKeyIndex) already holds a read lease, so this path
+	// must not take a second one: the nested lease cost two mutex operations and
+	// a write-buffer flush check per query. | 唯一调用方 queryKeyIndex 已持有读
+	// 租约，此处不得再取一次：嵌套租约会让每次查询多两次互斥操作与一次写缓冲
+	// 刷新检查。
 	if first := w.FirstLSN(); from < first {
 		from = first
 	}
@@ -634,7 +635,15 @@ func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, k
 	defer w.putReadHeader(header)
 	count = 0
 	cursor := from
-	hitsBuf := make([]keyHit, 0, keyHitWindow)
+	// Most keys have a handful of hits. A 4096-entry window buffer allocated up
+	// front (64 KiB) forced a large stack frame and zeroing work on every query;
+	// start on the stack and let keyHitsWindow allocate only when a key really
+	// has more than a few hits. | 多数 Key 只有少量命中；预先分配 4096 项窗口
+	// （64 KiB）会让每次查询都承担大栈帧与清零成本；改为小栈数组，只有命中确实
+	// 超过几项时 keyHitsWindow 才分配。
+	var hitScratch [8]keyHit
+	hitsBuf := hitScratch[:0]
+	window := w.randomReadWindow(seg)
 	for {
 		if err := ctx.Err(); err != nil {
 			return count, cursor, true, err
@@ -656,7 +665,7 @@ func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, k
 			if err := ctx.Err(); err != nil {
 				return count, hit.lsn, true, err
 			}
-			rec, nbuf, nscratch, err := w.readKeyHit(seg, fd.f, hit, buf, scratch, header)
+			rec, nbuf, nscratch, err := w.readKeyHit(seg, fd.f, hit, window, buf, scratch, header)
 			buf, scratch = nbuf, nscratch
 			if err != nil {
 				if errors.Is(err, ErrNotFound) {
@@ -689,13 +698,16 @@ func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, k
 	}
 }
 
-// readKeyHit reads one indexed hit at its exact offset when known. | readKeyHit
-// 在已知精确偏移时读取一次索引命中。
-func (w *WAL) readKeyHit(seg *segment, f *os.File, hit keyHit, buf, scratch []byte, header *[recordHeaderSizeEncrypted]byte) (Record, []byte, []byte, error) {
+// readKeyHit reads one indexed hit at its exact offset when known. The caller
+// supplies the segment's positional-read window so a multi-hit query does not
+// recompute it (and take the segment lock) per hit. | readKeyHit 在已知精确偏移时
+// 读取一次索引命中。调用方传入分段的位置读窗口，使多命中查询不会为每次命中重复
+// 计算（并获取分段锁）。
+func (w *WAL) readKeyHit(seg *segment, f *os.File, hit keyHit, window int, buf, scratch []byte, header *[recordHeaderSizeEncrypted]byte) (Record, []byte, []byte, error) {
 	if hit.offset < int64(segmentHeaderSize) {
 		return w.readRecordView(seg, f, hit.lsn, buf, scratch, header)
 	}
-	hdr, payload, nbuf, nscratch, err := w.decodeRecordWindow(seg, f, hit.offset, buf, scratch, header, w.randomReadWindow(seg))
+	hdr, payload, nbuf, nscratch, err := w.decodeRecordWindow(seg, f, hit.offset, buf, scratch, header, window)
 	if err != nil {
 		return Record{}, nbuf, nscratch, err
 	}

@@ -50,6 +50,7 @@ func (n *Node) handleSnapshotLoadResult(result snapshotFileResult) {
 		pr.inflights.reset()
 		pr.snapshotSentAt = n.now()
 		pr.resetSnapshotChunks()
+		n.dropSnapshotChunkWindow(result.to)
 		n.maybeSendAppend(result.to)
 		return
 	}
@@ -61,6 +62,7 @@ func (n *Node) handleSnapshotLoadResult(result snapshotFileResult) {
 	if pr.match >= result.key.index && !pr.probeBelowMatch {
 		zero(result.data)
 		pr.snapshotDone(pr.match)
+		n.dropSnapshotChunkWindow(result.to)
 		n.maybeSendAppend(result.to)
 		return
 	}

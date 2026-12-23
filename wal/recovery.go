@@ -563,7 +563,7 @@ func (w *WAL) recover() error {
 	walIDSet := walID != ([16]byte{})
 	if !walIDSet && len(segs) > 0 {
 		seqs := sortedSeqs(segs)
-		h, _, err := readSegmentHeaderFile(segs[seqs[0]].path)
+		h, err := readSegmentHeaderOnly(segs[seqs[0]].path)
 		if err != nil {
 			return errs.WrapDetail(err, ErrCorrupt, "read first segment header | 读取首个分段头失败")
 		}
@@ -600,7 +600,7 @@ func (w *WAL) recover() error {
 			if seg.missing {
 				continue
 			}
-			h, _, err := readSegmentHeaderFile(seg.path)
+			h, err := readSegmentHeaderOnly(seg.path)
 			if err != nil {
 				if os.IsNotExist(err) {
 					seg.missing = true
@@ -1073,28 +1073,69 @@ func (w *WAL) recover() error {
 // cleaner 先删除分段、再尽力删除侧车，两次 unlink 之间崩溃会留下恢复永远忽略
 // 的孤儿文件。
 func (w *WAL) sweepOrphanSidecars() {
-	entries, err := os.ReadDir(w.dir)
+	entries, err := readDirEntries(w.dir)
 	if err != nil {
 		w.counters.cleanupErrors.Add(1)
 		return
 	}
 	live := make(map[uint64]struct{}, len(entries))
 	for _, e := range entries {
-		if seq, ok := parseSequence(e.Name(), segmentSuffix); ok {
+		if seq, ok := parseSequence(e.name, segmentSuffix); ok {
 			live[seq] = struct{}{}
 		}
 	}
 	removed := false
+	// While the directory listing is in hand, capture every live sidecar's
+	// format version. detectOldSidecars would otherwise re-list the directory
+	// and reopen each .idx on every writable Open; the version check must still
+	// fail closed for a sidecar this build cannot honor, so such a listing is
+	// left for detectOldSidecars to report. | 趁目录列表在手时记录每个存活侧车的
+	// 格式版本；否则 detectOldSidecars 会在每次可写 Open 时重新列目录并逐个打开
+	// .idx。本构建无法兑现的侧车仍必须失败关闭，因此遇到它时不标记目录已扫描，
+	// 交给 detectOldSidecars 报告。
+	versionsKnown := true
+	var lowest uint16
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.isDir {
 			continue
 		}
-		seq, ok := parseSequence(e.Name(), indexSuffix)
+		seq, ok := parseSequence(e.name, indexSuffix)
 		if !ok {
-			seq, ok = parseSequence(e.Name(), ".bak")
+			continue
+		}
+		if _, exists := live[seq]; !exists {
+			// The orphan is removed below; its version is irrelevant. | 孤儿侧车
+			// 将在下面删除，其版本无关紧要。
+			continue
+		}
+		v, verr := sidecarVersionAt(filepath.Join(w.dir, e.name))
+		if errors.Is(verr, ErrUnsupported) {
+			versionsKnown = false
+			continue
+		}
+		if verr == nil && v < FormatVersion && (lowest == 0 || v < lowest) {
+			lowest = v
+		}
+	}
+	if lowest != 0 {
+		w.sawOldSidecars = true
+		w.noteOldFormatVersion(lowest)
+	}
+	if versionsKnown {
+		// Equivalent to what detectOldSidecars derives from its own listing. |
+		// 与 detectOldSidecars 自行列目录得到的结果等价。
+		w.dirScanned = true
+	}
+	for _, e := range entries {
+		if e.isDir {
+			continue
+		}
+		seq, ok := parseSequence(e.name, indexSuffix)
+		if !ok {
+			seq, ok = parseSequence(e.name, ".bak")
 		}
 		if !ok {
-			seq, ok = parseSequence(e.Name(), attestSuffix)
+			seq, ok = parseSequence(e.name, attestSuffix)
 		}
 		if !ok {
 			continue
@@ -1102,7 +1143,7 @@ func (w *WAL) sweepOrphanSidecars() {
 		if _, exists := live[seq]; exists {
 			continue
 		}
-		if err := os.Remove(filepath.Join(w.dir, e.Name())); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(filepath.Join(w.dir, e.name)); err != nil && !os.IsNotExist(err) {
 			w.counters.cleanupErrors.Add(1)
 			continue
 		}
@@ -1123,18 +1164,18 @@ func (w *WAL) sweepOrphanSidecars() {
 // 当全部已认证见证与分段都被删除、但侧车/MANIFEST/备份仍在时，用它拒绝静默降级为
 // “全新空 WAL”。
 func (w *WAL) recoveryArtifactsPresent() bool {
-	entries, err := os.ReadDir(w.dir)
+	entries, err := readDirEntries(w.dir)
 	if err != nil {
 		return false
 	}
 	for _, e := range entries {
-		if e.IsDir() {
-			if e.Name() == manifestDirName {
+		if e.isDir {
+			if e.name == manifestDirName {
 				return true
 			}
 			continue
 		}
-		name := e.Name()
+		name := e.name
 		switch {
 		case strings.HasSuffix(name, segmentSuffix),
 			strings.HasSuffix(name, indexSuffix),
@@ -1147,6 +1188,19 @@ func (w *WAL) recoveryArtifactsPresent() bool {
 		}
 	}
 	return false
+}
+
+// readSegmentHeaderOnly decodes one segment header without the extra stat and
+// *os.File bookkeeping of readSegmentHeaderFile; every recovery caller already
+// knows the file size or ignores it. | readSegmentHeaderOnly 解码一个段头，省去
+// readSegmentHeaderFile 的额外 stat 与 *os.File 簿记；恢复路径的调用方都已知道
+// 文件大小或忽略它。
+func readSegmentHeaderOnly(path string) (segmentHeader, error) {
+	var buf [segmentHeaderSize]byte
+	if err := readSmallFileExact(path, buf[:]); err != nil {
+		return segmentHeader{}, err
+	}
+	return decodeSegmentHeader(buf[:])
 }
 
 // readSegmentMagic reads the first eight bytes of a segment file. | readSegmentMagic
@@ -1170,7 +1224,7 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 	w.dirScanned = true
 	segs := make(map[uint64]*segment)
 	retired := newRetiredSet()
-	entries, err := os.ReadDir(w.dir)
+	entries, err := readDirEntries(w.dir)
 	if err != nil {
 		return nil, nil, 0, 0, errs.WrapDetail(err, ErrStorage, "read directory | 读取目录失败")
 	}
@@ -1181,17 +1235,17 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 	}
 	var shortSeqs []shortSegment
 	for _, e := range entries {
-		if !w.opts.readOnly && !e.IsDir() && isTempFileName(e.Name()) {
-			_ = os.Remove(filepath.Join(w.dir, e.Name()))
+		if !w.opts.readOnly && !e.isDir && isTempFileName(e.name) {
+			_ = os.Remove(filepath.Join(w.dir, e.name))
 			continue
 		}
-		if _, isIndex := parseSequence(e.Name(), indexSuffix); isIndex {
+		if _, isIndex := parseSequence(e.name, indexSuffix); isIndex {
 			// A newer sidecar carries fields this binary cannot honor. Rebuilding
 			// it as the current version would silently downgrade acknowledged
 			// metadata, so the directory is treated as unreadable. | 更新的侧车
 			// 携带本二进制无法兑现的字段。按当前版本重建会静默降级已确认元数据，因此
 			// 把目录视为不可读。
-			sv, verr := sidecarVersionAt(filepath.Join(w.dir, e.Name()))
+			sv, verr := sidecarVersionAt(filepath.Join(w.dir, e.name))
 			if errors.Is(verr, ErrUnsupported) {
 				return nil, nil, 0, 0, verr
 			}
@@ -1204,11 +1258,11 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 			}
 			continue
 		}
-		seq, ok := parseSequence(e.Name(), segmentSuffix)
+		seq, ok := parseSequence(e.name, segmentSuffix)
 		if !ok {
 			continue
 		}
-		info, err := e.Info()
+		info, err := os.Stat(filepath.Join(w.dir, e.name))
 		if err != nil {
 			continue
 		}
@@ -1298,7 +1352,7 @@ func (w *WAL) summaryFromFile(seq uint64, size int64) (*segment, error) {
 			seq, size, w.opts.maxSegmentReadBytes)
 	}
 	path := segmentPath(w.dir, seq)
-	h, _, err := readSegmentHeaderFile(path)
+	h, err := readSegmentHeaderOnly(path)
 	if err != nil {
 		return nil, errs.WrapDetail(err, ErrCorrupt, "read segment %d | 读取分段 %d 失败", seq, seq)
 	}
@@ -1350,7 +1404,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 			// MANIFEST，但文件本身可被独立替换。跳过扫描前先解码段头，避免未来版本或
 			// 外来分段经此快路径被采纳、追加或被保留策略删除；不一致则落到完整打开，
 			// 由它报告精确错误或重扫。
-			if h, _, herr := readSegmentHeaderFile(seg.path); herr == nil &&
+			if h, herr := readSegmentHeaderOnly(seg.path); herr == nil &&
 				h.seq == seg.seq && h.baseLSN == seg.baseLSN {
 				if !w.opts.readOnly {
 					w.enqueueBackup(seg)
@@ -2240,7 +2294,7 @@ func firstSegmentWALID(segs map[uint64]*segment) ([16]byte, bool) {
 		if seg.missing {
 			continue
 		}
-		h, _, err := readSegmentHeaderFile(seg.path)
+		h, err := readSegmentHeaderOnly(seg.path)
 		if err == nil {
 			return h.walID, true
 		}

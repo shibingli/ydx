@@ -443,13 +443,8 @@ func decodeSidecarWithMAC(data []byte, mac *metadataMAC) (*sidecar, error) {
 // 解码的情况下报告侧车声明的版本并应用统一版本窗口。Open 用它拒绝历史或未来侧车，
 // 而不是按当前布局重建并静默丢弃或误读字段。
 func sidecarVersionAt(path string) (uint16, error) {
-	f, err := openMetadataRead(path)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
 	var hdr [12]byte
-	if err := readFullAt(f, hdr[:], 0); err != nil {
+	if err := readSmallFileExact(path, hdr[:]); err != nil {
 		return 0, err
 	}
 	if string(hdr[:8]) != sidecarMagic {

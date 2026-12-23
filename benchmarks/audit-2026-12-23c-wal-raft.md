@@ -178,22 +178,54 @@ Raft（同节数据来自 `raft-core.log`）：租约读 6–9 ns、跟随者合
 
 仍待完成：
 
-1. **WAL 后台 sealer 与默认预分配**：需 NVMe A/B 与崩溃窗口测试。
-2. **快照分块 I/O 移出事件循环**、异步预取与独立 lane；领导者 p99 的主要风险。
-3. **mTLS / 在线密钥轮换与撤销**：帧级 `PeerIdentity` 已有；TLS 仍建议用于
-   保密性与前向安全；RDMA 身份吞吐需单独 A/B。
-4. **`ConnSet`/共享 Device**：8 Conn 共享 Device/PD/CQ，降低多 QP 建连与池开销。
-5. **gordma cgo 对照、UC/SRQ 全矩阵、4 主机全配对 p99**：本轮受开发包与时间限制。
-6. **WAL v10 全量基准回归**：需在最终标签上用 Linux NVMe 复跑 Append/Batch/
-   Read/Open 与加密/压缩矩阵。
+1. **整目录回滚**仍依赖外部见证（`RollbackGuard`/TAIL/上层共识）；链式 MAC 与
+   `.att` 不提供跨目录单调性。
+2. **后台 sealer/预分配裸金属 NVMe A/B**：当前 Linux 数据来自 WSL2 ext4 on VHDX；
+   预分配默认关闭，需真实 NVMe 复测后再考虑默认值。
+3. **快照独立传输 lane**：本轮只把文件 I/O 移出事件循环，快照块仍与控制流量共享
+   lane；极端慢盘下的传输隔离可继续优化。
+4. **RDMA ConnSet 共享 CQ**：当前共享 Device/PD，CQ/MR/池仍每 Conn 独立；共享 CQ
+   需要 QPN 分发与共享轮询器，收益与复杂度待 A/B。
+5. **UC 不可靠吞吐**：发送端 47–57 Gb/s 但接收端 0.46–2.16 Gb/s 且有丢失，属协议
+   语义，不应作为吞吐门禁。
+6. **新补丁的长时间故障矩阵**：kill -9/分区矩阵在上一发布标签上通过，本轮 WAL
+   sealer、Raft 快照/身份改动后尚未重跑；发布前应至少复跑一次。
+7. **c01↔c02 8-QP Conn 差异**：12.0–13.2 vs c03↔c04 15.74 Gb/s，疑 c01 跳板机
+   环境差异，需换机复验。
 
-## 5. 验证状态
+## 5. 2026-12-23d 补丁阶段
+
+- **WAL 后台 sealer**：轮转写阻塞 64 MiB 段 14.10→8.25 ms（−41%）；有界队列
+  4/256 MiB，满时回落同步；Sync/Close/Truncate/备份/SetActiveKey 等待在途封段；
+  未同步封段不写 `.att`；崩溃窗口测试覆盖 `.att` 前后。新增
+  `WithBackgroundSeal`（默认开）、`WithSealQueueLimit`。
+- **WAL 预分配**：新增 `WithPreallocate`，A/B 无明确吞吐收益且空间 +24%，默认关闭；
+  `FastPathCustom.Preallocate` 上限 64 MiB。
+- **WAL Open/QueryKey**：单缓冲目录扫描、锚点前缀读、TAIL 关闭跳过、MANIFEST 摘要
+  免深拷贝、原生小文件读、QueryKey 去嵌套租约/栈窗口。c02 NVMe `Open1000`
+  31.9→**22.4 µs/130 allocs**，`QueryKeyActive` 829→**462–467 ns**，封段
+  473–482 ns；ReadRandom/Scan 无回退。
+- **Raft 快照异步 I/O**：每对端常驻预取 reader，慢读 2 ms 下事件循环每块
+  2.53 ms→**1.78 µs**；安装快照剪枝无效追加；14 个新测试。
+- **Raft 身份在线轮换**：`UpdatePeerIdentity`/`RotateLocalIdentity`/`RevokePeer`
+  三传输生效，缓存代次防污染，撤销后入/出站失败关闭；mTLS 双向认证测试通过。
+- **RDMA ConnSet**：`DialFromDevice`/`ListenFromDevice`/`ConnSet`，N Conn 共享
+  Device/PD；8 Conn 建连 129.9→**24.0 ms**（1 个 Device），吞吐不变。
+- **发布标签基准（P5）**：4 KiB SEND 32.97 Gb/s、1 MiB 32.93、WRITE/READ
+  30.56/29.06；gordma 4 KiB 21.48 Gb/s / p50 16.03 µs，ydx 32.97 / 11.18 µs；
+  UC 在丢失场景下不适用吞吐对比；perftest 与 ydx 同一量级。
+
+## 6. 验证状态
 
 - 本机：`wal`、`raft`、`rdma`、`wal/legacy` 全量 `go test` 通过；
-  `gofmt`/`go vet` 零告警；`repotest` 通过。
+  `gofmt`/`go vet` 零告警；`repotest` 通过。P1 sealer 测试、P2 快照 IO 14 个
+  测试、P3 身份轮换/mTLS、P4 ConnSet 9 个单测与 cross-host 基准均在集成工作树
+  通过；P6 的 Open/QueryKey 基准在 c02 NVMe 复测达标。
 - 远端最终代码：`wal`（v10）全量 `-race` **6.982 s**；`raft`（workspace 指向
   v10 WAL）全量 `-race` **18.068 s**；`rdma -tags rdma` 测试与 `wal/legacy`
-  （workspace 指向 v10 WAL）`-race` 通过。
+  （workspace 指向 v10 WAL）`-race` 通过。补丁阶段新增测试在本机与 c02 定向
+  `-race` 通过；P5 发布标签基准见
+  [`audit-2026-12-23c-rdma.md`](audit-2026-12-23c-rdma.md) 与 `P5-release-benchmarks.md`。
 - 三主机 TCP 复测：纯写 343k ops/s、p99 399 µs；90% 读 1.65M 读/s + 183k 写/s、
   读 p99 103 µs、写 p99 291 µs，零错误；kill -9/分区 missing=0。
 - RDMA：裸 QP 4 KiB 33.0 Gb/s、16 B 10.6M msg/s、1 MiB 33.4 Gb/s；

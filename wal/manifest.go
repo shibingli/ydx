@@ -974,10 +974,7 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 	if !enabled {
 		return m, false, false, false, nil
 	}
-	if _, err := os.Stat(filepath.Join(m.dir, manifestRebuild)); err == nil {
-		return m, false, true, false, nil
-	}
-	entries, err := os.ReadDir(m.dir)
+	entries, err := readDirEntries(m.dir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return m, false, false, false, nil
@@ -987,30 +984,36 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 	var names []string
 	maxIndex := -1
 	for _, e := range entries {
-		if e.IsDir() {
-			if !readOnly && strings.HasPrefix(e.Name(), ".migrate-") {
+		if e.name == manifestRebuild {
+			// The rebuild marker wins over every shard; it is detected from the
+			// same listing instead of a separate stat. | 重建标记优先于所有分片；
+			// 从同一份目录列表识别，省去一次单独 stat。
+			return m, false, true, false, nil
+		}
+		if e.isDir {
+			if !readOnly && strings.HasPrefix(e.name, ".migrate-") {
 				// A crashed migration leaves only its staging copy; the live
 				// shards are authoritative until the switch. |
 				// 崩溃的迁移只留下暂存副本；切换前存活分片始终权威。
-				_ = os.RemoveAll(filepath.Join(m.dir, e.Name()))
+				_ = os.RemoveAll(filepath.Join(m.dir, e.name))
 			}
 			continue
 		}
-		if isTempFileName(e.Name()) {
+		if isTempFileName(e.name) {
 			// A leftover atomic-write temp file is never a live shard. Remove it
 			// opportunistically; no other writer can be active under the directory
 			// lock. | 原子写残留的临时文件不是存活 shard；目录锁保证没有其它写入者，
 			// 可直接清理。
 			if !readOnly {
-				_ = os.Remove(filepath.Join(m.dir, e.Name()))
+				_ = os.Remove(filepath.Join(m.dir, e.name))
 			}
 			continue
 		}
-		idx, ok := parseManifestShardIndex(e.Name())
-		if e.IsDir() || !ok {
+		idx, ok := parseManifestShardIndex(e.name)
+		if !ok {
 			continue
 		}
-		names = append(names, e.Name())
+		names = append(names, e.name)
 		if idx > maxIndex {
 			maxIndex = idx
 		}
@@ -1022,8 +1025,8 @@ func openManifest(dir string, enabled bool, shardRecords int, ratio float64, fil
 			// 没有对应分片的 .mac 属于陈旧旁挂文件；删除它，避免后续重建继承错配
 			// 的标签流。
 			for _, e := range entries {
-				if _, ok := parseManifestMACIndex(e.Name()); ok {
-					_ = os.Remove(filepath.Join(m.dir, e.Name()))
+				if _, ok := parseManifestMACIndex(e.name); ok {
+					_ = os.Remove(filepath.Join(m.dir, e.name))
 				}
 			}
 		}
@@ -2727,6 +2730,21 @@ func (m *manifest) segmentCount() uint64 {
 	m.summaryMu.RLock()
 	defer m.summaryMu.RUnlock()
 	return uint64(len(m.data.segments))
+}
+
+// digestManifestView hashes the live manifest view under the summary lock. It
+// avoids snapshot's deep copy of every segment summary on each cleanup-free
+// Open: the digest is captured while Open is still single-threaded, so holding
+// the read lock for the hash adds no contention. | digestManifestView 在摘要锁下
+// 对存活 MANIFEST 视图取哈希。它避免每次干净 Open 都用 snapshot 深拷贝全部段
+// 摘要：摘要捕获时 Open 仍是单线程，因此持读锁做哈希不会引入竞争。
+func (m *manifest) digestManifestView() ([32]byte, error) {
+	if m == nil {
+		return digestManifestData(newManifestData())
+	}
+	m.summaryMu.RLock()
+	defer m.summaryMu.RUnlock()
+	return digestManifestData(m.data)
 }
 
 // snapshot returns a deep copy of the segment directory. | snapshot 返回段目录的深拷贝。

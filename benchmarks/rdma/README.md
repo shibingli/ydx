@@ -288,8 +288,10 @@ SEND/RECV（Conn；best over depth 16/64/256）：
 
 perftest 同参数（c02↔c03，`-m 4096 -s 4096 -q 1 -t 64 -r 64`）：SEND
 **31.5**、WRITE **31.8**、READ **30.5 Gb/s**；8 B 原子 **1.69 Mops/s**。
-gordma 对照需 cgo + `libibverbs-dev`，本集群未安装该开发包，未取得新数据，
-表中保留历史值。
+gordma v0.3.0（cgo，`libibverbs-dev` 可用）同参数对照：4 KiB 往返
+**16.03 / 43.76 µs（p50/p99）**、接收 **21.48 Gb/s**；同轮 ydx/rdma 为
+**11.18 / 18.74 µs、32.97 Gb/s**。gordma 只提供 SEND，WRITE/READ/原子由
+perftest 对照。
 
 结论：
 

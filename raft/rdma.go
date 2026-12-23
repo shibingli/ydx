@@ -170,3 +170,29 @@ func validateRDMAOptions(opts RDMATransportOptions) error {
 type RDMATransport struct {
 	*streamTransport
 }
+
+// UpdatePeerIdentity atomically replaces one peer's X25519 public key and
+// recorded epoch for this RDMA transport; see
+// streamTransport.UpdatePeerIdentity. RDMA shares the stream frame layer, so
+// the change applies to chunked frames exactly like TCP. |
+// UpdatePeerIdentity 原子替换该 RDMA 传输中某个对端的 X25519 公钥与记录的 epoch；
+// 见 streamTransport.UpdatePeerIdentity。RDMA 共用流式帧层，因此变更对分块帧的作用
+// 与 TCP 完全一致。
+func (t *RDMATransport) UpdatePeerIdentity(id NodeID, publicKey []byte, epoch uint64) error {
+	return t.streamTransport.UpdatePeerIdentity(id, publicKey, epoch)
+}
+
+// RotateLocalIdentity atomically replaces the local X25519 private key and
+// epoch for this RDMA transport; see streamTransport.RotateLocalIdentity. |
+// RotateLocalIdentity 原子替换该 RDMA 传输的本地 X25519 私钥与 epoch；见
+// streamTransport.RotateLocalIdentity。
+func (t *RDMATransport) RotateLocalIdentity(privateKey []byte, epoch uint64) error {
+	return t.streamTransport.RotateLocalIdentity(privateKey, epoch)
+}
+
+// RevokePeer removes one peer's public key from this RDMA transport;
+// see streamTransport.RevokePeer. | RevokePeer 从该 RDMA 传输
+// 删除某个对端的公钥；见 streamTransport.RevokePeer。
+func (t *RDMATransport) RevokePeer(id NodeID) error {
+	return t.streamTransport.RevokePeer(id)
+}

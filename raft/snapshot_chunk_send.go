@@ -23,6 +23,7 @@ func (n *Node) startChunkedSnapshot(to NodeID, snap *Snapshot, total int64) {
 	pr.snapshotSentAt = n.now()
 	limit := n.snapshotChunkLimitFor(snap)
 	n.resetSnapshotChunkWindow(to, pr, limit)
+	n.restartSnapshotChunkPrefetch(to, snap, uint64(total), limit, pr.snapshotOffset)
 	n.logf("info", "raft sending chunked snapshot | raft 发送分块快照",
 		ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
 		ydlog.Uint64("index", snap.Index), ydlog.Int64("bytes", total),
@@ -94,11 +95,14 @@ func (n *Node) resetSnapshotChunkWindow(to NodeID, pr *progress, limit int) *sna
 }
 
 // fillSnapshotChunkWindow sends chunks until the window is full or the image is
-// exhausted. Reading a chunk may touch the filesystem, but each read is bounded
-// by the chunk limit; the window only multiplies in-flight network messages,
-// never the buffer used to read one chunk. | fillSnapshotChunkWindow 发送分块直到
-// 窗口填满或镜像耗尽。读取分块可能访问文件系统，但每次读取都受分块上限约束；窗口只
-// 增加在途网络消息，从不增加读取单个分块所用的缓冲。
+// exhausted. An in-memory image is sliced directly; a file-backed image is read
+// by the per-transfer prefetch worker, so the event loop only moves already-read
+// chunks into the window and returns as soon as the next chunk is not ready.
+// The read-ahead is bounded by snapshotChunkPrefetchBytes, independently of the
+// image size and the in-flight window. | fillSnapshotChunkWindow 发送分块直到窗口
+// 填满或镜像耗尽。内存镜像直接切片；文件镜像由每传输的预取协程读取，事件循环只把已读
+// 分块移入窗口，下一块未就绪时立即返回。预读量由 snapshotChunkPrefetchBytes 约束，
+// 与镜像大小和在途窗口无关。
 func (n *Node) fillSnapshotChunkWindow(to NodeID, snap *Snapshot, limit int) {
 	pr := n.progress[to]
 	if pr == nil || !pr.snapshotChunked || snap == nil {
@@ -118,6 +122,16 @@ func (n *Node) fillSnapshotChunkWindow(to NodeID, snap *Snapshot, limit int) {
 	}
 	if w.next < pr.snapshotOffset {
 		w.next = pr.snapshotOffset
+	}
+	var prefetch *snapshotChunkPrefetch
+	if snap.Data == nil && w.next < total {
+		prefetch = n.ensureSnapshotChunkPrefetch(to, limit)
+		if prefetch != nil && (!prefetch.started || prefetch.index != snap.Index ||
+			prefetch.term != snap.Term || prefetch.total != total || prefetch.limit != limit) {
+			// A new transfer or a window reset owns a fresh read position. | 新传输或
+			// 窗口重置拥有新的读取位置。
+			n.restartSnapshotChunkPrefetch(to, snap, total, limit, w.next)
+		}
 	}
 	for len(w.inflight) < w.window && w.bytes < snapshotChunkWindowBytes {
 		if w.next >= total {
@@ -140,22 +154,46 @@ func (n *Node) fillSnapshotChunkWindow(to NodeID, snap *Snapshot, limit int) {
 			return
 		}
 		offset := w.next
-		size := limit
-		if uint64(size) > total-offset {
-			size = int(total - offset)
-		}
-		data, err := n.snapshotChunkData(snap, offset, size)
-		if err != nil {
-			pr.snapshotInFlight = false
-			pr.snapshotErr = err
-			pr.snapshotErrIndex = snap.Index
-			n.logf("error", "raft cannot read snapshot chunk | raft 无法读取快照分块",
-				ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
-				ydlog.Uint64("snapshot", snap.Index), ydlog.Uint64("offset", offset),
-				ydlog.Err(err))
-			return
+		var data []byte
+		if snap.Data != nil {
+			size := limit
+			if uint64(size) > total-offset {
+				size = int(total - offset)
+			}
+			var err error
+			data, err = n.snapshotChunkData(snap, offset, size)
+			if err != nil {
+				n.snapshotChunkReadFailed(to, pr, snap, offset, err)
+				return
+			}
+		} else {
+			if prefetch == nil {
+				prefetch = n.ensureSnapshotChunkPrefetch(to, limit)
+				if prefetch == nil {
+					n.snapshotChunkReadFailed(to, pr, snap, offset,
+						errs.Detail(ErrTooLarge, "cannot start snapshot prefetch | 无法启动快照预取"))
+					return
+				}
+			}
+			chunk, ok := n.snapshotChunkPrefetchTake(prefetch, snap, limit, offset)
+			if !ok {
+				// The reader owns the next read; filling resumes when it wakes
+				// the event loop. | 下一块读取由读取协程负责；它唤醒事件循环后继续填充。
+				return
+			}
+			if chunk.err != nil {
+				n.snapshotChunkReadFailed(to, pr, snap, offset, chunk.err)
+				return
+			}
+			data = chunk.data
 		}
 		if len(w.inflight) > 0 && w.bytes+uint64(len(data)) > snapshotChunkWindowBytes {
+			if prefetch != nil && snap.Data == nil {
+				prefetch.pending = &snapshotChunkData{
+					to: to, index: snap.Index, term: snap.Term, gen: prefetch.gen,
+					offset: offset, data: data,
+				}
+			}
 			return
 		}
 		n.sendSolo(Message{
@@ -172,6 +210,20 @@ func (n *Node) fillSnapshotChunkWindow(to NodeID, snap *Snapshot, limit int) {
 		pr.snapshotSentAt = n.now()
 		n.metrics.snapshotChunksOut.Add(1)
 	}
+}
+
+// snapshotChunkReadFailed records a chunk read failure in progress status. The
+// transfer stays in snapshot mode so a retry or a newer image can proceed. |
+// snapshotChunkReadFailed 把分块读取失败记录到进度状态。传输保持快照模式，便于重试
+// 或改用更新镜像。
+func (n *Node) snapshotChunkReadFailed(to NodeID, pr *progress, snap *Snapshot, offset uint64, err error) {
+	pr.snapshotInFlight = false
+	pr.snapshotErr = err
+	pr.snapshotErrIndex = snap.Index
+	n.logf("error", "raft cannot read snapshot chunk | raft 无法读取快照分块",
+		ydlog.Uint64("node", uint64(n.id)), ydlog.Uint64("peer", uint64(to)),
+		ydlog.Uint64("snapshot", snap.Index), ydlog.Uint64("offset", offset),
+		ydlog.Err(err))
 }
 
 // sendSnapshotChunk continues a chunk transfer, filling the window from the
@@ -194,13 +246,15 @@ func (n *Node) retrySnapshotChunks(to NodeID, snap *Snapshot, limit int) {
 		return
 	}
 	n.resetSnapshotChunkWindow(to, pr, limit)
+	n.restartSnapshotChunkPrefetch(to, snap, uint64(n.snapshotSize(snap)), limit, pr.snapshotOffset)
 	n.fillSnapshotChunkWindow(to, snap, limit)
 }
 
-// dropSnapshotChunkWindow forgets one peer's send window when its transfer
-// ends or is superseded. | dropSnapshotChunkWindow 在传输结束或被取代时忘记一个
-// 对端的发送窗口。
+// dropSnapshotChunkWindow forgets one peer's send window and stops its reader
+// when its transfer ends or is superseded. | dropSnapshotChunkWindow 在传输结束或
+// 被取代时忘记一个对端的发送窗口并停止其读取协程。
 func (n *Node) dropSnapshotChunkWindow(to NodeID) {
+	n.stopSnapshotChunkPrefetch(to)
 	if n.snapshotChunkPlan.windows == nil {
 		return
 	}
@@ -287,6 +341,10 @@ func (n *Node) handleSnapshotChunkResp(m *Message) {
 			w.window = 1
 			w.probe = false
 		}
+		// The receiver discarded its reassembly, so the reader must rewind too.
+		// | 接收方丢弃了重组状态，读取协程也必须回退。
+		n.restartSnapshotChunkPrefetch(m.From, snap, pr.snapshotSize,
+			n.snapshotChunkLimitFor(snap), m.Index)
 	}
 	if !known {
 		return
@@ -320,10 +378,14 @@ func (n *Node) handleSnapshotChunkResp(m *Message) {
 	}
 	if pr.snapshotOffset >= pr.snapshotSize {
 		// The final chunk is received. Wait for MsgSnapResp; heartbeat retries
-		// send the liveness probe if the response was lost. | 最后一块已收到。等待
-		// MsgSnapResp；若响应丢失，心跳重试会发送存活探测。
+		// send the liveness probe if the response was lost. No further read is
+		// needed, so release the reader now. A later lost-state report recreates
+		// it from the reported offset. | 最后一块已收到。等待 MsgSnapResp；若响应丢失，
+		// 心跳重试会发送存活探测。不再需要读取，因此立即释放读取协程；之后的丢失状态报告
+		// 会按报告偏移重建它。
 		pr.snapshotSentAt = n.now()
 		pr.snapshotInFlight = false
+		n.stopSnapshotChunkPrefetch(m.From)
 		return
 	}
 	if w != nil {
@@ -334,6 +396,8 @@ func (n *Node) handleSnapshotChunkResp(m *Message) {
 			w.next = pr.snapshotOffset
 			w.window = 1
 			w.probe = false
+			n.restartSnapshotChunkPrefetch(m.From, snap, pr.snapshotSize,
+				n.snapshotChunkLimitFor(snap), pr.snapshotOffset)
 		}
 		n.fillSnapshotChunkWindow(m.From, snap, n.snapshotChunkLimitFor(snap))
 		return
@@ -397,6 +461,7 @@ func (n *Node) sendSnapshot(to NodeID) {
 				pr.pendingSnapshot = 0
 				pr.snapshotSentAt = n.now()
 				pr.resetSnapshotChunks()
+				n.dropSnapshotChunkWindow(to)
 				return
 			}
 			pr.next = pr.match + 1
@@ -420,6 +485,7 @@ func (n *Node) sendSnapshot(to NodeID) {
 			pr.pendingSnapshot = 0
 			pr.snapshotSentAt = n.now()
 			pr.resetSnapshotChunks()
+			n.dropSnapshotChunkWindow(to)
 			return
 		}
 	}

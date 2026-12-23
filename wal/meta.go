@@ -3,7 +3,6 @@ package wal
 import (
 	"bytes"
 	"encoding/binary"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -340,17 +339,12 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 	anyMAC := false
 	var buf [metaFileSize + 1]byte
 	for i, mf := range s.files {
-		f, err := openMetadataRead(mf.path)
-		if err != nil {
-			if os.IsNotExist(err) {
+		n, readErr := readSmallFileUpTo(mf.path, buf[:])
+		if readErr != nil {
+			if os.IsNotExist(readErr) {
 				continue
 			}
-			return nil, errs.WrapDetail(err, ErrStorage, "open %s | 打开 %s 失败", mf.path, mf.path)
-		}
-		n, readErr := f.ReadAt(buf[:], 0)
-		_ = f.Close()
-		if readErr != nil && readErr != io.EOF {
-			return nil, errs.WrapDetail(readErr, ErrStorage, "read %s | 读取 %s 失败", mf.path, mf.path)
+			return nil, errs.WrapDetail(readErr, ErrStorage, "open %s | 打开 %s 失败", mf.path, mf.path)
 		}
 		data := buf[:n]
 		mf.exists = true

@@ -52,7 +52,8 @@ func (n *Node) run() {
 			return
 		default:
 		}
-		worked := n.drainControl()
+		worked := n.reapSnapshotChunkPrefetches()
+		worked = n.drainControl() || worked
 		worked = n.drainPriority() || worked
 		worked = n.drainMessages() || worked
 		worked = n.drainHardStateAcks() || worked
@@ -108,6 +109,8 @@ func (n *Node) run() {
 			}
 		case result := <-n.snapshotFileCh:
 			n.handleSnapshotFileCompletion(result)
+		case p := <-n.snapshotChunkReadyCh:
+			n.handleSnapshotChunkReady(p)
 		case ack := <-n.persistAckCh:
 			n.handlePersistAck(ack)
 		case ack := <-n.hardStateAckCh:
@@ -132,6 +135,11 @@ func (n *Node) run() {
 // replication messages. | fastDrainBatch 限制单次快速排空处理的工作量，保证在复制
 // 消息洪峰下 tick、选举、读请求与控制流量仍能及时处理。
 const fastDrainBatch = 64
+
+// snapshotChunkReadyDrainBatch bounds prefetch wakeups per fast-drain pass.
+// Each wake may hand several chunks to the send window. | snapshotChunkReadyDrainBatch
+// 限制单次快速排空的预取唤醒数。每个唤醒可能向发送窗口交付多个分块。
+const snapshotChunkReadyDrainBatch = 8
 
 // drainMessages processes queued peer messages without entering the blocking
 // select. | drainMessages 不进入阻塞 select 处理已排队的对端消息。
@@ -298,6 +306,23 @@ func (n *Node) drainLocalRequests() bool {
 		n.handleSnapshotFileCompletion(result)
 		worked = true
 	default:
+	}
+	// Drain a bounded burst of prefetch readiness. Each wake only moves already
+	// read chunks into the send window, so the event loop never performs the
+	// file read or AEAD work itself. One wake can release several chunks, so the
+	// burst is capped below fastDrainBatch to keep status and control latency
+	// tight; the next pass continues immediately when work remains. | 有界排空一批
+	// 预取就绪通知。每个通知只把已读分块移入发送窗口，事件循环本身从不执行文件读取或
+	// AEAD 运算。一个通知可能释放多个分块，因此上限低于 fastDrainBatch，以保持状态与
+	// 控制延迟；仍有工作时下一轮立即继续。
+	for i := 0; i < snapshotChunkReadyDrainBatch; i++ {
+		select {
+		case p := <-n.snapshotChunkReadyCh:
+			n.handleSnapshotChunkReady(p)
+			worked = true
+		default:
+			i = snapshotChunkReadyDrainBatch
+		}
 	}
 	select {
 	case reply := <-n.statusCh:

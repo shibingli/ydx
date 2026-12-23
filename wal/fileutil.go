@@ -19,13 +19,15 @@ func isTempFileName(name string) bool {
 		strings.Contains(name, tempSuffix+"-")
 }
 
-// readFileLimited reads a small metadata file after checking its size, so a
-// corrupt or malicious oversized file cannot force a multi-gigabyte allocation
-// before the format check. Open errors are returned unchanged for os.IsNotExist;
-// an oversized file reports ErrCorrupt. | readFileLimited 先检查大小再读取小型
-// 元数据文件，损坏或恶意超大文件无法在格式校验前触发数 GB 分配。打开错误原样返回
-// 以支持 os.IsNotExist；超大文件返回 ErrCorrupt。
-func readFileLimited(path string, max int64) ([]byte, error) {
+// readFileLimitedPortable reads a small metadata file after checking its size,
+// so a corrupt or malicious oversized file cannot force a multi-gigabyte
+// allocation before the format check. Open errors are returned unchanged for
+// os.IsNotExist; an oversized file reports ErrCorrupt. Platforms with a raw
+// positional-read helper use the same semantics with fewer allocations. |
+// readFileLimitedPortable 先检查大小再读取小型元数据文件，损坏或恶意超大文件无法
+// 在格式校验前触发数 GB 分配。打开错误原样返回以支持 os.IsNotExist；超大文件返回
+// ErrCorrupt。具备原生位置读辅助的平台以相同语义、更少分配实现。
+func readFileLimitedPortable(path string, max int64) ([]byte, error) {
 	f, err := openMetadataRead(path)
 	if err != nil {
 		return nil, err

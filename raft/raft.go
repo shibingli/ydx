@@ -63,19 +63,24 @@ type Node struct {
 	snapshotStageCh chan snapshotStageRequest
 	snapshotConfCh  chan *snapshotConfRequest
 	snapshotLoadCh  chan snapshotLoadRequest
-	snapshotCh      chan *snapshotRequest
-	campaignCh      chan *campaignRequest
-	transferCh      chan *transferRequest
-	statusCh        chan chan Status
-	fatalCh         chan error
-	stopCh          chan struct{}
-	doneCh          chan struct{}
-	closeDoneCh     chan struct{}
-	applyQueue      *applyQueue
-	applyProgressCh chan struct{}
-	applySnapshotCh chan *snapshotRequest
-	applyDoneCh     chan struct{}
-	snapshotDoneCh  chan struct{}
+	// snapshotChunkReadyCh wakes the event loop when a prefetch worker has a
+	// chunk ready to send. It carries no payload, only the transfer identity. |
+	// snapshotChunkReadyCh 在预取协程有可发送分块时唤醒事件循环；只携带传输身份，
+	// 不携带负载。
+	snapshotChunkReadyCh chan *snapshotChunkPrefetch
+	snapshotCh           chan *snapshotRequest
+	campaignCh           chan *campaignRequest
+	transferCh           chan *transferRequest
+	statusCh             chan chan Status
+	fatalCh              chan error
+	stopCh               chan struct{}
+	doneCh               chan struct{}
+	closeDoneCh          chan struct{}
+	applyQueue           *applyQueue
+	applyProgressCh      chan struct{}
+	applySnapshotCh      chan *snapshotRequest
+	applyDoneCh          chan struct{}
+	snapshotDoneCh       chan struct{}
 
 	appliedNotify     *appliedNotifier
 	remoteReads       *remoteReadStore
@@ -227,6 +232,11 @@ type Node struct {
 	// computation; tests use it to count ConfState encodings. | snapshotChunkOverhead
 	// 可选地覆盖每次传输的开销计算；测试用它统计 ConfState 编码次数。
 	snapshotChunkOverhead func(ConfState) int
+	// snapshotChunkLoad optionally overrides the chunk read used by the prefetch
+	// worker; tests use it to gate or slow a read. It must be set before the
+	// first chunked transfer starts. | snapshotChunkLoad 可选地覆盖预取协程使用的
+	// 分块读取；测试用它阻塞或放慢读取。必须在首次分块传输开始前设置。
+	snapshotChunkLoad func(*Snapshot, uint64, int) ([]byte, error)
 	// snapshotLoadPending tracks peers whose whole-image file load is in flight.
 	// | snapshotLoadPending 跟踪整镜像文件加载仍在进行的对端。
 	snapshotLoadPending map[NodeID]snapshotLoadKey
@@ -504,6 +514,7 @@ func New(cfg Config) (*Node, error) {
 		snapshotFileCh:         make(chan snapshotFileResult, 16),
 		snapshotStageCh:        make(chan snapshotStageRequest, 1),
 		snapshotLoadCh:         make(chan snapshotLoadRequest, 16),
+		snapshotChunkReadyCh:   make(chan *snapshotChunkPrefetch, 64),
 		snapshotConfCh:         make(chan *snapshotConfRequest, 16),
 		snapshotCh:             make(chan *snapshotRequest, 16),
 		campaignCh:             make(chan *campaignRequest, 16),

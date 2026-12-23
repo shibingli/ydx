@@ -192,21 +192,38 @@ type PeerIdentity struct {
 }
 
 // peerIdentity holds validated identity material and a bounded pairwise-key
-// cache. | peerIdentity 保存已校验的身份材料与有界成对密钥缓存。
+// cache. The mutex guards the local private key, the peer public keys, the
+// local epoch, the cache generation and the cache itself, so an online
+// RotateLocalIdentity or UpdatePeerIdentity is atomic with respect to every
+// Send, Handler and peerLoop that derives a key. Cached subkeys carry the
+// generation they were derived under, so a key derived concurrently with a
+// rotation can never be reused for a later frame. | peerIdentity 保存已校验的
+// 身份材料与有界成对密钥缓存。互斥锁保护本地私钥、对端公钥、本地 epoch、缓存代次与
+// 缓存本身，因此在线 RotateLocalIdentity 或 UpdatePeerIdentity 对每个派生密钥的
+// Send、Handler 与 peerLoop 都是原子的。缓存子密钥携带派生时的代次，因此与轮换并发
+// 派生出的密钥绝不会被后续帧复用。
 type peerIdentity struct {
 	local NodeID
-	epoch uint64
-	priv  *ecdh.PrivateKey
-	peers map[NodeID]*ecdh.PublicKey
-	mu    sync.Mutex
-	cache map[peerKey][]byte
+
+	mu        sync.RWMutex
+	epoch     uint64
+	priv      *ecdh.PrivateKey
+	peers     map[NodeID]*ecdh.PublicKey
+	peerEpoch map[NodeID]uint64
+	gen       uint64
+	cache     map[peerKey][]byte
 }
 
-// peerKey identifies one cached pairwise subkey. | peerKey 标识一个缓存的成对子密钥。
+// peerKey identifies one cached pairwise subkey. gen invalidates every entry
+// derived before a local or peer identity change without needing to zero a key
+// that a concurrent frame verification may still hold. | peerKey 标识一个缓存的
+// 成对子密钥。gen 使本地或对端身份变更前派生的所有条目失效，同时无需清零可能仍被
+// 并发帧校验持有的密钥。
 type peerKey struct {
 	peer  NodeID
 	group GroupID
 	epoch uint64
+	gen   uint64
 }
 
 // peerIdentityInfo is the HKDF info string for pairwise keys. | peerIdentityInfo
@@ -233,11 +250,12 @@ func newPeerIdentity(cfg *PeerIdentity) (*peerIdentity, error) {
 		return nil, errs.Wrap(err, ErrInvalidConfig)
 	}
 	p := &peerIdentity{
-		local: cfg.LocalID,
-		epoch: cfg.Epoch,
-		priv:  priv,
-		peers: make(map[NodeID]*ecdh.PublicKey, len(cfg.Peers)),
-		cache: make(map[peerKey][]byte, 8),
+		local:     cfg.LocalID,
+		epoch:     cfg.Epoch,
+		priv:      priv,
+		peers:     make(map[NodeID]*ecdh.PublicKey, len(cfg.Peers)),
+		peerEpoch: make(map[NodeID]uint64, len(cfg.Peers)),
+		cache:     make(map[peerKey][]byte, 8),
 	}
 	for id, raw := range cfg.Peers {
 		if id == 0 || id == cfg.LocalID {
@@ -251,30 +269,41 @@ func newPeerIdentity(cfg *PeerIdentity) (*peerIdentity, error) {
 			return nil, errs.Wrap(perr, ErrInvalidConfig)
 		}
 		p.peers[id] = pub
+		p.peerEpoch[id] = cfg.Epoch
 	}
 	return p, nil
 }
 
 // key returns the pairwise HMAC key for one peer, group and epoch. The same
-// secret is used in both directions because X25519 ECDH is symmetric. |
-// key 返回某个对端、组与 epoch 的成对 HMAC 密钥。X25519 ECDH 对称，因此两个方向
-// 使用同一秘密。
+// secret is used in both directions because X25519 ECDH is symmetric. The
+// frame-carried epoch is the HKDF salt, so an epoch-only rotation remains
+// backward compatible for frames already in flight: the receiver derives the
+// old salt from the same public key. | key 返回某个对端、组与 epoch 的成对 HMAC
+// 密钥。X25519 ECDH 对称，因此两个方向使用同一秘密。帧携带的 epoch 是 HKDF 盐，因此
+// 仅轮换 epoch 时在途帧仍然兼容：接收方用同一公钥派生旧盐对应的密钥。
 func (p *peerIdentity) key(peer NodeID, group GroupID, epoch uint64) ([]byte, error) {
 	if p == nil {
 		return nil, errs.Detail(ErrKeyNotFound, "peer identity is not configured")
 	}
-	pub, ok := p.peers[peer]
-	if !ok {
+	p.mu.RLock()
+	priv := p.priv
+	pub := p.peers[peer]
+	gen := p.gen
+	if priv == nil {
+		p.mu.RUnlock()
+		return nil, errs.Detail(ErrKeyNotFound, "peer identity is wiped | 对端身份已擦除")
+	}
+	if pub == nil {
+		p.mu.RUnlock()
 		return nil, errs.Detail(ErrKeyNotFound, "no identity public key for peer %d | 对端 %d 没有身份公钥", uint64(peer), uint64(peer))
 	}
-	ck := peerKey{peer: peer, group: group, epoch: epoch}
-	p.mu.Lock()
+	ck := peerKey{peer: peer, group: group, epoch: epoch, gen: gen}
 	if key, ok := p.cache[ck]; ok {
-		p.mu.Unlock()
+		p.mu.RUnlock()
 		return key, nil
 	}
-	p.mu.Unlock()
-	shared, err := p.priv.ECDH(pub)
+	p.mu.RUnlock()
+	shared, err := priv.ECDH(pub)
 	if err != nil {
 		return nil, errs.Wrap(err, ErrInvalidConfig)
 	}
@@ -287,12 +316,136 @@ func (p *peerIdentity) key(peer NodeID, group GroupID, epoch uint64) ([]byte, er
 		return nil, errs.Wrap(err, ErrInvalidConfig)
 	}
 	p.mu.Lock()
-	if len(p.cache) >= maxPeerKeyCache {
-		p.cache = make(map[peerKey][]byte, 8)
+	// Insert only if no rotation happened while the key was derived. Otherwise
+	// the stale key is dropped and its generation can never be queried again. |
+	// 仅在派生期间没有发生轮换时插入。否则丢弃过期密钥，其代次也永远不会再被查询。
+	if p.gen == gen && p.priv != nil {
+		if len(p.cache) >= maxPeerKeyCache {
+			p.cache = make(map[peerKey][]byte, 8)
+		}
+		p.cache[ck] = key
 	}
-	p.cache[ck] = key
 	p.mu.Unlock()
 	return key, nil
+}
+
+// currentEpoch returns the local key epoch sent in outbound version 3 headers.
+// The value is read under the identity lock so RotateLocalIdentity can run
+// concurrently with frame encoding. | currentEpoch 返回出站版本 3 帧头中发送的
+// 本地密钥 epoch。该值在身份锁下读取，因此 RotateLocalIdentity 可与帧编码并发。
+func (p *peerIdentity) currentEpoch() uint64 {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.epoch
+}
+
+// hasPeer reports whether a public key is configured for the peer. | hasPeer
+// 报告是否为该对端配置了公钥。
+func (p *peerIdentity) hasPeer(id NodeID) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.peers[id] != nil
+}
+
+// resetCacheLocked drops every cached pairwise key. Entries are not zeroed
+// here: a concurrent frame verification may still hold a slice returned by key,
+// and the generation guard already makes every old entry unreachable. The
+// transport wipes material at Close, when no reader remains. | resetCacheLocked
+// 丢弃所有缓存的成对密钥。这里不清零条目：并发的帧校验可能仍持有 key 返回的切片，
+// 而代次守卫已使所有旧条目不可达。传输在 Close、不再有读取者时才清零材料。
+func (p *peerIdentity) resetCacheLocked() {
+	p.cache = make(map[peerKey][]byte, 8)
+	p.gen++
+}
+
+// updatePeer atomically replaces one peer's public key and recorded epoch and
+// invalidates its cached pairwise keys. Inbound verification continues to use
+// the epoch carried by each authenticated frame, so an epoch-only rotation
+// keeps old frames verifiable while a changed key fails closed until it is
+// installed here. | updatePeer 原子替换某个对端的公钥与记录的 epoch，并使该对端
+// 缓存的成对密钥失效。入站校验继续使用每个已认证帧携带的 epoch，因此仅轮换 epoch
+// 时旧帧仍可验证；公钥变更后，在安装新公钥前一律失败关闭。
+func (p *peerIdentity) updatePeer(id NodeID, raw []byte, epoch uint64) error {
+	if p == nil {
+		return errs.Detail(ErrInvalidConfig, "PeerIdentity is not configured | 未配置 PeerIdentity")
+	}
+	if id == 0 || id == p.local {
+		return errs.Detail(ErrInvalidConfig, "peer %d is not a valid remote identity | 对端 %d 不是合法的远端身份", uint64(id), uint64(id))
+	}
+	if len(raw) != 32 {
+		return errs.Detail(ErrInvalidConfig, "public key for peer %d must be 32 bytes, got %d", uint64(id), len(raw))
+	}
+	pub, err := ecdh.X25519().NewPublicKey(raw)
+	if err != nil {
+		return errs.Wrap(err, ErrInvalidConfig)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.priv == nil || p.peers == nil {
+		return errs.Detail(ErrStopped, "peer identity is wiped | 对端身份已擦除")
+	}
+	p.peers[id] = pub
+	p.peerEpoch[id] = epoch
+	p.resetCacheLocked()
+	return nil
+}
+
+// rotateLocal atomically replaces the local private key and epoch. Outbound
+// frames use the new epoch from the next encoded frame, while in-flight inbound
+// frames are still verified with their own header epoch and the sender's
+// current public key. | rotateLocal 原子替换本地私钥与 epoch。出站帧从下一个编码
+// 帧起使用新 epoch；在途入站帧仍按自身帧头 epoch 与发送方当前公钥校验。
+func (p *peerIdentity) rotateLocal(raw []byte, epoch uint64) error {
+	if p == nil {
+		return errs.Detail(ErrInvalidConfig, "PeerIdentity is not configured | 未配置 PeerIdentity")
+	}
+	if len(raw) != 32 {
+		return errs.Detail(ErrInvalidConfig, "private key must be 32 bytes, got %d", len(raw))
+	}
+	priv, err := ecdh.X25519().NewPrivateKey(raw)
+	if err != nil {
+		return errs.Wrap(err, ErrInvalidConfig)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.priv == nil || p.peers == nil {
+		return errs.Detail(ErrStopped, "peer identity is wiped | 对端身份已擦除")
+	}
+	p.priv = priv
+	p.epoch = epoch
+	p.resetCacheLocked()
+	return nil
+}
+
+// revokePeer removes a peer's public key. Inbound frames claiming that sender
+// then fail with ErrKeyNotFound, and no outbound frame may be issued for that
+// destination. | revokePeer 删除对端公钥。此后声称该发送方的入站帧以
+// ErrKeyNotFound 失败，也不再允许签发以该对端为目的方的帧。
+func (p *peerIdentity) revokePeer(id NodeID) error {
+	if p == nil {
+		return errs.Detail(ErrInvalidConfig, "PeerIdentity is not configured | 未配置 PeerIdentity")
+	}
+	if id == 0 || id == p.local {
+		return errs.Detail(ErrInvalidConfig, "peer %d is not a valid remote identity | 对端 %d 不是合法的远端身份", uint64(id), uint64(id))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.priv == nil || p.peers == nil {
+		return errs.Detail(ErrStopped, "peer identity is wiped | 对端身份已擦除")
+	}
+	if _, ok := p.peers[id]; !ok {
+		return errs.Detail(ErrKeyNotFound, "no identity public key for peer %d | 对端 %d 没有身份公钥", uint64(id), uint64(id))
+	}
+	delete(p.peers, id)
+	delete(p.peerEpoch, id)
+	p.resetCacheLocked()
+	return nil
 }
 
 // wipe zeroes the private key and cached pairwise keys. | wipe 清零私钥与缓存的
@@ -306,9 +459,11 @@ func (p *peerIdentity) wipe() {
 		zero(key)
 	}
 	p.cache = nil
-	p.mu.Unlock()
 	p.priv = nil
 	p.peers = nil
+	p.peerEpoch = nil
+	p.gen++
+	p.mu.Unlock()
 }
 
 // newFrameKeyring copies one shared secret and optionally enables HKDF
@@ -499,6 +654,63 @@ func (k *frameKeyring) checkGroup(group GroupID) error {
 	}
 	return errs.Detail(ErrKeyNotFound,
 		"no frame key for group %d | 组 %d 没有帧密钥", group, group)
+}
+
+// checkPeer reports whether an outbound batch for dest can be signed before it
+// is queued. With peer identity a destination without a configured public key
+// fails closed with ErrKeyNotFound instead of being dropped later by the
+// encoder. | checkPeer 在入队前报告发往 dest 的批次能否签名。启用对等身份时，
+// 未配置公钥的目的方以 ErrKeyNotFound 直接失败，而不是稍后由编码器静默丢弃。
+func (k *frameKeyring) checkPeer(dest NodeID) error {
+	if k == nil || !k.peerBound() {
+		return nil
+	}
+	if !k.identity.hasPeer(dest) {
+		return errs.Detail(ErrKeyNotFound,
+			"no identity public key for peer %d | 对端 %d 没有身份公钥", uint64(dest), uint64(dest))
+	}
+	return nil
+}
+
+// updatePeer replaces one peer's public key and recorded epoch. The caller must
+// hold the transport key lock. | updatePeer 替换某个对端的公钥与记录的 epoch。
+// 调用方必须持有传输密钥锁。
+func (k *frameKeyring) updatePeer(id NodeID, publicKey []byte, epoch uint64) error {
+	if k == nil || k.identity == nil {
+		return errs.Detail(ErrInvalidConfig,
+			"transport is not configured with PeerIdentity | 传输未配置 PeerIdentity")
+	}
+	if k.wiped {
+		return errs.Detail(ErrStopped, "frame keyring is wiped | 帧密钥环已擦除")
+	}
+	return k.identity.updatePeer(id, publicKey, epoch)
+}
+
+// rotateLocal replaces the local private key and epoch. The caller must hold
+// the transport key lock. | rotateLocal 替换本地私钥与 epoch。调用方必须持有
+// 传输密钥锁。
+func (k *frameKeyring) rotateLocal(privateKey []byte, epoch uint64) error {
+	if k == nil || k.identity == nil {
+		return errs.Detail(ErrInvalidConfig,
+			"transport is not configured with PeerIdentity | 传输未配置 PeerIdentity")
+	}
+	if k.wiped {
+		return errs.Detail(ErrStopped, "frame keyring is wiped | 帧密钥环已擦除")
+	}
+	return k.identity.rotateLocal(privateKey, epoch)
+}
+
+// revokePeer removes one peer's public key. The caller must hold the transport
+// key lock. | revokePeer 删除某个对端的公钥。调用方必须持有传输密钥锁。
+func (k *frameKeyring) revokePeer(id NodeID) error {
+	if k == nil || k.identity == nil {
+		return errs.Detail(ErrInvalidConfig,
+			"transport is not configured with PeerIdentity | 传输未配置 PeerIdentity")
+	}
+	if k.wiped {
+		return errs.Detail(ErrStopped, "frame keyring is wiped | 帧密钥环已擦除")
+	}
+	return k.identity.revokePeer(id)
 }
 
 // derive returns the cached HKDF-SHA256 subkey for one group. |

@@ -102,6 +102,24 @@ SyncAlways）的三副本 acked 记录校验均为 `missing=0`。加密与跨主
 > `.mac` 校验通过后同样走快路径；未认证时仍回退目录扫描。安全修复与跨主机 p99 汇总见
 > [`audit-2026-12-23-wal-raft.md`](audit-2026-12-23-wal-raft.md)。
 
+## 2026-12-23d 后台 sealer 与读/启动路径优化
+
+- **后台封段（默认开启）**：轮转在 `commitMu` 下只保留 flush、同步策略、META 与
+  创建新段；`.idx`、`.att` 与 sealed MANIFEST 记录由有界单协程 sealer 完成
+  （默认 4 个 pending/256 MiB，满时回落同步）。64 MiB 段轮转写阻塞
+  **14.10→8.25 ms（−41%）**；`Sync`/`Close`/`Truncate`/备份/`SetActiveKey` 仍
+  等待在途封段，未同步封段不写 `.att`。选项：`WithBackgroundSeal(false)` 恢复
+  旧行为、`WithSealQueueLimit` 调整队列。
+- **预分配**：新增 `WithPreallocate`（默认关闭）。Linux A/B 吞吐无明确收益
+  （噪声内），已分配空间 +24%，因此不默认开启；`FastPathCustom.Preallocate`
+  上限调整为 64 MiB。
+- **Open/QueryKey 低指标修复**：单缓冲 `getdents` 目录扫描、锚点只读槽头与缺口
+  正文（不读满 32 KiB）、TAIL 关闭时跳过 open、MANIFEST 摘要免深拷贝、原生小文件
+  读、QueryKey 去掉嵌套读租约与每查询 64 KiB 栈窗口。c02 NVMe：
+  `Open1000` **31.9→22.4 µs、193→130 allocs（−30%/−33%）**；
+  `QueryKeyActive` **829→462–467 ns（−44%）**，封段 473–482 ns；ReadRandom
+  486–491 ns 无回退。
+
 ## 2026-12-23c FormatVersion 10 与并行压缩
 
 磁盘格式提升到 **FormatVersion 10**，读窗口 `[7,10]`，备份数据版本

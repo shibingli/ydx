@@ -238,8 +238,7 @@ func (w *WAL) computeMigrationDigest() string {
 	put16(w.currentBackupDataVersion())
 	_, _ = h.Write(w.walID[:])
 	if w.manifest != nil {
-		data := w.manifest.snapshot()
-		digest, _ := digestManifestData(data)
+		digest, _ := w.manifest.digestManifestView()
 		_, _ = h.Write(digest[:])
 		put16(w.manifest.dataVersion())
 		putBool(w.manifest.hasDataVersionEvidence())

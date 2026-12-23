@@ -464,6 +464,74 @@ func (t *streamTransport) RemovePeer(id NodeID) {
 	t.mu.Unlock()
 }
 
+// UpdatePeerIdentity atomically replaces one peer's X25519 public key and
+// recorded key epoch without stopping the transport. The peer's cached
+// pairwise keys are invalidated. Inbound frames are verified with the current
+// public key and the epoch carried in each authenticated frame header, so
+// frames from an epoch-only rotation remain verifiable; a frame that no longer
+// authenticates under the installed key fails closed. It returns ErrStopped
+// after Close, and ErrInvalidConfig when the transport was built without
+// PeerIdentity or the key is not a 32-byte X25519 public key. |
+// UpdatePeerIdentity 在不停传输的情况下原子替换某个对端的 X25519 公钥与记录的
+// 密钥 epoch，并使该对端缓存的成对密钥失效。入站帧用当前公钥与每个已认证帧头携带的
+// epoch 校验，因此仅轮换 epoch 时在途帧仍可验证；在已安装公钥下无法再认证的帧直接
+// 失败。Close 后返回 ErrStopped；传输构建时未配置 PeerIdentity 或公钥不是 32 字节
+// X25519 公钥时返回 ErrInvalidConfig。
+func (t *streamTransport) UpdatePeerIdentity(id NodeID, publicKey []byte, epoch uint64) error {
+	return t.mutateIdentity(func(keys *frameKeyring) error {
+		return keys.updatePeer(id, publicKey, epoch)
+	})
+}
+
+// RotateLocalIdentity atomically replaces the local X25519 private key and key
+// epoch. Frames encoded after the call carry the new epoch; frames already in
+// flight are still verified by their own header epoch. Rotating only the epoch
+// with the same private key is transparent to peers; changing the key requires
+// every peer to call UpdatePeerIdentity with the new public key, otherwise
+// their verification fails closed. It returns ErrStopped after Close and
+// ErrInvalidConfig without PeerIdentity or with a non-32-byte private key. |
+// RotateLocalIdentity 原子替换本地 X25519 私钥与密钥 epoch。调用后编码的帧携带新
+// epoch；已在途帧仍按自身帧头 epoch 校验。使用同一私钥仅轮换 epoch 对对端透明；更换
+// 密钥则要求每个对端用新公钥调用 UpdatePeerIdentity，否则其校验直接失败。Close 后
+// 返回 ErrStopped；未配置 PeerIdentity 或私钥不是 32 字节时返回 ErrInvalidConfig。
+func (t *streamTransport) RotateLocalIdentity(privateKey []byte, epoch uint64) error {
+	return t.mutateIdentity(func(keys *frameKeyring) error {
+		return keys.rotateLocal(privateKey, epoch)
+	})
+}
+
+// RevokePeer removes one peer's public key. Inbound frames claiming
+// that sender fail with ErrKeyNotFound and Send refuses to queue frames for
+// that destination until a new key is installed with UpdatePeerIdentity. It
+// returns ErrStopped after Close, ErrInvalidConfig without PeerIdentity, and
+// ErrKeyNotFound when the peer has no configured key. |
+// RevokePeer 删除某个对端的公钥。声称该发送方的入站帧以 ErrKeyNotFound
+// 失败，Send 在通过 UpdatePeerIdentity 安装新公钥前拒绝为该目的方入队。Close 后
+// 返回 ErrStopped；未配置 PeerIdentity 返回 ErrInvalidConfig；该对端没有已配置公钥
+// 时返回 ErrKeyNotFound。
+func (t *streamTransport) RevokePeer(id NodeID) error {
+	return t.mutateIdentity(func(keys *frameKeyring) error {
+		return keys.revokePeer(id)
+	})
+}
+
+// mutateIdentity serializes an identity change against Close's wipe and Send's
+// key checks. The stopped check is repeated under the lock so a caller racing
+// Close never mutates a wiped keyring. | mutateIdentity 将身份变更与 Close 的
+// 擦除以及 Send 的密钥检查串行化。持锁后重复检查 stopped，使与 Close 竞争时绝不会
+// 修改已擦除的密钥环。
+func (t *streamTransport) mutateIdentity(mutate func(*frameKeyring) error) error {
+	if t.stopped.Load() {
+		return ErrStopped
+	}
+	t.keysMu.Lock()
+	defer t.keysMu.Unlock()
+	if t.stopped.Load() || t.keys == nil || t.keys.wiped {
+		return ErrStopped
+	}
+	return mutate(t.keys)
+}
+
 // PeerAddress implements PeerDirectory. | PeerAddress 实现 PeerDirectory。
 func (t *streamTransport) PeerAddress(id NodeID) (string, bool) {
 	t.mu.RLock()
@@ -519,6 +587,14 @@ func (t *streamTransport) Send(_ context.Context, msgs []Message) error {
 // one authenticated group. | enqueuePeerBatch 将一个目的批次放入控制与数据通道。
 // 启用按组密钥时，混合多个组的批次会被拆分，使每个帧只携带一个被认证的组。
 func (t *streamTransport) enqueuePeerBatch(p *streamPeer, id NodeID, batch []Message) error {
+	// A revoked or unknown peer identity fails before queueing, so Send reports
+	// the misconfiguration instead of dropping frames later in peerLoop. |
+	// 已撤销或未知的对端身份在入队前失败，使 Send 直接报告配置问题，而不是稍后在
+	// peerLoop 中丢弃帧。
+	if err := t.keys.checkPeer(id); err != nil {
+		t.drops.Add(uint64(len(batch)))
+		return err
+	}
 	var firstErr error
 	for _, part := range splitMessagesByGroup(batch, t.keys.groupBound()) {
 		if len(part) == 0 {
@@ -1186,9 +1262,17 @@ type TCPTransportOptions struct {
 	// 必填。
 	ListenAddr string
 	// TLSConfig enables TLS when non-nil. The same config is used for listening
-	// and dialing; set Certificates for the server and RootCAs for clients.
-	// | TLSConfig 非空时启用 TLS。监听与拨号共用该配置；服务端设置 Certificates，
-	// 客户端设置 RootCAs。
+	// and dialing; set Certificates for the local certificate and RootCAs to
+	// verify peers. Mutual TLS uses one config per node with Certificates (this
+	// node's certificate), RootCAs (the CA that signed peers) and ClientCAs plus
+	// ClientAuth (for example RequireAndVerifyClientCert) to require a verified
+	// client certificate on inbound connections. ServerName may be set for
+	// dialing; when empty the dial host is used. | TLSConfig 非空时启用 TLS。
+	// 监听与拨号共用该配置；设置 Certificates 提供本地证书，设置 RootCAs 校验对端。
+	// 双向 TLS 要求每个节点一份配置：Certificates（本节点证书）、RootCAs（签发对端
+	// 证书的 CA），以及 ClientCAs 与 ClientAuth（例如 RequireAndVerifyClientCert）
+	// 以要求入站连接提供经过校验的客户端证书。拨号可设置 ServerName；为空时使用拨号
+	// 主机名。
 	TLSConfig *tls.Config
 	// SharedSecret enables frame-level HMAC authentication. It is required unless
 	// AllowInsecure is set. | SharedSecret 启用帧级 HMAC 认证。除非设置
@@ -1303,6 +1387,29 @@ func NewTCPTransport(opts TCPTransportOptions) (*TCPTransport, error) {
 		return nil, err
 	}
 	return &TCPTransport{streamTransport: st}, nil
+}
+
+// UpdatePeerIdentity atomically replaces one peer's X25519 public key and
+// recorded epoch for this TCP transport; see streamTransport.UpdatePeerIdentity.
+// | UpdatePeerIdentity 原子替换该 TCP 传输中某个对端的 X25519 公钥与记录的
+// epoch；见 streamTransport.UpdatePeerIdentity。
+func (t *TCPTransport) UpdatePeerIdentity(id NodeID, publicKey []byte, epoch uint64) error {
+	return t.streamTransport.UpdatePeerIdentity(id, publicKey, epoch)
+}
+
+// RotateLocalIdentity atomically replaces the local X25519 private key and
+// epoch for this TCP transport; see streamTransport.RotateLocalIdentity. |
+// RotateLocalIdentity 原子替换该 TCP 传输的本地 X25519 私钥与 epoch；见
+// streamTransport.RotateLocalIdentity。
+func (t *TCPTransport) RotateLocalIdentity(privateKey []byte, epoch uint64) error {
+	return t.streamTransport.RotateLocalIdentity(privateKey, epoch)
+}
+
+// RevokePeer removes one peer's public key from this TCP transport; see
+// streamTransport.RevokePeer. | RevokePeer 从该 TCP 传输删除某个
+// 对端的公钥；见 streamTransport.RevokePeer。
+func (t *TCPTransport) RevokePeer(id NodeID) error {
+	return t.streamTransport.RevokePeer(id)
 }
 
 // tcpBackend implements streamBackend over net.Conn. | tcpBackend 基于 net.Conn
