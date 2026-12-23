@@ -6,8 +6,8 @@ github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda
 github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=
 github.com/shibingli/ydx/json v0.3.1 h1:xV9PzpvliK1MNcCVkspbN+VLmExzutiC9ZHIbbjSozY=
 github.com/shibingli/ydx/json v0.3.1/go.mod h1:v1Js6cJeFqDxcnakT9cV5ibd88q7VVudqs+17WZcZ54=
-github.com/shibingli/ydx/rdma v0.1.13 h1:MPy9dXdq2JoQW485dXX6xdwcod36dzJ81FMYHZKEp0k=
-github.com/shibingli/ydx/rdma v0.1.13/go.mod h1:1b8N+I66VRQTAHtqOrCkxIH0SN3Zs1/gWW9r5FWU1I0=
+github.com/shibingli/ydx/rdma v0.1.15 h1:sE/7ljimuz5FchnyUpdxJ2wfVqx6cspNBJd29J83EwU=
+github.com/shibingli/ydx/rdma v0.1.15/go.mod h1:VX/4vf45siQJuUM89AxWDYmwd6D0031gl37U+tyxCIg=
 github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WLqz8By8=
 github.com/shibingli/ydx/sysinfo v0.1.8/go.mod h1:C7Kf+u1Gn82t6+x2CGUOw94qTcxdiruQb0viOdBKas4=
 github.com/smallnest/gordma v0.3.0 h1:9C0QrMK5noKzY58TaaHKcjTD1mVASlwuchDutWJK5PE=
