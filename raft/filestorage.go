@@ -339,6 +339,19 @@ func cleanupSnapshotTemps(dir string) {
 	}
 }
 
+// MigrationReport implements MigrationReporter. It reports the WAL migration
+// observed when this store was loaded; the second value is false before Load
+// and after Close. | MigrationReport 实现 MigrationReporter，返回该存储加载时
+// 观测到的 WAL 迁移；Load 之前与 Close 之后第二个值为 false。
+func (s *FileStorage) MigrationReport() (wal.MigrationReport, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.loaded || s.wlog == nil || s.wlog.log == nil {
+		return wal.MigrationReport{}, false
+	}
+	return s.wlog.log.MigrationReport(), true
+}
+
 // Load implements Storage. It must be called once before the first Persist; the
 // returned entries and snapshot are transferred to the caller and must not be
 // requested a second time. | Load 实现 Storage。必须在首次 Persist 前调用一次；

@@ -1,6 +1,22 @@
 package raft
 
-import "io"
+import (
+	"io"
+
+	"github.com/shibingli/ydx/wal"
+)
+
+// MigrationReporter is an optional Storage extension that exposes the WAL
+// migration report of a group. A NodeHost collects these reports so an operator
+// can verify that every replica reached the same format and backup data
+// versions before switching the cluster to a new release. The second return
+// value is false before the store is loaded or after it is closed. |
+// MigrationReporter 是 Storage 的可选扩展，暴露一个组的 WAL 迁移报告。NodeHost
+// 汇总这些报告，使运维在把集群切换到新版本前确认每个副本达到相同的格式与备份数据
+// 版本。第二个返回值在存储尚未加载或已关闭时为 false。
+type MigrationReporter interface {
+	MigrationReport() (wal.MigrationReport, bool)
+}
 
 // Recovery is the durable state loaded at startup. Entries must be contiguous
 // and immediately follow Snapshot. A Snapshot may be file-backed (Data nil,

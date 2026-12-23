@@ -13,6 +13,8 @@ import (
 
 	"github.com/shibingli/ydx/errs"
 	ydlog "github.com/shibingli/ydx/log"
+
+	"github.com/shibingli/ydx/wal"
 )
 
 // NodeHostConfig configures a multi-group NodeHost. | NodeHostConfig 配置多组
@@ -131,6 +133,7 @@ func (g GroupConfig) groupNodeConfig(hostID NodeID, storage Storage, fsm FSM, tr
 type Group struct {
 	node      *Node
 	transport *GroupTransport
+	reporter  MigrationReporter
 	ID        GroupID
 }
 
@@ -281,6 +284,9 @@ func (h *NodeHost) StartGroup(cfg GroupConfig) (*Group, error) {
 		return nil, err
 	}
 	g := &Group{ID: cfg.ID, node: node, transport: tr}
+	if reporter, ok := storage.(MigrationReporter); ok {
+		g.reporter = reporter
+	}
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -292,6 +298,29 @@ func (h *NodeHost) StartGroup(cfg GroupConfig) (*Group, error) {
 	h.groups[cfg.ID] = g
 	h.mu.Unlock()
 	return g, nil
+}
+
+// MigrationReports returns the migration report of every running group that
+// exposes one. Replicas are expected to call this after StartGroup and compare
+// the results with wal.CompareMigrationReportGroups before switching a cluster
+// to a new release; the reports carry versions and migration completion, not
+// WAL content that differs per replica. | MigrationReports 返回每个暴露迁移报告的
+// 运行中组的报告。副本应在 StartGroup 后调用并用
+// wal.CompareMigrationReportGroups 比较结果，再切换集群版本；报告只包含版本与迁移
+// 完成状态，不包含各副本不同的 WAL 内容。
+func (h *NodeHost) MigrationReports() map[GroupID]wal.MigrationReport {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make(map[GroupID]wal.MigrationReport, len(h.groups))
+	for id, g := range h.groups {
+		if g == nil || g.reporter == nil {
+			continue
+		}
+		if report, ok := g.reporter.MigrationReport(); ok {
+			out[id] = report
+		}
+	}
+	return out
 }
 
 // StopGroup stops one group and closes its storage. The group entry is kept
