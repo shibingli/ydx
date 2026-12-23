@@ -309,6 +309,8 @@ github.com/shibingli/ydx/raft v0.1.31 h1:va9vh2t3IpibQZLTt1xFLsFDguuepmTILIzd0OF
 github.com/shibingli/ydx/raft v0.1.31/go.mod h1:P27aEve0bukpup7cnEWGcfChZIywIunL529YsLcdbKg=
 github.com/shibingli/ydx/raft v0.1.32 h1:4XIT+qdFLYYsuA0oJzQwV5alpmHtpsB4qSMn6/qb920=
 github.com/shibingli/ydx/raft v0.1.32/go.mod h1:Eq2I7WUhKT8eMeAS2RJtR/t4adD8O+GV+GMwZJhTf/c=
+github.com/shibingli/ydx/raft v0.1.33 h1:rKsPkhdSpYaPuSs0v11pCP+u4nPOXjNMCb4ldbWcsCU=
+github.com/shibingli/ydx/raft v0.1.33/go.mod h1:Eq2I7WUhKT8eMeAS2RJtR/t4adD8O+GV+GMwZJhTf/c=
 github.com/shibingli/ydx/rdma v0.1.13 h1:MPy9dXdq2JoQW485dXX6xdwcod36dzJ81FMYHZKEp0k=
 github.com/shibingli/ydx/rdma v0.1.13/go.mod h1:1b8N+I66VRQTAHtqOrCkxIH0SN3Zs1/gWW9r5FWU1I0=
 github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WLqz8By8=
