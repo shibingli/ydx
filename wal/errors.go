@@ -110,4 +110,10 @@ var (
 	// LSN after an external truncation or an old-copy rollback. | 表示恢复出的 LSN
 	// 或提交序号低于持久高水位。外部截断或旧副本回滚后返回该错误，而不是复用 LSN。
 	ErrLSNRollback = errs.New("wal: LSN high-water rolled back | wal：LSN 高水位回退")
+
+	// ErrMigrationMismatch reports migration reports that disagree on the target
+	// format or backup data version, a report with an incomplete migration, or a
+	// group missing from one replica. | 表示迁移报告在目标格式或备份数据版本上
+	// 不一致、存在未完成迁移的报告，或某副本缺少一个组。
+	ErrMigrationMismatch = errs.New("wal: migration reports disagree | wal：迁移报告不一致")
 )

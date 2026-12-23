@@ -44,12 +44,17 @@ func NewRDMATransport(opts RDMATransportOptions) (*RDMATransport, error) {
 	if !RDMAAvailable() {
 		return nil, errs.Detail(ErrUnsupported, "libibverbs is not available | libibverbs 不可用")
 	}
+	frameAge, err := resolveFrameMaxAge(opts.FrameMaxAge,
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0)
+	if err != nil {
+		return nil, err
+	}
 	backend := &rdmaBackend{opts: opts}
 	keys, err := newFrameKeyringSecrets(opts.SharedSecret, opts.DerivePerGroupKeys, opts.GroupSecrets)
 	if err != nil {
 		return nil, err
 	}
-	st, err := newStreamTransport(backend, opts.ListenAddr, keys, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, opts.FrameMaxAge)
+	st, err := newStreamTransport(backend, opts.ListenAddr, keys, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, frameAge)
 	if err != nil {
 		return nil, err
 	}

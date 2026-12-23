@@ -111,6 +111,9 @@ func (n *Node) sendTimeoutNow() {
 		return
 	}
 	n.transferSent = true
+	n.transferLeaseBlocked = true
+	n.leaseUntil = time.Time{}
+	n.publishLease()
 	n.send(Message{Type: MsgTimeoutNow, To: n.leadTransferee, Term: n.term})
 }
 

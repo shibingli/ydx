@@ -24,11 +24,22 @@ type Node struct {
 
 	leaseUntil       time.Time
 	electionDeadline time.Time
-	storage          Storage
-	transport        Transport
-	fsm              FSM
-	closeErr         error
-	fatalErr         error
+	// transferLeaseBlocked suppresses new leader leases once a TimeoutNow was
+	// sent in this leadership term. The transferee may campaign without
+	// pre-vote even after the transfer is aborted, so the old leader must not
+	// publish a lease that could serve stale reads. | transferLeaseBlocked 在
+	// 本领导任期发送过 TimeoutNow 后抑制新的领导租约。即使转移被中止，目标仍可能
+	// 跳过预投票竞选，因此原领导者不得发布可能返回过期读的租约。
+	transferLeaseBlocked bool
+	// forceCampaign marks the next election as a leadership-transfer request so
+	// voters that still hold a leader lease accept it. | forceCampaign 标记下一次
+	// 选举来自领导权转移，使仍持有领导租约的投票者接受它。
+	forceCampaign bool
+	storage       Storage
+	transport     Transport
+	fsm           FSM
+	closeErr      error
+	fatalErr      error
 
 	logger  *ydlog.Logger
 	metrics *metrics

@@ -51,7 +51,7 @@ func TestManifestReadsLegacyLargeShard(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mdir, manifestShardName(0)), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m, exists, corrupt, err := openManifest(dir, true, 4096, 0.5, 0o600, false)
+	m, exists, corrupt, _, err := openManifest(dir, true, 4096, 0.5, 0o600, false, manifestAuth{})
 	if err != nil {
 		t.Fatalf("openManifest: %v", err)
 	}
@@ -85,14 +85,14 @@ func TestManifestRejectsShardGap(t *testing.T) {
 	}
 	writeShard(0, 1)
 	writeShard(2, 3)
-	if _, exists, corrupt, err := openManifest(dir, true, 4096, 0.5, 0o600, false); err != nil {
+	if _, exists, corrupt, _, err := openManifest(dir, true, 4096, 0.5, 0o600, false, manifestAuth{}); err != nil {
 		t.Fatalf("openManifest: %v", err)
 	} else if !exists || !corrupt {
 		t.Fatalf("exists=%v corrupt=%v, want exists=true corrupt=true", exists, corrupt)
 	}
 	// A contiguous set must still load. | 连续 shard 必须正常加载。
 	writeShard(1, 2)
-	if _, exists, corrupt, err := openManifest(dir, true, 4096, 0.5, 0o600, false); err != nil {
+	if _, exists, corrupt, _, err := openManifest(dir, true, 4096, 0.5, 0o600, false, manifestAuth{}); err != nil {
 		t.Fatalf("openManifest contiguous: %v", err)
 	} else if !exists || corrupt {
 		t.Fatalf("contiguous: exists=%v corrupt=%v, want exists=true corrupt=false", exists, corrupt)
@@ -116,7 +116,7 @@ func TestManifestEmptyRewriteRemovesStaleShards(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(mdir, manifestShardName(0)), rec[:], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	m, exists, corrupt, err := openManifest(dir, true, 4096, 0.5, 0o600, false)
+	m, exists, corrupt, _, err := openManifest(dir, true, 4096, 0.5, 0o600, false, manifestAuth{})
 	if err != nil || !exists || corrupt {
 		t.Fatalf("openManifest = exists:%v corrupt:%v err:%v", exists, corrupt, err)
 	}

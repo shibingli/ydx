@@ -398,7 +398,7 @@ func TestKeyHitsWindowIsBounded(t *testing.T) {
 		keyIndexComplete: true, offsets: offsets, denseLoaded: true,
 	}
 	w := &WAL{}
-	hits, ok := w.keyHitsWindow(seg, "k", 1, uint64(len(lsns)))
+	hits, ok := w.keyHitsWindow(seg, "k", 1, uint64(len(lsns)), nil)
 	if !ok {
 		t.Fatal("complete index reported incomplete")
 	}
@@ -408,7 +408,7 @@ func TestKeyHitsWindowIsBounded(t *testing.T) {
 	if hits[0].lsn != 1 || hits[0].offset != int64(segmentHeaderSize) {
 		t.Fatalf("first hit = %+v", hits[0])
 	}
-	second, ok := w.keyHitsWindow(seg, "k", hits[len(hits)-1].lsn+1, uint64(len(lsns)))
+	second, ok := w.keyHitsWindow(seg, "k", hits[len(hits)-1].lsn+1, uint64(len(lsns)), nil)
 	if !ok || len(second) != keyHitWindow {
 		t.Fatalf("second window = %d/%v, want %d", len(second), ok, keyHitWindow)
 	}
@@ -482,10 +482,10 @@ func TestKeyIndexEvictionMidQueryDoesNotDuplicate(t *testing.T) {
 	}
 }
 
-// TestSidecarV1WithoutDenseOffsetsStillLoads verifies new readers accept v1
-// sidecars that predate dense offsets and the data-synced flag. |
-// 验证新读取方仍接受没有稠密偏移与已同步标志的 v1 侧车。
-func TestSidecarV1WithoutDenseOffsetsStillLoads(t *testing.T) {
+// TestSidecarLegacyVersionRejected verifies the unified policy: a pre-unification
+// sidecar version is rejected instead of being decoded with the current layout. |
+// 验证统一策略：统一之前的侧车版本被拒绝，而不是按当前布局解码。
+func TestSidecarLegacyVersionRejected(t *testing.T) {
 	var id [16]byte
 	id[0] = 1
 	sc := &sidecar{
@@ -495,19 +495,13 @@ func TestSidecarV1WithoutDenseOffsetsStillLoads(t *testing.T) {
 		sparse:   []sparseEntry{{lsn: 5, offset: 64, timestamp: 1}},
 	}
 	data := encodeSidecar(sc)
-	// Rewrite the header version to 1 and recompute the trailer CRC. | 把头部
-	// 版本改为 1 并重算尾部 CRC。
-	binary.LittleEndian.PutUint16(data[idxOffVersion:], sidecarVersionV1)
+	// Version 3 was the pre-unification authenticated generation; the unified
+	// marker remains set, so only the version falls outside the window. |
+	// 版本 3 是统一之前的已认证代次；统一标记仍在，因此只有版本落在窗口之外。
+	binary.LittleEndian.PutUint16(data[idxOffVersion:], 3)
 	binary.LittleEndian.PutUint32(data[len(data)-sidecarTrailer:], checksum(data[:len(data)-sidecarTrailer]))
-	got, err := decodeSidecar(data)
-	if err != nil {
-		t.Fatalf("decode v1 sidecar: %v", err)
-	}
-	if len(got.offsets) != 0 || got.dataSynced {
-		t.Fatalf("v1 sidecar exposed v2 fields: offsets=%d synced=%v", len(got.offsets), got.dataSynced)
-	}
-	if got.keyIndex["b"][0] != 6 {
-		t.Fatalf("v1 key index lost: %+v", got.keyIndex)
+	if _, err := decodeSidecar(data); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("decode legacy sidecar err = %v, want ErrUnsupported", err)
 	}
 }
 

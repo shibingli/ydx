@@ -101,8 +101,8 @@ func TestMetadataMACExplicitKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != metaVersionMAC {
-		t.Fatalf("META version = %d, want %d", got, metaVersionMAC)
+	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != FormatVersion {
+		t.Fatalf("META version = %d, want %d", got, FormatVersion)
 	}
 
 	if _, err := Open(dir); !errors.Is(err, ErrAuth) {
@@ -168,8 +168,8 @@ func TestMetadataMACUpgradesLegacyMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, raw, off, _ := topMetaSlot(t, dir)
-	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != metaVersion {
-		t.Fatalf("legacy META version = %d, want %d", got, metaVersion)
+	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != FormatVersion {
+		t.Fatalf("legacy META version = %d, want %d", got, FormatVersion)
 	}
 	if _, err := Open(dir, WithMetadataKey(key)); !errors.Is(err, ErrAuth) {
 		t.Fatalf("legacy upgrade without opt-in err = %v, want ErrAuth", err)
@@ -186,8 +186,8 @@ func TestMetadataMACUpgradesLegacyMeta(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, raw, off, _ = topMetaSlot(t, dir)
-	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != metaVersionMAC {
-		t.Fatalf("upgraded META version = %d, want %d", got, metaVersionMAC)
+	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != FormatVersion {
+		t.Fatalf("upgraded META version = %d, want %d", got, FormatVersion)
 	}
 	if _, err := Open(dir); !errors.Is(err, ErrAuth) {
 		t.Fatalf("Open upgraded WAL without key err = %v, want ErrAuth", err)
@@ -226,8 +226,8 @@ func TestMetadataMACAnchor(t *testing.T) {
 		if gen == 0 {
 			t.Fatal("anchor missing")
 		}
-		if got := binary.LittleEndian.Uint16(raw[ancOffVersion:]); got != anchorVersionMAC {
-			t.Fatalf("anchor version = %d, want %d", got, anchorVersionMAC)
+		if got := binary.LittleEndian.Uint16(raw[ancOffVersion:]); got != FormatVersion {
+			t.Fatalf("anchor version = %d, want %d", got, FormatVersion)
 		}
 		_ = os.Remove(filepath.Join(dir, metaFileName))
 		_ = os.Remove(filepath.Join(dir, metaMirrorName))
@@ -286,8 +286,9 @@ func TestMetadataMACAnchor(t *testing.T) {
 		dir := newWAL(t)
 		for _, path := range []string{
 			filepath.Join(dir, metaFileName), filepath.Join(dir, metaMirrorName), anchorPath(dir),
+			filepath.Join(dir, manifestDirName),
 		} {
-			_ = os.Remove(path)
+			_ = os.RemoveAll(path)
 		}
 		if _, err := Open(dir, WithMetadataKey(key)); !errors.Is(err, ErrAuth) {
 			t.Fatalf("Open err = %v, want ErrAuth", err)
@@ -403,8 +404,8 @@ func TestMetadataMACBackupSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := binary.LittleEndian.Uint16(data[bsOffVersion:]); got != backupSnapshotVersionMAC {
-		t.Fatalf("BACKUP.snap version = %d, want %d", got, backupSnapshotVersionMAC)
+	if got := binary.LittleEndian.Uint16(data[bsOffVersion:]); got != FormatVersion {
+		t.Fatalf("BACKUP.snap version = %d, want %d", got, FormatVersion)
 	}
 	if _, err := DecodeBackupSet(data); !errors.Is(err, ErrAuth) {
 		t.Fatalf("DecodeBackupSet err = %v, want ErrAuth", err)
@@ -479,15 +480,6 @@ func TestMetadataMACFormatCompatibility(t *testing.T) {
 	if metaSlotSize != 128 || metaHeaderSize != 128 || metaFileSize != 256 {
 		t.Fatalf("META layout moved: slot=%d header=%d file=%d", metaSlotSize, metaHeaderSize, metaFileSize)
 	}
-	if metaVersionMAC == metaVersion || metaVersionMAC == metaVersionV1 {
-		t.Fatalf("authenticated META version %d overlaps a released version", metaVersionMAC)
-	}
-	if anchorVersionMAC <= anchorVersion {
-		t.Fatalf("authenticated anchor version %d is not newer than %d", anchorVersionMAC, anchorVersion)
-	}
-	if backupSnapshotVersionMAC <= backupSnapshotVersion {
-		t.Fatalf("authenticated snapshot version %d is not newer than %d", backupSnapshotVersionMAC, backupSnapshotVersion)
-	}
 	if metaFlagDurableHWM&0x1F != 0 {
 		t.Fatalf("durable-high-water flag 0x%04x overlaps the historical known mask 0x001f", metaFlagDurableHWM)
 	}
@@ -512,8 +504,8 @@ func TestMetadataMACFormatCompatibility(t *testing.T) {
 		t.Fatalf("META file is %d bytes, want %d", len(raw), metaFileSize)
 	}
 	_, _, off, _ := topMetaSlot(t, dir)
-	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != metaVersionMAC {
-		t.Fatalf("META version = %d, want %d", got, metaVersionMAC)
+	if got := binary.LittleEndian.Uint16(raw[off+metaOffVersion:]); got != FormatVersion {
+		t.Fatalf("META version = %d, want %d", got, FormatVersion)
 	}
 	if flags := binary.LittleEndian.Uint16(raw[off+metaOffFlags:]); flags&metaFlagDurableHWM == 0 {
 		t.Fatalf("META flags 0x%04x do not record durable high water", flags)
@@ -535,8 +527,8 @@ func TestMetadataMACLegacyBackupReadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := binary.LittleEndian.Uint16(data[bsOffVersion:]); got != backupSnapshotVersion {
-		t.Fatalf("legacy snapshot version = %d, want %d", got, backupSnapshotVersion)
+	if got := binary.LittleEndian.Uint16(data[bsOffVersion:]); got != FormatVersion {
+		t.Fatalf("legacy snapshot version = %d, want %d", got, FormatVersion)
 	}
 	if _, err := DecodeBackupSet(data); err != nil {
 		t.Fatalf("DecodeBackupSet legacy: %v", err)

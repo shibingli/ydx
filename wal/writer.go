@@ -1,9 +1,12 @@
 package wal
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
@@ -869,6 +872,22 @@ func (w *WAL) setActiveKey(id uint32) error {
 			return err
 		}
 	}
+	// Re-sign the MANIFEST tag stream under the new active key before the old
+	// key can be retired. | 在旧密钥退役前，用新活动密钥重签 MANIFEST 标签流。
+	if err := w.manifest.resignMAC(w.metaMAC, w.activeKeyID); err != nil {
+		w.setPoison(err)
+		return err
+	}
+	// Sidecars are authenticated with a key derived from the active encryption
+	// key. Leaving them under the previous key would make it impossible to open
+	// the directory after retiring that key: recovery can only trust a verified
+	// sidecar, and a rejected one forces a rescan that needs the old data key. |
+	// 侧车由活动加密密钥派生的元数据密钥认证。把它们留在旧密钥下会使退役旧密钥后无法
+	// 打开目录：恢复只能信任已校验侧车，侧车被拒会强制重扫，而重扫需要旧数据密钥。
+	if err := w.resignSidecars(); err != nil {
+		w.setPoison(err)
+		return err
+	}
 	if w.hwmEnabled && w.hwm != nil {
 		first := w.firstLSNAtomic.Load()
 		if first == 0 {
@@ -884,6 +903,74 @@ func (w *WAL) setActiveKey(id uint32) error {
 		if err != nil {
 			w.setPoison(err)
 			return err
+		}
+	}
+	return nil
+}
+
+// resignSidecars rewrites every authenticated sidecar under the current active
+// key. Rotation is rare and sidecars are small compared with their segments, so
+// the operation reads and rewrites each .idx atomically; a crash leaves either
+// the old or the new tag, both verifiable while the old key remains in the ring.
+// | resignSidecars 用当前活动密钥重写全部已认证侧车。轮换很少见，且侧车相对分段
+// 很小，因此逐文件原子读写；崩溃后留下旧或新标签，只要旧密钥仍在环中即可校验。
+func (w *WAL) resignSidecars() error {
+	if w.metaMAC == nil || !w.metaMAC.enabled || w.metaMAC.explicit != nil {
+		// Explicit metadata keys do not rotate with the encryption ring. |
+		// 显式元数据密钥不随加密密钥环轮换。
+		return nil
+	}
+	entries, err := os.ReadDir(w.dir)
+	if err != nil {
+		return errs.WrapDetail(err, ErrStorage, "read directory for sidecar rotation | 读取目录以轮换侧车失败")
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if _, ok := parseSequence(e.Name(), indexSuffix); !ok {
+			continue
+		}
+		path := filepath.Join(w.dir, e.Name())
+		data, err := readFileLimited(path, maxSidecarBytes)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		if len(data) < int(sidecarHeaderSize)+sidecarTrailer+sidecarMACSize ||
+			string(data[:8]) != sidecarMagic ||
+			binary.LittleEndian.Uint16(data[8:10]) != FormatVersion ||
+			binary.LittleEndian.Uint16(data[10:12])&sidecarFlagMAC == 0 {
+			// Unauthenticated or foreign sidecars are not part of this rotation;
+			// Open rejects them by policy rather than silently re-signing. |
+			// 未认证或外来的侧车不属于本次轮换；Open 按策略拒绝，而不是静默重签。
+			continue
+		}
+		body := data[:len(data)-sidecarMACSize]
+		if !w.metaMAC.verify(metadataMACDomainSidecar, body, data[len(data)-sidecarMACSize:]) {
+			// Never bless bytes that no configured key authenticates: an attacker
+			// could plant a CRC-valid forged sidecar and have rotation sign it. |
+			// 绝不为没有任何已配置密钥能认证的字节签名：否则攻击者可放入 CRC 合法
+			// 的伪造侧车，让轮换为其背书。
+			continue
+		}
+		tag, err := w.metaMAC.sign(metadataMACDomainSidecar, body, w.activeKeyID)
+		if err != nil {
+			return err
+		}
+		if len(tag) < sidecarMACSize {
+			continue
+		}
+		if bytes.Equal(data[len(data)-sidecarMACSize:], tag[:sidecarMACSize]) {
+			continue
+		}
+		next := make([]byte, len(body)+sidecarMACSize)
+		copy(next, body)
+		copy(next[len(body):], tag[:sidecarMACSize])
+		if err := writeFileAtomic(path, next, w.opts.fileMode); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "rewrite sidecar %s | 重写侧车 %s 失败", e.Name(), e.Name())
 		}
 	}
 	return nil

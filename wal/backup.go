@@ -576,17 +576,20 @@ func safeVerify(ctx context.Context, v BackupVerifier, meta SegmentMeta) (err er
 
 // Backup marker constants. | 备份标记常量。
 const (
-	backupMagic      = "YDXBAK01"
-	backupVersion    = uint16(1)
-	backupVersionMAC = uint16(2)
-	backupHeaderSize = uint32(80)
-	// backupHeaderSizeMAC adds a 24-byte HMAC to the v1 marker. The tag occupies
-	// the old CRC slot and a fresh CRC follows it; both authenticators cover the
-	// same fixed fields. | backupHeaderSizeMAC 在 v1 标记上增加 24 字节 HMAC。
-	// 标签占据旧 CRC 位置，其后是新的 CRC；两种校验覆盖相同的固定字段。
-	backupHeaderSizeMAC = uint32(104)
-	backupMAGICOffset   = 76
-	backupCRCOffsetMAC  = 100
+	backupMagic = "YDXBAK01"
+	// backupHeaderSize is the single marker size. The MAC occupies 76..100 and
+	// the CRC follows; markers without a MAC keep the tag area zeroed. |
+	// backupHeaderSize 是唯一的标记大小。MAC 位于 76..100，CRC 紧随其后；无 MAC
+	// 的标记把标签区保持为零。
+	backupHeaderSize = uint32(104)
+	// backupOffFlags stores the format flag bits, including the unified marker
+	// and backupFlagMAC. | backupOffFlags 存储格式标志位，包括统一标记与
+	// backupFlagMAC。
+	backupOffFlags     = 72
+	backupOffDataVer   = 74
+	backupFlagMAC      = uint16(1 << 0)
+	backupMAGICOffset  = 76
+	backupCRCOffsetMAC = 100
 	// maxBackupSnapshotBytes bounds BACKUP.snap. The file lists segments and
 	// sidecar metadata, so a legitimate snapshot is far smaller; reading an
 	// unbounded file from an untrusted backup directory could exhaust memory. |
@@ -606,87 +609,92 @@ func backupTargetID(target string) [16]byte {
 
 // writeBackupMarker atomically writes a .bak marker. With metadata MACs enabled
 // it writes version 2, whose HMAC proves that a member holding the key observed
-// the successful upload; otherwise it keeps the v1 CRC-only layout for
-// compatibility. | writeBackupMarker 原子写入 .bak 标记。启用元数据 MAC 时写入
-// 版本 2，其 HMAC 证明持有密钥的成员观察到上传成功；否则保持 v1 仅 CRC 布局以兼容。
+// the successful upload; otherwise it writes a CRC-only marker. | writeBackupMarker 原子写入 .bak 标记。启用元数据 MAC 时写入
+// 认证标签，证明持有密钥的成员观察到上传成功；否则写仅 CRC 标记。
 func writeBackupMarker(path string, targetID [16]byte, meta SegmentMeta, mode os.FileMode,
 	mac *metadataMAC, activeKeyID uint32) error {
-	if mac == nil || !mac.enabled {
-		var buf [backupHeaderSize]byte
-		copy(buf[0:], backupMagic)
-		binary.LittleEndian.PutUint16(buf[8:], backupVersion)
-		binary.LittleEndian.PutUint32(buf[12:], backupHeaderSize)
-		binary.LittleEndian.PutUint64(buf[16:], meta.Seq)
-		binary.LittleEndian.PutUint32(buf[24:], meta.SegmentCRC)
-		binary.LittleEndian.PutUint64(buf[32:], uint64(time.Now().UnixNano()))
-		copy(buf[40:], targetID[:])
-		copy(buf[56:], meta.WalID[:])
-		binary.LittleEndian.PutUint32(buf[76:], checksum(buf[:backupCRCOffset]))
-		return writeFileAtomic(path, buf[:], mode)
-	}
-	var buf [backupHeaderSizeMAC]byte
+	var buf [backupHeaderSize]byte
 	copy(buf[0:], backupMagic)
-	binary.LittleEndian.PutUint16(buf[8:], backupVersionMAC)
-	binary.LittleEndian.PutUint32(buf[12:], backupHeaderSizeMAC)
+	binary.LittleEndian.PutUint16(buf[8:], FormatVersion)
+	flags := formatFlagUnified
+	authenticated := mac != nil && mac.enabled
+	if authenticated {
+		flags |= backupFlagMAC
+	}
+	binary.LittleEndian.PutUint16(buf[backupOffFlags:], flags)
+	// The marker carries the backup data-semantics version, separate from the
+	// container FormatVersion. | 标记携带备份数据语义版本，与容器 FormatVersion
+	// 分离。
+	binary.LittleEndian.PutUint16(buf[backupOffDataVer:], BackupDataVersion)
+	binary.LittleEndian.PutUint32(buf[12:], backupHeaderSize)
 	binary.LittleEndian.PutUint64(buf[16:], meta.Seq)
 	binary.LittleEndian.PutUint32(buf[24:], meta.SegmentCRC)
 	binary.LittleEndian.PutUint64(buf[32:], uint64(time.Now().UnixNano()))
 	copy(buf[40:], targetID[:])
 	copy(buf[56:], meta.WalID[:])
-	binary.LittleEndian.PutUint32(buf[backupCRCOffsetMAC:], checksum(buf[:backupMAGICOffset]))
-	tag, err := mac.sign(metadataMACDomainBackupMarker,
-		buf[:backupMAGICOffset], activeKeyID)
-	if err != nil {
-		return err
+	if authenticated {
+		tag, err := mac.sign(metadataMACDomainBackupMarker,
+			buf[:backupMAGICOffset], activeKeyID)
+		if err != nil {
+			return err
+		}
+		if len(tag) < metadataMACSize {
+			return errs.Detail(ErrInvalidKey, "backup marker MAC is unavailable | 备份标记 MAC 不可用")
+		}
+		copy(buf[backupMAGICOffset:backupCRCOffsetMAC], tag[:metadataMACSize])
 	}
-	if len(tag) < metadataMACSize {
-		return errs.Detail(ErrInvalidKey, "backup marker MAC is unavailable | 备份标记 MAC 不可用")
-	}
-	copy(buf[backupMAGICOffset:backupCRCOffsetMAC], tag[:metadataMACSize])
+	binary.LittleEndian.PutUint32(buf[backupCRCOffsetMAC:], checksum(buf[:backupCRCOffsetMAC]))
 	return writeFileAtomic(path, buf[:], mode)
 }
 
 // validBackupMarker reports whether path holds a marker for meta. A marker that
-// claims version 2 is verified only with a configured metadata key; a v1 marker
-// is accepted only when MACs are disabled. Any stale marker is treated as absent,
+// with the authentication flag is verified only with a configured metadata key;
+// a CRC-only marker is accepted only when MACs are disabled. Any stale marker is treated as absent,
 // causing a safe re-upload rather than trusting an unauthenticated claim. |
 // validBackupMarker 返回 path 是否保存了 meta 的有效标记。声称版本 2 的标记只会在
-// 配置了元数据密钥时校验；v1 标记仅在 MAC 关闭时接受。任何陈旧标记都被视为不存在，
+// 配置了元数据密钥时校验；仅 CRC 标记仅在 MAC 关闭时接受。任何陈旧标记都被视为不存在，
 // 触发安全重传，而不是信任未认证的声明。
 func validBackupMarker(path string, targetID [16]byte, meta SegmentMeta,
 	mac *metadataMAC) bool {
-	data, err := readFileLimited(path, int64(backupHeaderSizeMAC))
-	if err != nil || len(data) < int(backupHeaderSize) {
+	data, err := readFileLimited(path, int64(backupHeaderSize))
+	if err != nil || len(data) != int(backupHeaderSize) {
 		return false
 	}
 	if string(data[0:8]) != backupMagic {
 		return false
 	}
 	version := binary.LittleEndian.Uint16(data[8:])
-	headerSize := binary.LittleEndian.Uint32(data[12:])
-	switch {
-	case version == backupVersion && headerSize == backupHeaderSize:
-		if mac != nil && mac.enabled {
-			return false
-		}
-		if len(data) != int(backupHeaderSize) ||
-			binary.LittleEndian.Uint32(data[backupCRCOffset:]) !=
-				checksum(data[:backupCRCOffset]) {
-			return false
-		}
-	case version == backupVersionMAC && headerSize == backupHeaderSizeMAC:
-		if mac == nil || !mac.enabled || len(data) != int(backupHeaderSizeMAC) {
-			return false
-		}
-		if binary.LittleEndian.Uint32(data[backupCRCOffsetMAC:]) !=
-			checksum(data[:backupMAGICOffset]) {
+	flags := binary.LittleEndian.Uint16(data[backupOffFlags:])
+	if err := checkFormatVersion(version, flags); err != nil {
+		return false
+	}
+	if binary.LittleEndian.Uint32(data[12:]) != backupHeaderSize ||
+		flags&^(formatFlagUnified|backupFlagMAC) != 0 {
+		return false
+	}
+	// Markers are regenerated, not migrated: only a current-version, current
+	// data-version marker proves an upload of data this build can describe. |
+	// 标记会被重新生成而不是迁移：只有当前版本与当前数据版本的标记才能证明上传数据
+	// 可被本构建描述。
+	if version != FormatVersion ||
+		binary.LittleEndian.Uint16(data[backupOffDataVer:]) != BackupDataVersion {
+		return false
+	}
+	if binary.LittleEndian.Uint32(data[backupCRCOffsetMAC:]) !=
+		checksum(data[:backupCRCOffsetMAC]) {
+		return false
+	}
+	if flags&backupFlagMAC != 0 {
+		if mac == nil || !mac.enabled {
 			return false
 		}
 		if !mac.verify(metadataMACDomainBackupMarker,
 			data[:backupMAGICOffset], data[backupMAGICOffset:backupCRCOffsetMAC]) {
 			return false
 		}
-	default:
+	} else if mac != nil && mac.enabled {
+		// A marker without a MAC cannot prove key possession. |
+		// 没有 MAC 的标记无法证明持有密钥。
 		return false
 	}
 	var gotTarget [16]byte
@@ -876,19 +884,23 @@ func (b *dirBackup) Backup(ctx context.Context, bundle SegmentBundle) error {
 	walPath := filepath.Join(b.dir, fmt.Sprintf(segmentNameFormat, bundle.Meta.Seq))
 	copyNeeded := true
 	if info, err := os.Stat(walPath); err == nil && uint64(info.Size()) == bundle.Meta.Bytes {
-		// A same-size destination is only trustworthy when its CRC matches the
-		// source summary; otherwise retention could delete the only good copy.
-		// A recently verified target with the same size and modification time is
-		// reused without re-reading it. | 只有 CRC 与源摘要一致时才能信任同尺寸
-		// 目标；否则保留策略可能删掉唯一的好副本。近期校验过且大小、修改时间
-		// 相同的目标直接复用，不重复读取。
-		if b.cachedVerified(bundle.Meta.Seq, int64(bundle.Meta.Bytes), bundle.Meta.SegmentCRC, info) {
-			copyNeeded = false
-		} else {
-			b.crcChecks.Add(1)
-			if crc, err := segmentFileCRC(ctx, walPath); err == nil && crc == bundle.Meta.SegmentCRC {
-				b.recordVerified(bundle.Meta.Seq, int64(bundle.Meta.Bytes), crc, info)
+		// A same-size destination is only trustworthy when its header names the
+		// same segment and a compatible format, and its CRC matches the source
+		// summary; otherwise a future-version object could be adopted by a
+		// current marker and never restored. | 只有目标段头指向同一分段且格式兼容、
+		// 并且 CRC 与源摘要一致时才信任同尺寸目标；否则未来版本对象可能被当前标记
+		// 收养，导致永远无法恢复。
+		if h, _, herr := readSegmentHeaderFile(walPath); herr == nil &&
+			h.seq == bundle.Meta.Seq && h.baseLSN == bundle.Meta.BaseLSN &&
+			(bundle.Meta.WalID == ([16]byte{}) || h.walID == bundle.Meta.WalID) {
+			if b.cachedVerified(bundle.Meta.Seq, int64(bundle.Meta.Bytes), bundle.Meta.SegmentCRC, info) {
 				copyNeeded = false
+			} else {
+				b.crcChecks.Add(1)
+				if crc, err := segmentFileCRC(ctx, walPath); err == nil && crc == bundle.Meta.SegmentCRC {
+					b.recordVerified(bundle.Meta.Seq, int64(bundle.Meta.Bytes), crc, info)
+					copyNeeded = false
+				}
 			}
 		}
 	}
@@ -955,6 +967,17 @@ func (b *dirBackup) BackupSnapshot(ctx context.Context, set BackupSet) error {
 		if uint64(info.Size()) != m.Bytes {
 			return errs.Detail(ErrBackup, "backup segment %[1]d size %[2]d, want %[3]d | 备份分段 %[1]d 大小 %[2]d，期望 %[3]d",
 				m.Seq, info.Size(), m.Bytes)
+		}
+		// A snapshot must never reference a target whose header is unreadable,
+		// from another WAL, or from a future format. | 快照绝不能引用段头不可读、
+		// 来自其它 WAL 或未来格式的目标。
+		h, _, herr := readSegmentHeaderFile(path)
+		if herr != nil {
+			return errs.WrapDetail(herr, ErrBackup, "read backup segment %d header | 读取备份分段 %d 段头失败", m.Seq, m.Seq)
+		}
+		if h.seq != m.Seq || h.baseLSN != m.BaseLSN ||
+			(m.WalID != ([16]byte{}) && h.walID != m.WalID) {
+			return errs.Detail(ErrBackup, "backup segment %[1]d header identity does not match the set | 备份分段 %[1]d 段头标识与集合不匹配", m.Seq)
 		}
 		if !b.cachedVerified(m.Seq, int64(m.Bytes), m.SegmentCRC, info) {
 			b.crcChecks.Add(1)

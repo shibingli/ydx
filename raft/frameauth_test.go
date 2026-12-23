@@ -161,8 +161,11 @@ func TestStreamFrameMaxAge(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer receiver.Close()
+	// Negative FrameMaxAge emulates a peer that predates the authenticated
+	// frame header; freshness is now on by default. | 负值 FrameMaxAge 模拟不认识
+	// 认证帧头的旧对端；新鲜度现在默认开启。
 	plain, err := NewTCPTransport(TCPTransportOptions{
-		ListenAddr: "127.0.0.1:0", SharedSecret: secret,
+		ListenAddr: "127.0.0.1:0", SharedSecret: secret, FrameMaxAge: -1,
 	})
 	if err != nil {
 		t.Fatal(err)

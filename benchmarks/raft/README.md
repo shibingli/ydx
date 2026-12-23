@@ -319,6 +319,50 @@ p99 **718 µs**。
 保留在仓库历史中，`ydx/rdma v0.1.5` 的 Conn/裸 verbs 复测见
 [`benchmarks/rdma`](../rdma/README.md)。
 
+### 4.1 2026-12-23 安全加固后三节点跨主机 p99（TCP / RDMA）
+
+三台 AMD 主机（32 逻辑核，30 GiB，Ubuntu，Go 1.27.5），
+`TickInterval=100ms`、`HeartbeatTicks=2`、`ElectionTicks=10`、`MaxBatchEntries=128`、
+`MaxInflightMsgs=128`，内存存储，每节点 64 个同进程客户端（`-load-clients 64`），
+30 s 采样，`p50/p99` 为端到端 `Propose` 延迟（提交并本地 apply），读为
+`ReadIndex + WaitApplied`。管理网 `192.168.8.0/24`，RDMA 为 `192.168.2.0/24`
+（ConnectX-5，RoCE v2，`ydx/raft` 以 `-tags rdma` 构建）。
+
+| 传输 / 存储 | 负载 | 吞吐 | p50 | p99 | max | 错误 |
+|---|---|---:|---:|---:|---:|---:|
+| TCP / 内存 | 纯写 256 B | **264k ops/s** | 213 µs | 755 µs | 4.55 ms | 0 |
+| RDMA / 内存 | 纯写 256 B | **222k ops/s** | 263 µs | 790 µs | 5.34 ms | 0 |
+| TCP / 内存 | 90% 读 | 观测领导者 91k 写/s；领导者读 816k/s | 写 595 µs / 读 <1 µs | 写 1.72 ms / 读 58 µs | 48.2 ms | 0 |
+| RDMA / 内存 | 90% 读 | 观测领导者 83.5k 写/s；领导者读 752k/s | 写 643 µs / 读 <1 µs | 写 1.86 ms / 读 66 µs | 24.7 ms | 0 |
+| TCP / 内存 | 100% 读（128 客户端） | 领导者 **3.75M 读/s**；跟随者 271–309k/s | 领导者 <1 µs；跟随者 236–292 µs | 领导者 <1 µs；跟随者 1.59–1.68 ms | — | 0 |
+| TCP / FileStorage NoSync + AES-256-GCM | 纯写 256 B | **232k ops/s** | 193 µs | 1.98 ms | 28.2 ms | 0 |
+| TCP / FileStorage SyncAlways + AES-256-GCM | 纯写 256 B（32 客户端、20 s） | **14.1k ops/s** | 1.95 ms | 7.43 ms | 109 ms | 0 |
+
+要点：
+
+- 纯写领导者吞吐 222–264k ops/s，p99 755–790 µs；RDMA 的 p50 略高于 TCP（263 vs
+  213 µs），与 RDMA SEND/RECV 的每帧往返及落盘路径有关，尾部与 TCP 同一量级。
+- 领导者读走租约快路径（p99 <1 µs），跟随者转发读 p99 1.6–1.7 ms，主要由
+  跨主机 RTT、转发合批与本地 apply 等待构成；这一点与 §1.3 的进程内 0.77–1.17 µs
+  是不同口径。
+- 90% 读的混合负载中发生了一次领导者变更（term 3），期间零错误、零超时；观测领导者
+  写入 p99 1.7–1.9 ms，说明选举与新领导者接管在负载下可用。
+- 加密 `FileStorage` 的 NoSync p99 由内存的 0.76 ms 升至 1.98 ms，SyncAlways 由
+  fsync 组提交主导（p50 1.95 ms）。
+- **数据完整性**：每次运行结束后用 FSM 位图核对领导者已确认的全部序号，三个副本
+  `missing=0`，覆盖 TCP/RDMA、内存/NoSync/SyncAlways 五种组合。
+- **故障注入**：`kill -9` 领导者后 c03 在 15 s 内接管并继续写入 259k ops/s
+  （p99 631 µs、零错误），已确认的 7,773,011 条记录在两个存活副本上 `missing=0`；
+  网络分区 15 s 时 c03 以 200k ops/s、p99 666 µs 服务，恢复后三方
+  `applied=15,056,174`、分区期间的 9,941,687 条确认记录 `missing=0`。空存储重启的
+  节点以 pre-candidate 反复预投票，CheckQuorum 投票租约阻止了任期抖动，随后通过
+  快照追平。
+
+本轮还修复了审计发现的并发/安全缺陷（任期上限与跳变、转移中止后的租约抑制、
+丢失的最终 AppendEntries 响应探测、转发读拒绝、超大读批拒绝、批/提案预算交叉校验、
+`FrameMaxAge` 默认开启、帧解码与快照分块分配上限），详见
+[`audit-2026-12-23-wal-raft.md`](audit-2026-12-23-wal-raft.md)。
+
 ## 5. 故障恢复实测（3 节点 TCP，NoSync）
 
 - 领导者节点 2 上已提交 `fo=before`（index 3）。

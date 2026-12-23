@@ -18,14 +18,7 @@ import (
 // 布局。锚点是持久高水位状态的独立低频副本；META 与 MANIFEST 同时丢失时，
 // 段头、侧车与锚点仍能重建安全的 nextLSN/nextSeq，避免拒绝打开。
 const (
-	anchorMagic   = "YDXREC01"
-	anchorVersion = uint16(1)
-	// anchorVersionMAC appends a truncated HMAC-SHA256 tag after the CRC. The
-	// slot and file sizes are unchanged; authenticated anchors carry at most
-	// anchorMaxGapsMAC intervals so the tag fits inside the existing slot. |
-	// anchorVersionMAC 在 CRC 之后追加截断的 HMAC-SHA256 标签。槽与文件大小不变；
-	// 已认证锚点最多携带 anchorMaxGapsMAC 个区间，使标签能放入既有槽。
-	anchorVersionMAC  = uint16(2)
+	anchorMagic       = "YDXREC01"
 	anchorHeaderSize  = uint32(100)
 	anchorTrailerSize = 4
 	anchorMACSize     = metadataMACSize
@@ -349,8 +342,8 @@ func encodeAnchor(a anchorState) []byte {
 // 锚点缓冲的固定头与缺口列表；调用方确定缓冲大小并写入尾部。
 func writeAnchorFields(buf []byte, a anchorState) {
 	copy(buf[ancOffMagic:], anchorMagic)
-	binary.LittleEndian.PutUint16(buf[ancOffVersion:], anchorVersion)
-	binary.LittleEndian.PutUint16(buf[ancOffFlags:], a.flags)
+	binary.LittleEndian.PutUint16(buf[ancOffVersion:], FormatVersion)
+	binary.LittleEndian.PutUint16(buf[ancOffFlags:], a.flags|formatFlagUnified)
 	binary.LittleEndian.PutUint32(buf[ancOffHeaderSize:], anchorHeaderSize)
 	binary.LittleEndian.PutUint64(buf[ancOffGeneration:], a.generation)
 	copy(buf[ancOffWalID:], a.walID[:])
@@ -370,9 +363,9 @@ func writeAnchorFields(buf []byte, a anchorState) {
 	}
 }
 
-// encodeAnchorMAC encodes one authenticated v2 anchor. The tag covers the
+// encodeAnchorMAC encodes one authenticated anchor. The tag covers the
 // header, gaps, and CRC; the slot layout is unchanged. | encodeAnchorMAC 编码一个
-// 已认证 v2 锚点。标签覆盖头部、缺口与 CRC；槽布局不变。
+// 已认证锚点。标签覆盖头部、缺口与 CRC；槽布局不变。
 func encodeAnchorMAC(a anchorState, mac *metadataMAC) ([]byte, error) {
 	a.flags |= metaFlagAuthenticated
 	// Authenticated anchors reserve tag space inside the fixed slot, so an
@@ -385,7 +378,6 @@ func encodeAnchorMAC(a anchorState, mac *metadataMAC) ([]byte, error) {
 	size := body + anchorTrailerSize + anchorMACSize
 	buf := make([]byte, size)
 	writeAnchorFields(buf, a)
-	binary.LittleEndian.PutUint16(buf[ancOffVersion:], anchorVersionMAC)
 	binary.LittleEndian.PutUint32(buf[body:], checksum(buf[:body]))
 	tag, err := mac.sign(metadataMACDomainAnchor, buf[:body+anchorTrailerSize], a.activeKeyID)
 	if err != nil {
@@ -407,10 +399,10 @@ func decodeAnchor(data []byte) (anchorState, bool, error) {
 	return decodeAnchorWithMAC(data, nil)
 }
 
-// decodeAnchorWithMAC decodes and validates one anchor, authenticating v2
-// anchors with mac. A v2 anchor without a usable key or with a bad tag fails
-// closed. | decodeAnchorWithMAC 解码并校验一个锚点，v2 锚点使用 mac 认证。v2
-// 锚点没有可用密钥或标签错误时失败关闭。
+// decodeAnchorWithMAC decodes and validates one anchor, authenticating flagged
+// anchors with mac. An authenticated anchor without a usable key or with a bad tag fails
+// closed. | decodeAnchorWithMAC 解码并校验一个锚点，带认证标志的锚点使用 mac 认证。
+// 已认证锚点没有可用密钥或标签错误时失败关闭。
 func decodeAnchorWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, error) {
 	if len(data) < int(anchorHeaderSize)+anchorTrailerSize {
 		return anchorState{}, false, nil
@@ -419,19 +411,11 @@ func decodeAnchorWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, erro
 		return anchorState{}, false, nil
 	}
 	version := binary.LittleEndian.Uint16(data[ancOffVersion:])
-	if version != anchorVersion && version != anchorVersionMAC {
-		if version > anchorVersionMAC {
-			return anchorState{}, false, errs.Detail(ErrUnsupported, "recovery anchor version %[1]d is newer than %[2]d | 恢复锚点版本 %[1]d 高于 %[2]d",
-				version, anchorVersionMAC)
-		}
-		return anchorState{}, false, nil
-	}
-	if binary.LittleEndian.Uint32(data[ancOffHeaderSize:]) != anchorHeaderSize {
-		return anchorState{}, false, nil
-	}
+	flags := binary.LittleEndian.Uint16(data[ancOffFlags:])
+	authenticated := flags&metaFlagAuthenticated != 0
 	trailer := anchorTrailerSize
 	maxGaps := anchorMaxGaps
-	if version == anchorVersionMAC {
+	if authenticated {
 		trailer = anchorTrailerSize + anchorMACSize
 		maxGaps = anchorMaxGapsMAC
 	}
@@ -440,11 +424,21 @@ func decodeAnchorWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, erro
 	if gapCount < 0 || gapCount > maxGaps || bodyLen+trailer > len(data) {
 		return anchorState{}, false, nil
 	}
+	// CRC before version interpretation: a torn version byte must not make a
+	// redundant slot fatal; only a CRC-valid future version is ErrUnsupported. |
+	// 先校验 CRC 再解释版本：撕裂的版本字节不能让冗余槽致命；只有 CRC 有效的
+	// 未来版本才是 ErrUnsupported。
 	body := data[:bodyLen]
 	if got, want := binary.LittleEndian.Uint32(data[bodyLen:]), checksum(body); got != want {
 		return anchorState{}, false, nil
 	}
-	if version == anchorVersionMAC {
+	if err := checkFormatVersion(version, flags); err != nil {
+		return anchorState{}, false, err
+	}
+	if binary.LittleEndian.Uint32(data[ancOffHeaderSize:]) != anchorHeaderSize {
+		return anchorState{}, false, nil
+	}
+	if authenticated {
 		if mac == nil || !mac.enabled {
 			return anchorState{}, false, errs.Detail(ErrAuth, "authenticated recovery anchor requires a metadata key | 已认证恢复锚点需要元数据密钥")
 		}
@@ -454,7 +448,7 @@ func decodeAnchorWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, erro
 		}
 	}
 	a := anchorState{
-		flags:        binary.LittleEndian.Uint16(data[ancOffFlags:]),
+		flags:        flags &^ formatFlagUnified,
 		generation:   binary.LittleEndian.Uint64(data[ancOffGeneration:]),
 		createdNano:  int64(binary.LittleEndian.Uint64(data[ancOffCreatedNano:])),
 		nextSeq:      binary.LittleEndian.Uint64(data[ancOffNextSeq:]),
@@ -465,15 +459,7 @@ func decodeAnchorWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, erro
 		activeKeyKCV: binary.LittleEndian.Uint64(data[ancOffActiveKCV:]),
 	}
 	copy(a.walID[:], data[ancOffWalID:])
-	if version == anchorVersionMAC {
-		// Anchors written before the sticky bit existed remain authentic
-		// witnesses; normalize them so the next persist records it. |
-		// 在粘性位存在之前写入的锚点仍是可信见证；归一化使下一次持久化记录该位。
-		a.flags |= metaFlagAuthenticated
-	} else if a.flags&metaFlagAuthenticated != 0 {
-		return anchorState{}, false, errs.Detail(ErrAuth,
-			"unauthenticated recovery anchor claims the authenticated flag | 未认证恢复锚点声称已认证")
-	}
+
 	if a.flags&^metaKnownFlags != 0 {
 		// Unknown flag bits mean the anchor was written by a newer binary. Fail
 		// closed instead of silently discarding the only surviving copy when META
@@ -520,17 +506,25 @@ func decodeAnchorSlot(data []byte) (anchorState, bool, error) {
 	return decodeAnchorSlotWithMAC(data, nil)
 }
 
-// decodeAnchorSlotWithMAC decodes one fixed-slot anchor and authenticates v2
-// anchors with mac. | decodeAnchorSlotWithMAC 解码一个固定槽锚点，v2 锚点使用 mac
+// decodeAnchorSlotWithMAC decodes one fixed-slot anchor and authenticates flagged anchors with mac. | decodeAnchorSlotWithMAC 解码一个固定槽锚点，带认证标志的锚点使用 mac
 // 认证。
 func decodeAnchorSlotWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, error) {
 	if len(data) < int(anchorHeaderSize) {
 		return anchorState{}, false, nil
 	}
+	if string(data[ancOffMagic:ancOffMagic+8]) != anchorMagic {
+		// A zero, torn, or reused slot is absent state, not a format error. |
+		// 全零、撕裂或复用的槽属于缺失状态，而不是格式错误。
+		return anchorState{}, false, nil
+	}
 	version := binary.LittleEndian.Uint16(data[ancOffVersion:])
+	if version == 0 {
+		return anchorState{}, false, nil
+	}
+	flags := binary.LittleEndian.Uint16(data[ancOffFlags:])
 	trailer := anchorTrailerSize
 	maxGaps := anchorMaxGaps
-	if version == anchorVersionMAC {
+	if flags&metaFlagAuthenticated != 0 {
 		trailer += anchorMACSize
 		maxGaps = anchorMaxGapsMAC
 	}
@@ -541,6 +535,15 @@ func decodeAnchorSlotWithMAC(data []byte, mac *metadataMAC) (anchorState, bool, 
 	encLen := int(anchorHeaderSize) + gapCount*ancGapSize + trailer
 	if encLen > len(data) {
 		return anchorState{}, false, nil
+	}
+	// CRC before version: a torn version byte must not be fatal. |
+	// 先校验 CRC 再解释版本：撕裂的版本字节不得致命。
+	bodyLen := int(anchorHeaderSize) + gapCount*ancGapSize
+	if binary.LittleEndian.Uint32(data[bodyLen:]) != checksum(data[:bodyLen]) {
+		return anchorState{}, false, nil
+	}
+	if err := checkFormatVersion(version, flags); err != nil {
+		return anchorState{}, false, err
 	}
 	return decodeAnchorWithMAC(data[:encLen], mac)
 }
@@ -562,10 +565,16 @@ type anchorStore struct {
 	// 记录选中的槽已认证。
 	macSeen bool
 	// rewriteAll forces the next write to replace both slots. It is set when an
-	// unauthenticated v1 slot was rejected in a MAC directory so neither slot can
+	// unauthenticated slot was rejected in a MAC directory so neither slot can
 	// retain forged values. | rewriteAll 强制下一次写入替换两个槽；MAC 目录中
-	// 拒绝未认证 v1 槽时置位，避免任一槽保留伪造值。
+	// 拒绝未认证槽时置位，避免任一槽保留伪造值。
 	rewriteAll bool
+	// sawOldVersion records a valid slot written below FormatVersion. |
+	// sawOldVersion 记录发现低于 FormatVersion 的有效槽。
+	sawOldVersion bool
+	// oldVersion is the lowest valid slot version below FormatVersion. |
+	// oldVersion 是低于 FormatVersion 的最低有效槽版本。
+	oldVersion uint16
 }
 
 // invalidate discards the selected slot without trusting any of its values and
@@ -585,12 +594,12 @@ func (s *anchorStore) invalidate() {
 }
 
 // anchorFileValid reports whether the anchor file exists and contains at least
-// one decodable slot. With metadata MACs enabled, an unauthenticated v1 anchor
+// one decodable slot. With metadata MACs enabled, an unauthenticated anchor
 // is not considered valid, so the next Open rewrites it with a tag. A clean
 // open that only infers presence from META or stat uses this to avoid
 // advertising an anchor that is actually torn, zeroed, or unauthenticated. |
 // anchorFileValid 报告锚点文件是否存在且至少有一个可解码槽。启用元数据 MAC 时，
-// 未认证的 v1 锚点不算有效，使下一次 Open 用标签重写。仅凭 META 或 stat 推断
+// 未认证的锚点不算有效，使下一次 Open 用标签重写。仅凭 META 或 stat 推断
 // 存在性的干净打开用它避免声明一个实际撕裂、全零或未认证的锚点。
 func anchorFileValid(dir string, macs ...*metadataMAC) bool {
 	st, err := openAnchorStore(anchorPath(dir), 0, macs...)
@@ -666,7 +675,13 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 		if !ok {
 			continue
 		}
-		slotMAC := binary.LittleEndian.Uint16(data[off+ancOffVersion:]) == anchorVersionMAC
+		if v := binary.LittleEndian.Uint16(data[off+ancOffVersion:]); v < FormatVersion {
+			s.sawOldVersion = true
+			if s.oldVersion == 0 || v < s.oldVersion {
+				s.oldVersion = v
+			}
+		}
+		slotMAC := st.flags&metaFlagAuthenticated != 0
 		if slotMAC {
 			anyMAC = true
 		}
@@ -678,8 +693,8 @@ func openAnchorStore(path string, mode os.FileMode, macs ...*metadataMAC) (*anch
 		}
 	}
 	// A newer unauthenticated slot than an authenticated one can only be a
-	// downgrade attempt; legitimate writes never move back to v1. |
-	// 比已认证槽更新的未认证槽只可能是降级尝试；合法写入绝不退回 v1。
+	// downgrade attempt; legitimate writes never move back to an unauthenticated slot. |
+	// 比已认证槽更新的未认证槽只可能是降级尝试；合法写入绝不退回未认证槽。
 	if anyMAC && s.has && !s.macSeen {
 		return nil, errs.Detail(ErrAuth, "recovery anchor generation %[1]d is newer than an authenticated slot but lacks a MAC | 恢复锚点代次 %[1]d 比已认证槽更新却缺少 MAC",
 			s.state.generation)
@@ -860,6 +875,189 @@ func (w *WAL) anchorSnapshot() anchorState {
 	}
 }
 
+// migrateAnchorFormat rewrites an anchor written below FormatVersion at the
+// current version and verifies the result before the WAL serves writes. It
+// first max-merges the surviving anchor so an anchor that leads META is never
+// lowered by the migration. | migrateAnchorFormat 在 WAL 对外写入前，把低于
+// FormatVersion 的锚点重写为当前版本并校验结果。它先对存活锚点做最大值合并，
+// 确保领先于 META 的锚点不会被迁移降低。
+func (w *WAL) migrateAnchorFormat() error {
+	if w.opts.readOnly || w.dir == "" {
+		return nil
+	}
+	w.anchorMu.Lock()
+	defer w.anchorMu.Unlock()
+	oldVersion, hasOld := anchorMinVersionAt(anchorPath(w.dir))
+	if w.anchorFile == nil {
+		if !hasOld || oldVersion >= FormatVersion {
+			return nil
+		}
+		st, err := openAnchorStore(anchorPath(w.dir), w.opts.fileMode, w.metaMAC)
+		if err != nil {
+			return err
+		}
+		st.sawOldVersion = true
+		w.anchorFile = st
+	}
+	if w.anchorFile == nil {
+		return nil
+	}
+	if !w.anchorFile.sawOldVersion {
+		if !hasOld || oldVersion >= FormatVersion {
+			return nil
+		}
+		w.anchorFile.sawOldVersion = true
+	}
+	// Record the exact version before the rewrite clears the flag; recovery's
+	// clean fast path may have skipped opening the anchor. |
+	// 在重写清除标志前记录精确版本；恢复的干净快路径可能跳过了锚点读取。
+	if hasOld {
+		w.noteOldFormatVersion(oldVersion)
+	}
+	// Max-merge the surviving anchor exactly like persistAnchorIfChanged: an
+	// anchor may legitimately lead META after a crash between the two writes. |
+	// 像 persistAnchorIfChanged 一样对存活锚点做最大值合并：两次写之间崩溃时，
+	// 锚点合法地可能领先 META。
+	if w.anchorFile.has && w.anchorFile.state.walID == w.walID {
+		a := w.anchorFile.state
+		if a.firstLSN > w.firstLSN {
+			w.firstLSN = a.firstLSN
+			w.firstLSNAtomic.Store(a.firstLSN)
+		}
+		if !w.metaRollback {
+			if a.nextLSN > w.nextLSN {
+				w.nextLSN = a.nextLSN
+			}
+			if a.commitSeq > w.commitSeq {
+				w.commitSeq = a.commitSeq
+			}
+		}
+		if a.nextSeq > w.nextSeq {
+			w.nextSeq = a.nextSeq
+		}
+		if w.createdNano == 0 {
+			w.createdNano = a.createdNano
+		}
+		if w.activeKeyID == 0 && a.activeKeyID != 0 {
+			w.activeKeyID = a.activeKeyID
+			w.activeKCV = a.activeKeyKCV
+		}
+		w.gaps.merge(a.gaps)
+	}
+	maxGaps := anchorMaxGaps
+	if w.metaMAC != nil && w.metaMAC.enabled {
+		maxGaps = anchorMaxGapsMAC
+	}
+	if w.gaps.count() > maxGaps {
+		// Keep the encoded anchor decodable before the verification compares it.
+		// | 在校验比较前保证编码后的锚点可解码。
+		w.gaps.collapseToFloor()
+	}
+	snap := w.anchorSnapshot()
+	if snap.walID == ([16]byte{}) || snap.firstLSN == 0 {
+		return errs.Detail(ErrCorrupt, "refusing to migrate an incomplete recovery anchor | 拒绝迁移不完整的恢复锚点")
+	}
+	// The anchor must advance its generation; a zero generation is decoded as an
+	// invalid slot. | 锚点必须推进 generation；零代次会被解码为无效槽。
+	snap.generation = 1
+	if w.anchorFile.has && w.anchorFile.state.generation >= snap.generation {
+		snap.generation = w.anchorFile.state.generation + 1
+	}
+	var encoded []byte
+	if w.metaMAC != nil && w.metaMAC.enabled {
+		var err error
+		encoded, err = encodeAnchorMAC(snap, w.metaMAC)
+		if err != nil {
+			return err
+		}
+	} else {
+		encoded = encodeAnchor(snap)
+	}
+	if len(encoded) > anchorSlotMaxSize {
+		return errs.Detail(ErrTooLarge, "migrated anchor slot is %[1]d bytes, limit %[2]d | 迁移后的锚点槽为 %[1]d 字节，上限 %[2]d", len(encoded), anchorSlotMaxSize)
+	}
+	data := make([]byte, anchorFileSize)
+	copy(data[:anchorSlotMaxSize], encoded)
+	copy(data[anchorSlotMaxSize:], encoded)
+	// Verify the new bytes before replacing the old file, so a verification
+	// failure never destroys a usable anchor. | 替换旧文件前校验新字节，使校验失败
+	// 绝不破坏可用锚点。
+	got, ok, err := decodeAnchorSlotWithMAC(data[:anchorSlotMaxSize], w.metaMAC)
+	if err != nil || !ok || !anchorStatesEquivalent(got, snap) {
+		return errs.Detail(ErrCorrupt, "recovery anchor migration verification failed | 恢复锚点迁移校验失败")
+	}
+	if err := writeFileAtomic(anchorPath(w.dir), data, w.opts.fileMode); err != nil {
+		return err
+	}
+	check, err := openAnchorStore(anchorPath(w.dir), w.opts.fileMode, w.metaMAC)
+	if err != nil {
+		return err
+	}
+	if !check.has || !anchorStatesEquivalent(check.state, snap) {
+		return errs.Detail(ErrCorrupt, "recovery anchor migration verification failed | 恢复锚点迁移校验失败")
+	}
+	w.anchorFile = check
+	w.anchorFile.sawOldVersion = false
+	w.anchor = &w.anchorFile.state
+	return nil
+}
+
+// anchorMinVersionAt reports the lowest version across the two anchor slots,
+// considering a slot present when it starts with the anchor magic. |
+// anchorMinVersionAt 返回两个锚点槽中的最低版本；以锚点 magic 开头的槽视为存在。
+func anchorMinVersionAt(path string) (uint16, bool) {
+	f, err := openMetadataRead(path)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, false
+	}
+	var min uint16
+	found := false
+	var hdr [12]byte
+	for slot := 0; slot < 2; slot++ {
+		off := int64(slot * anchorSlotMaxSize)
+		if off+int64(len(hdr)) > info.Size() {
+			break
+		}
+		if err := readFullAt(f, hdr[:], off); err != nil {
+			break
+		}
+		if string(hdr[:8]) != anchorMagic {
+			continue
+		}
+		v := binary.LittleEndian.Uint16(hdr[8:])
+		if !found || v < min {
+			min = v
+		}
+		found = true
+	}
+	return min, found
+}
+
+// anchorStatesEquivalent compares the persisted anchor fields that carry
+// meaning (generation is intentionally excluded because a rewrite advances it).
+// | anchorStatesEquivalent 比较锚点中有含义的持久字段（generation 会被重写推进，
+// 故意排除）。
+func anchorStatesEquivalent(a, b anchorState) bool {
+	if a.walID != b.walID || a.createdNano != b.createdNano ||
+		a.nextSeq != b.nextSeq || a.nextLSN != b.nextLSN ||
+		a.firstLSN != b.firstLSN || a.commitSeq != b.commitSeq ||
+		a.activeKeyID != b.activeKeyID || a.activeKeyKCV != b.activeKeyKCV ||
+		len(a.gaps) != len(b.gaps) {
+		return false
+	}
+	for i := range a.gaps {
+		if a.gaps[i] != b.gaps[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // persistAnchorIfChanged writes the recovery anchor when the durable state
 // differs from the last copy. It is called only from the single writer,
 // Open, and Close. | persistAnchorIfChanged 在持久状态与上一份副本不同时写入
@@ -887,13 +1085,13 @@ func (w *WAL) persistAnchorIfChanged() error {
 			w.anchor = &st.state
 		}
 	}
-	// A v1 anchor is CRC-only and may have been forged by an attacker with
-	// directory access. Never merge its firstLSN/nextLSN/commitSeq into a v2
-	// slot: invalidate the selected slot and rewrite both slots from the
+	// An unauthenticated anchor is CRC-only and may have been forged by an attacker with
+	// directory access. Never merge its firstLSN/nextLSN/commitSeq into an
+	// authenticated slot: invalidate the selected slot and rewrite both slots from the
 	// authoritative META/directory state. This closes the laundering path even
-	// when recover skipped the anchor read on a clean open. | v1 锚点仅含 CRC，
+	// when recover skipped the anchor read on a clean open. | 未认证锚点仅含 CRC，
 	// 可能被具备目录访问权限的攻击者伪造。绝不把其 firstLSN/nextLSN/commitSeq
-	// 合并进 v2 槽：使选中槽失效，并用权威 META/目录状态重写两个槽。这堵住了干净
+	// 合并进认证槽：使选中槽失效，并用权威 META/目录状态重写两个槽。这堵住了干净
 	// 打开跳过锚点读取时的洗白路径。
 	if w.metaMAC != nil && w.metaMAC.enabled && w.anchorFile.has && !w.anchorFile.macSeen {
 		w.anchorFile.invalidate()

@@ -36,7 +36,7 @@ func TestMetadataMACRejectsWholeSlotDowngrade(t *testing.T) {
 	// 并重算 CRC，使每个槽内部自洽。
 	_, raw, off, _ := topMetaSlot(t, dir)
 	slot := append([]byte(nil), raw[off:off+metaSlotSize]...)
-	binary.LittleEndian.PutUint16(slot[metaOffVersion:], metaVersion)
+	binary.LittleEndian.PutUint16(slot[metaOffVersion:], FormatVersion)
 	flags := binary.LittleEndian.Uint16(slot[metaOffFlags:]) &^ metaFlagAuthenticated
 	binary.LittleEndian.PutUint16(slot[metaOffFlags:], flags)
 	binary.LittleEndian.PutUint64(slot[metaOffFirstLSN:], 2)

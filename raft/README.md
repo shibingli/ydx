@@ -171,9 +171,10 @@ IPsec/MACsec，或改用启用 TLS 的 TCP/HTTP 传输。
   只适用于可信网络或已由 TLS/mTLS/IPsec 在传输之外完成双向认证的场景。
 - 同一集群的所有成员必须使用相同的 `SharedSecret`。密钥只从环境变量或密钥管理
   系统读取，不得写入源码、配置样例或日志。
-- `FrameMaxAge`（TCP/HTTP/RDMA，默认 0 关闭）启用 HMAC 覆盖的时间戳与发送方单调
-  计数器：接收方拒绝过期、未来时间与重放帧。启用后必须配置 `SharedSecret`，且所有
-  对端需先升级；不可信网络仍应优先使用 TLS/mTLS。
+- `FrameMaxAge`（TCP/HTTP/RDMA）启用 HMAC 覆盖的时间戳与发送方单调计数器：
+  接收方拒绝过期、未来时间与重放帧。配置了 `SharedSecret`/`GroupSecrets` 时默认
+  使用五分钟窗口（零值即默认开启），负值显式关闭；自定义窗口要求所有对端先升级。
+  不可信网络仍应优先使用 TLS/mTLS。
 - TCP 的 `MaxFrameBytes` 与 HTTP 的 `MaxBodyBytes` 必须大于最大快照的编码大小
   （快照数据 + 配置 + 帧头/HMAC，建议留 1 MiB 余量）。默认 64 MiB；超过上限的
   快照无法发送，领导者会记录 `snapshot exceeds transport frame limit` 错误而不是

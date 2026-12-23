@@ -68,6 +68,40 @@ NVMe `/data`，`-benchtime=2s -count=3`，取中位数。
   不能与真实文件扫描等同。
 - Open 比 rosedb 慢是完整 META/MANIFEST/锚点校验与恢复信任成本；不得为跑分删除。
 
+## 2026-12-23 安全加固后的读路径与加密文件复测（Linux 32 核，NVMe）
+
+本轮在安全审计基础上改动三处读/启动路径：
+
+- 冷启动随机读优先加载磁盘侧车（含每记录稠密偏移），不再先扫描整段重建稠密索引；
+  侧车缺失的封段改为一次扫描重建稀疏索引并缓存。此前该路径每次随机读都从段头向前
+  解码（实测数十毫秒），现在首次为毫秒级、后续为微秒级。
+- 首次 `Open` 的 CRC 合并阈值与复制带宽标定改为后台执行，首次打开不再固定等待约
+  20 ms；后续打开使用实测值。
+- `QueryKey` 的命中窗口复用调用方缓冲，长 Key 列表不再每 4096 条命中分配一次。
+
+三节点跨主机（TCP，64 客户端，256 B，30 s）实测 `FileStorage`，**开启 AES-256-GCM**
+（`FileStorageOptions.Encryption` + `Targets: EncryptAll`）：
+
+| 模式 | 吞吐 | p50 | p99 | max |
+|---|---:|---:|---:|---:|
+| NoSync | 232k ops/s | 193 µs | 1.98 ms | 28.2 ms |
+| SyncAlways（32 客户端、20 s） | 14.1k ops/s | 1.95 ms | 7.43 ms | 109 ms |
+
+同一轮内存存储纯写为 264k ops/s、p50 213 µs、p99 755 µs；三次运行（内存、NoSync、
+SyncAlways）的三副本 acked 记录校验均为 `missing=0`。加密与跨主机复制成本主要体现
+在 p99：NoSync 由 0.76 ms 升至 1.98 ms，SyncAlways 由组提交的 fsync 主导。
+
+同机 in-process 复测（`GOMAXPROCS=16`、NVMe、`-benchtime 1s -count 3`）：
+同步 `AppendBatch512` 1.07–1.26 ms（0 alloc）、NoSync 84 µs、`ReadRandom` 484 ns、
+`ReadRandomSealed` 469–475 ns、`QueryKeyIndexActive` **0 B/op、0 allocs**（原 1 alloc）、
+`Scan10000` 1.31 ms、`Open1000` 24.7 µs。除命中窗口归零外与既有表一致；`Open1000`
+的差异在该主机日常波动范围内（既有表 22.5 µs）。
+
+> 元数据 MAC 模式下的 `Open` 现在必须扫描目录（v1 MANIFEST 仅含 CRC，不再被采用），
+> 明文目录仍走 MANIFEST 快路径。已认证目录在 `FormatVersion = 9` 的 MANIFEST
+> `.mac` 校验通过后同样走快路径；未认证时仍回退目录扫描。安全修复与跨主机 p99 汇总见
+> [`audit-2026-12-23-wal-raft.md`](audit-2026-12-23-wal-raft.md)。
+
 ## 2026-12-22 真实 NVMe fsync 复测（同一台 32 核 AMD 主机）
 
 上一轮把临时目录放在 `/tmp`（tmpfs）时 `fdatasync` 近乎免费，数字主要反映用户态

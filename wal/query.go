@@ -548,7 +548,7 @@ type keyHit struct {
 // keyHitsWindow copies at most keyHitWindow hits at or after from. It returns
 // ok=false when the index is no longer complete and loaded. | keyHitsWindow 复制
 // from 起至多 keyHitWindow 个命中；索引不再完整加载时返回 ok=false。
-func (w *WAL) keyHitsWindow(seg *segment, key string, from, to uint64) ([]keyHit, bool) {
+func (w *WAL) keyHitsWindow(seg *segment, key string, from, to uint64, buf []keyHit) ([]keyHit, bool) {
 	seg.metaMu.RLock()
 	defer seg.metaMu.RUnlock()
 	if !seg.keyIndexComplete || seg.keyIndexOverflow {
@@ -573,7 +573,16 @@ func (w *WAL) keyHitsWindow(seg *segment, key string, from, to uint64) ([]keyHit
 	if end > hi {
 		end = hi
 	}
-	hits := make([]keyHit, end-lo)
+	// Reuse the caller's window buffer. A key with many hits used to allocate a
+	// fresh 4096-entry slice for every window. | 复用调用方的窗口缓冲。命中很多的
+	// Key 此前每处理一个窗口就分配一次 4096 项切片。
+	want := end - lo
+	if cap(buf) < want {
+		buf = make([]keyHit, want)
+	} else {
+		buf = buf[:want]
+	}
+	hits := buf
 	base := seg.baseLSN
 	// Any installed offset table can serve hits up to its length. The active
 	// segment keeps a complete table but never sets denseLoaded, and a checkpoint
@@ -625,6 +634,7 @@ func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, k
 	defer w.putReadHeader(header)
 	count = 0
 	cursor := from
+	hitsBuf := make([]keyHit, 0, keyHitWindow)
 	for {
 		if err := ctx.Err(); err != nil {
 			return count, cursor, true, err
@@ -635,7 +645,7 @@ func (w *WAL) readIndexedKey(ctx context.Context, seg *segment, keyStr string, k
 		if first := w.FirstLSN(); cursor < first {
 			cursor = first
 		}
-		hits, ok := w.keyHitsWindow(seg, keyStr, cursor, to)
+		hits, ok := w.keyHitsWindow(seg, keyStr, cursor, to, hitsBuf)
 		if !ok {
 			return count, cursor, false, nil
 		}
@@ -919,7 +929,11 @@ func (w *WAL) ensureKeyIndex(ctx context.Context, seg *segment) (bool, func(), e
 		if !w.closedFlag.Load() {
 			data, idxCRC, buildErr := w.buildFullSidecar(seg)
 			if buildErr == nil {
-				if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err == nil {
+				if v, verr := sidecarVersionAt(seg.idxPath); verr == nil && v > FormatVersion {
+					// Leave a newer sidecar untouched; the in-memory index is
+					// already installed and a future build owns that file. |
+					// 保留更新版本的侧车；内存索引已装好，该文件归未来版本所有。
+				} else if err := writeFileAtomic(seg.idxPath, data, w.opts.fileMode); err == nil {
 					seg.metaMu.Lock()
 					seg.idxCRC = idxCRC
 					seg.missSidecar = false

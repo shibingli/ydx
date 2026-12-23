@@ -24,7 +24,7 @@ type raftLog struct {
 func newLog(snapshot *Snapshot, entries []Entry) (*raftLog, error) {
 	l := &raftLog{firstIndex: 1}
 	if snapshot != nil {
-		if snapshot.Index > maxCounter || snapshot.Term > maxCounter {
+		if snapshot.Index >= maxSafeCounter || snapshot.Term >= maxSafeCounter {
 			return nil, errs.Detail(ErrCorrupt, "snapshot index=%d term=%d exceeds bound %d",
 				snapshot.Index, snapshot.Term, maxCounter)
 		}
@@ -40,7 +40,7 @@ func newLog(snapshot *Snapshot, entries []Entry) (*raftLog, error) {
 			if entries[i].Index != want {
 				return nil, errs.Detail(ErrCorrupt, "log gap at index %d, want %d", entries[i].Index, want)
 			}
-			if entries[i].Term == 0 || entries[i].Term > maxCounter {
+			if entries[i].Term == 0 || entries[i].Term >= maxSafeCounter {
 				return nil, errs.Detail(ErrCorrupt, "invalid term at index %d", entries[i].Index)
 			}
 			// Raft log terms never decrease: each leader appends entries in its
@@ -53,7 +53,7 @@ func newLog(snapshot *Snapshot, entries []Entry) (*raftLog, error) {
 					"log term decreases at index %d: %d after %d", entries[i].Index, entries[i].Term, prevTerm)
 			}
 			prevTerm = entries[i].Term
-			if entries[i].Index > maxCounter {
+			if entries[i].Index >= maxSafeCounter {
 				return nil, errs.Detail(ErrCorrupt, "index %d exceeds bound %d", entries[i].Index, maxCounter)
 			}
 			want++
@@ -166,7 +166,7 @@ func (l *raftLog) append(entries []Entry) error {
 	if entries[0].Index != l.lastIndex+1 {
 		return errs.Detail(ErrUnavailable, "append at %d after %d", entries[0].Index, l.lastIndex)
 	}
-	if last := entries[len(entries)-1].Index; last > maxCounter {
+	if last := entries[len(entries)-1].Index; last >= maxSafeCounter {
 		return errs.Detail(ErrTooLarge, "append index %d exceeds bound %d", last, maxCounter)
 	}
 	// A term regression makes the persisted log unrecoverable: startup rejects

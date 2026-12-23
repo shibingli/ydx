@@ -54,7 +54,7 @@ func main() {
 | 低 RTO | MANIFEST 分片 + 段摘要 + 检查点侧车，启动不扫描全部历史；恢复与索引重建使用 256 KiB 缓冲顺序扫描，而非每条记录两次位置读 |
 | 事务 | 日志级 ACID；快照隔离；声明键的 Serializable OCC |
 | 加密 | AES-256-GCM / SM4-GCM；HKDF 派生；KCV 检测同 ID 换钥 |
-| 元数据认证 | 可选显式密钥或加密密钥环派生；META/锚点/TAIL/`BACKUP.snap` 的截断 HMAC-SHA256 |
+| 元数据认证 | 可选显式密钥或加密密钥环派生；META/锚点/TAIL/`.idx`/`.bak`/`BACKUP.snap` 与 v9 MANIFEST `.mac` 的截断 HMAC-SHA256 |
 | 持久高水位 | 可选独立双槽 `TAIL`；外部截断或旧副本回滚返回 `ErrLSNRollback`，默认关闭 |
 | 压缩 | 内置记录级 flate；可通过 `Codec` 接口注册 zstd 等其他算法 |
 | 去重 | 段内内容去重 + `AppendOnce` 幂等 LRU |
@@ -67,6 +67,119 @@ func main() {
 | 保留 | 自动保留（年龄/总量），严格从最旧段开始 |
 | 读取 | `Reader`/`Follow`/`Scan`/`Query`/`ReadInto`，并发读；随机读 1 alloc；封段与活动段的 Key 索引都会直接服务精确查询，旧侧车按需重建 |
 | 只读 | 共享目录锁；除缺失锁文件外不写入、不截断、不删除 |
+
+## 磁盘格式版本（统一，强制）
+
+所有磁盘产物——段头、MANIFEST 记录、META 槽、恢复锚点、TAIL 槽、`.idx` 侧车、
+`.bak` 标记与 `BACKUP.snap`——共享同一个 `FormatVersion`（当前 **9**），并在各自
+`flags` 的最高位写统一标记 `formatFlagUnified`。不再有按产物各自编号的版本号。
+
+- **写方**总是写当前最高版本；无 MAC 时只清认证标志，不降版本。
+- **读方**接受 `[FormatVersion-3, FormatVersion]`（当前 `[6, 9]`）；窗口之外、
+  缺少统一标记或未知 `flags` 一律 `ErrUnsupported` 失败关闭。
+- 统一之前的分散版本（META v3、侧车 v3、锚点 v2、`BACKUP.snap` v8 等）不在读取
+  范围内：本仓库不携带历史数据，旧目录需用旧版本导出后重建。
+- 任何格式变更必须提升 `FormatVersion`、为窗口内每个旧版本保留解码分支、新增
+  “旧版本可读、窗口外拒绝、写方写最高版本”的测试，并同步本文档与 `docs.go`。
+- 实现与常量见 `format.go`；框架级规则见仓库根 `CLAUDE.md` §3。
+
+### 备份双版本
+
+`BACKUP.snap`、`.bak` 标记与 MANIFEST 记录同时携带两个版本：
+
+- **`FormatVersion`**（容器格式版本）：描述字节布局、尾部与标志位置；当前 **9**。
+- **`BackupDataVersion`**（备份数据语义版本）：描述分段/LSN/高水位/缺口字段的含义
+  与恢复规则；当前 **2**，存放在快照头部保留区（`bsOffReserved`）、`.bak` 标记的
+  保留字段与每条 MANIFEST 记录的保留字段。同一 MANIFEST 内所有记录的数据版本必须
+  一致。
+
+两者独立演进：布局变化提升 `FormatVersion`，数据语义变化提升 `BackupDataVersion`，
+两者都变则同时提升。写方总是写两者最高值；读方分别接受
+`[FormatVersion-3, FormatVersion]` 与
+`[max(1, BackupDataVersion-3), BackupDataVersion]`，任一越界都以 `ErrUnsupported`
+失败关闭。不得用其中一个版本代替另一个。
+
+数据版本迁移：提升 `BackupDataVersion` 时必须为兼容窗口内的每个旧版本保留转换器
+（`convertManifestDataVersion` / `convertBackupSetDataVersion`），且只允许提升到
+当前版本；目标为其它版本、来源为窗口外或未来版本都返回 `ErrUnsupported`，不得
+panic。`v1→v2` 是恒等转换：v2 只增加持久见证与强制校验，不改变任何字段含义或恢复
+规则。可写 `Open` 对旧数据版本先转换、再随格式版本重写全部分片（迁移摘要必须与
+转换后的视图一致）；只读 `Open` 允许读取旧数据版本且不重写。`EncodeBackupSet` 先
+转换显式旧数据版本再写当前版本，未设置（0）按当前版本处理；恢复接受窗口内的旧数据
+版本并在发布前转换。捕获要求 MANIFEST 视图已是当前数据版本，否则 poison 并拒绝
+发布；数据版本达到 3 起还要求 MANIFEST 持久证据。
+
+严格性例外：`.bak` 标记只接受**当前**容器版本与当前数据版本，旧标记视为过期并触发
+安全重传（标记是可再生成的凭据，不做就地迁移）。恢复会把窗口内的旧段头迁移为当前
+版本、丢弃无法在恢复密钥策略下认证/解码的旧侧车，并写出当前版本的 META、锚点与
+TAIL。
+
+### 低版本升级迁移
+
+提升 `FormatVersion` 时，必须在对外提供写入前完成迁移：
+
+1. 读取并校验旧版本全部产物（仅在兼容窗口内）。
+2. 重写可变元数据与索引（META、锚点、TAIL、MANIFEST、侧车）到新版本；`.bak` 标记
+   是可再生成的凭据，按当前版本重新生成（旧标记先安全失效并触发重传）；
+   不可变封段保持只读，并在窗口内继续按旧版本读取，不做原地改写。
+3. 迁移后做本地全量校验：`walID`、`firstLSN`/`nextLSN`/`nextSeq`/`commitSeq`、分段
+   摘要与侧车索引必须与迁移前一致。实现先校验编码结果再替换：MANIFEST 使用暂存分片，
+   重写后重读规范摘要并校验每个 `.mac` 标签，摘要或标签不一致会恢复旧分片；META/
+   锚点/TAIL/侧车在写入前校验编码字节。校验失败时保持旧数据并拒绝服务；若进程在替换
+   过程中崩溃，遗留的 `.rebuild` 标记会让下一次 `Open` 回退目录扫描重建。
+4. 多副本组件（如 raft）必须在每个副本完成迁移后收集 `MigrationReport`，用
+   `CompareMigrationReports`/`CompareMigrationReportGroups` 确认所有副本的
+   `ToFormatVersion`/`ToBackupDataVersion` 一致且没有 `Pending` 迁移后才切换。
+   WAL 内容摘要、walID、LSN 与分段布局在独立副本间天然不同，不能用于跨副本相等
+   判断；数据一致性由上层共识/状态机负责。
+5. 切换后不再写旧版本；旧版本产物只读，直到被保留策略回收。
+
+当前统一版本为 9，兼容窗口为 `[6, 9]`。v8→v9 的迁移已实现：读取并校验 v6–v8
+记录后，以 v9 重写全部分片并生成 `.mac` 标签流，随后重读规范摘要并逐条校验
+`.mac` 才对外服务；摘要不一致或认证失败会恢复暂存分片，旧分片保持权威。迁移测试
+覆盖 8→9（含 MAC、检查点摘要与旧数据版本 1）、窗口边界 6/9 与窗口外拒绝。
+
+### 迁移报告与多副本校验
+
+`Open` 成功后可通过 `(*WAL).MigrationReport()` 取得 `MigrationReport`：
+
+```go
+r := w.MigrationReport()
+fmt.Println(r.FromFormatVersion, r.ToFormatVersion,
+    r.FromBackupDataVersion, r.ToBackupDataVersion,
+    r.Migrated, r.Pending, r.ManifestDigest)
+```
+
+- `From*` 是本次 Open 观测到的最低旧版本；没有旧产物时为 0。
+- `ToFormatVersion` 恒为本构建的 `FormatVersion`；`ToBackupDataVersion` 是目录
+  当前的数据语义版本（只读打开旧数据时可能仍是旧版本）。
+- `Migrated` 表示可写 Open 实际重写了旧产物或转换了数据版本；`Pending` 表示
+  观测到旧产物但因只读打开未迁移。`Pending` 的目录不能参与副本切换。
+- `ManifestDigest` 是 Open 完成时 MANIFEST 视图 + META + TAIL + 分段摘要的规范
+  SHA-256，只用于同一目录迁移前后或副本拷贝的本地校验；不同副本独立创建时
+  walID、LSN、分段布局不同，摘要天然不同，**不得**用于跨副本相等判断。
+- 多副本升级流程：逐个副本以可写方式 Open → 收集每个副本的报告 →
+  `CompareMigrationReports` 校验目标版本一致且没有待迁移 → 全部一致后切换。
+  数据一致性由上层（如 Raft 日志/状态机）校验；本 API 只证明“所有副本都已升级
+  到同一格式/数据版本”。
+
+```go
+reports := []wal.MigrationReport{report1, report2, report3}
+if err := wal.CompareMigrationReports(reports); err != nil {
+    // errors.Is(err, wal.ErrMigrationMismatch)
+}
+```
+
+`CompareMigrationReports` 只比较 `ToFormatVersion`/`ToBackupDataVersion` 并确认
+每份报告已完成迁移（`Pending=false`，观测到旧版本时必须 `Migrated=true`）；
+`ManifestDigest`、walID、LSN 与分段布局不参与比较。多组场景使用
+`CompareMigrationReportGroups`：每个副本一份“组 → 报告”映射，任一副本缺组即报错。
+
+```go
+if err := wal.CompareMigrationReportGroups(replica1, replica2, replica3); err != nil {
+    // 缺组或版本不一致
+}
+```
 
 ## 持久性语义
 
@@ -139,7 +252,7 @@ w, _ := wal.Open(dir,
 
 - 压缩率不足时自动存原文；解压输出必须精确等于原始 `keyLen+dataLen`。
 - 内容去重只引用**同一活动段内**更早的普通记录，轮转/截断天然安全。
-- v1 格式禁止事务内写去重引用；事务记录按普通记录存储，之后未开启事务的
+- 当前统一格式禁止事务内写去重引用；事务记录按普通记录存储，之后未开启事务的
   `Append` 仍可把已提交的事务记录作为去重目标。
 - `AppendOnce` 命中相同内容返回原 LSN 与 `duplicate=true`；内容不同返回
   `ErrIdempotencyConflict`。幂等窗口仅内存，重启清空。
@@ -187,9 +300,9 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   更少目标 I/O；`Stats.BackupVerifyCRCReads` 与 `Stats.BackupVerifyCacheHits`
   暴露完整读取与复用次数。
 - 当源的 `nextLSN`/`commitSeq` 高于最后封段（NoSync 尾部丢失或已接受缺口）时，
-  `BACKUP.snap` 使用 v5–v8 tail 变体，保留源高水位并把尾区间写入 `Gaps`。恢复后的
-  META/TAIL 从该高水位继续，绝不复用已确认 LSN；旧读者对这些版本返回
-  `ErrUnsupported`，不会静默恢复到较低水位。没有尾缺口时仍写 v1–v4，保持兼容。
+  `BACKUP.snap` 在统一版本下用 flags 记录 tail 高水位、把尾区间写入 `Gaps`。恢复后的
+  META/TAIL 从该高水位继续，绝不复用已确认 LSN；窗口外版本返回 `ErrUnsupported`，
+  不会静默恢复到较低水位。没有尾缺口时字段为零，不改变版本。
 - 备份待办使用按到期时间排序的堆与 O(1) 待办计数，封段与唤醒不再扫描全部条目。
 - 自动保留必须看到匹配当前 `Backup.Target()` 的有效 `.bak`；目标实现
   `BackupVerifier` 时还要通过 `Verify`（目标对象存在且大小/CRC/walID 匹配）才
@@ -206,7 +319,7 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
   同时拒绝重叠的分段 LSN 区间与缺少活动 KCV 的加密集合，避免发布无法打开或
   记录归属含糊的恢复集。
   `RestoreBackup` 在还原后直接 `Open`。加密备份不需要在还原阶段提供密钥，
-  打开时用 KCV 校验密钥是否正确。启用元数据 MAC 时 `BACKUP.snap` 为 v2 并带
+  打开时用 KCV 校验密钥是否正确。启用元数据 MAC 时 `BACKUP.snap` 置认证标志并带
   认证标签：`DecodeBackupSet`/`RestoreDir` 失败关闭，需使用
   `DecodeBackupSetWithMetadataKey`/`RestoreDirWithMetadataKey`，或给
   `RestoreBackup` 传入相同密钥选项。
@@ -269,47 +382,69 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 - `WithMetadataKey([]byte)` 提供至少 16 字节显式密钥，经 HKDF-SHA256（info
   `ydx/wal/metadata`）扩展后启用认证；`WithMetadataMAC(true)` 为加密 WAL 从每个
   主密钥经同一 HKDF 派生元数据密钥。密钥绝不持久化。
-- 认证对象：META 槽（v3）、恢复锚点（v2）、TAIL（存在密钥时）、`BACKUP.snap`
-  （v2/v4/v6/v8）、`.idx` 侧车（v3）与 `.bak` 备份标记（v2）。标签为截断到 24 字节的
-  HMAC-SHA256：META 标签放在原保留区 100..124，锚点、快照与侧车标签追加在 CRC 之后，
-  `.bak` v2 把标签放在旧 CRC 位置并追加新 CRC；**既有 META 槽大小不变**。
+- 认证对象：MANIFEST（v9 每分片 `.mac`）、META 槽、恢复锚点、TAIL、`.idx` 侧车、
+  `.bak` 标记与 `BACKUP.snap` 共享统一 `FormatVersion`；是否带 MAC 由各产物 `flags`
+  的认证位表示，不再用版本号区分。标签为截断到 24 字节的 HMAC-SHA256：META 标签放在
+  原保留区 100..124，锚点、快照与侧车标签追加在 CRC 之后，`.bak` 把标签放在 CRC 之前
+  并让 CRC 覆盖标签，MANIFEST 标签写入独立 `.mac` 旁挂文件；**既有槽、120 字节记录
+  步长与文件大小不变**。
+- MANIFEST v9 `.mac`：每个 `NNNNNNNN.mf` 对应 `NNNNNNNN.mac`，头部 24 字节（magic
+  `YDXMFM01`、`FormatVersion`、`flags`（统一位 + MAC 位）、分片索引、活动密钥 ID、
+  头部 CRC），其后每条记录一个 24 字节标签。标签域分离为
+  `ydx/wal/manifest/mac/v1`，输入绑定 `分片索引 || 记录索引 || 活动密钥 ID || 记录
+  字节`，因此重排记录、跨分片搬移或改写头部字段都会校验失败。记录 `flags` 的 bit 6
+  表示该分片带 `.mac`；写方仅在启用元数据 MAC 时置位并写旁挂文件，无密钥时不写、
+  不置位。追加、轮转、压缩、重写与迁移全部生成一致的分片/标签对；迁移后先校验
+  `.mac` 再切换。
+- 读方：启用 MAC 时逐分片校验 `.mac` 与每条标签。CRC、分片索引、密钥 ID 不符或
+  标签数量多于记录数时以 `ErrAuth` 失败关闭；标签数量少于记录数（分片 fsync 与
+  `.mac` fsync 之间的崩溃窗口）只让 MANIFEST 未认证，回退目录扫描并由可写打开重建。
+  `.mac` 完全缺失同样只使 MANIFEST 未认证，绝不误判为损坏。认证成功的
+  MANIFEST 是可信见证：分段成员、退休水位、封印同步证据与 `firstLSN`/`commitSeq`
+  可来自它并驱动恢复快路径；未认证的 MANIFEST 仍不得驱动成员、退休、删除或水位。
 - 覆盖字段：`walID`、`firstLSN`、`nextLSN`、`commitSeq`、`gapFloor`、
-  `generation`、`activeKeyID`、KCV、加密/可串行化/哈希标志、TAIL 的全部字段，
+  `generation`、`activeKeyID`、KCV、加密/可序列化/哈希标志、TAIL 的全部字段，
   以及备份集的 LSN/seq/walID/分段摘要。锚点标签覆盖头部、缺口列表与 CRC。
-- 版本兼容：新读者接受旧的仅 CRC v1/v2 META、v1 锚点与 v1 `BACKUP.snap`，并在
-  下一次写入时升级；旧 v0.3.13 读者看到 v3 META / v2 锚点或快照会得到
-  `ErrUnsupported`，不会误读。v3 META 缺少密钥、标签错误，或已认证槽之上出现更新
-  却未认证的槽，均以 `ErrAuth` 失败关闭，绝不回退到仅 CRC。
-- 边界与缓解：MANIFEST 记录与段头仍是 CRC-only，完整认证需要后续格式版本。启用
-  元数据 MAC 且存在已认证 META/锚点时，MANIFEST 只作为分段摘要提示：其
-  `firstLSN`/`commitSeq` 不再被采纳，退休声明被忽略，不能驱动分段删除；未认证 v1
-  锚点会被视为空槽并在下一次持久化时用两个 v2 槽覆盖，绝不把伪造水位签入 v2；
-  已认证锚点上的 DurableHighWater 粘性位在重放旧 META 时仍保留，TAIL 被删除会
-  失败关闭。单槽标签/CRC 撕裂会回退到另一已认证槽，只有两个槽都不可用才拒绝。
-  `WithMetadataKey` 只认证元数据，不认证明文记录体；需要内容完整性时必须启用
-  `WithEncryption` 并配合 `WithMetadataMAC(true)`。
-- `.bak` v2 只在启用元数据 MAC 时写入；MAC 目录中的 v1 标记被视为过期并触发安全
-  重传。标记只证明本 WAL 曾观察到上传成功，目标对象是否仍存在仍需
+- 版本兼容：读写遵循统一规则——写方写 `FormatVersion`，读方接受
+  `[FormatVersion-3, FormatVersion]`。窗口外、缺少统一标记或未知 `flags` 一律
+  `ErrUnsupported`；已认证槽缺少密钥、标签错误，或同一版本上出现未认证的更新槽，
+  均以 `ErrAuth` 失败关闭，绝不回退到仅 CRC。
+- 边界与缓解：v9 MANIFEST 记录与 `.mac` 标签绑定，逐条 HMAC 校验；无 `.mac` 的分片
+  视为未认证，其成员、退休、封印同步证据与水位一概来自目录扫描与已认证
+  META/锚点，因此伪造的仅含退休记录的分片既不能隐藏分段、也不能驱动删除或抬高水位。
+  已认证 MANIFEST 本身可作为无 META/锚点时的见证，但它不提供单调性：重放旧但合法的
+  MANIFEST 仍需与 `WithDurableHighWater(true)` 搭配检测。窗口外版本、未知记录或头部
+  flags、截断的旧 YDRWAL01 分段均以 `ErrUnsupported` 失败关闭，不会被删除或按当前
+  格式重建；`SetActiveKey` 会把全部已认证侧车与 MANIFEST 的 `.mac` 标签流立即重签为
+  新活动密钥，使旧密钥可在轮换后立即退役。未认证的锚点会被视为空槽
+  并在下一次持久化时用两个已认证槽覆盖，绝不把伪造水位签入认证槽；已认证锚点上的
+  DurableHighWater 粘性位在重放旧 META 时仍保留，TAIL 被删除会失败关闭。单槽标签/CRC
+  撕裂会回退到另一已认证槽，只有两个槽都不可用才拒绝。`WithMetadataKey` 只认证元数据，
+  不认证明文记录体；需要内容完整性时必须启用 `WithEncryption` 并配合
+  `WithMetadataMAC(true)`。
+- `.bak` 在启用元数据 MAC 时置认证标志并写标签；MAC 目录中无认证标志的标记被视为
+  过期并触发安全重传。标记只证明本 WAL 曾观察到上传成功，目标对象是否仍存在仍需
   `BackupVerifier`。
 - 提供密钥时，META 与锚点同时校验；锚点缺失不降低 META 的认证要求；删除全部已认证
-  元数据副本会拒绝自动修复（`ErrAuth`）。**把全部 META 槽替换为自洽的仅 CRC v2
-  槽同样失败关闭**，不会进入恢复删段或把伪造状态重签为 v3。需要一次性升级 MAC
-  之前的非空目录时，必须显式传入 `WithAllowUnauthenticatedMetadata(true)`。
+  元数据副本会拒绝自动修复（`ErrAuth`）。**把全部 META 槽替换为自洽的仅 CRC 槽
+  （同一版本、无认证标志）同样失败关闭**，不会进入恢复删段或把伪造状态重签为认证
+  槽。需要一次性升级无 MAC 的非空目录时，必须显式传入
+  `WithAllowUnauthenticatedMetadata(true)`。
 - 提供密钥时，`DecodeBackupSetWithMetadataKey`、`RestoreDirWithMetadataKey` 与
-  `RestoreBackup` 拒绝 v1（仅 CRC）`BACKUP.snap`，返回 `ErrAuth`；未认证旧式恢复
-  必须显式使用不带密钥的 `DecodeBackupSet`/`RestoreDir`。启用 MAC 的备份快照
-  会携带 `DurableHighWater` 与已认证元数据，恢复后直接写 v3 META/v2 锚点/TAIL。
-- 启用 MAC 后，v1/v2 `.idx` 侧车视为不可信并从分段重建，v3 侧车标签错误同样拒绝，
-  避免合法 CRC 的侧车静默隐藏 `Query` 结果。
+  `RestoreBackup` 拒绝未认证的 `BACKUP.snap`，返回 `ErrAuth`；显式无密钥恢复必须
+  使用不带密钥的 `DecodeBackupSet`/`RestoreDir`。启用 MAC 的备份快照会携带
+  `DurableHighWater` 与认证标志，恢复后写统一版本的 META/锚点/TAIL。
+- 启用 MAC 后，无认证标志的 `.idx` 侧车视为不可信并从分段重建，认证标签错误同样
+  拒绝，避免合法 CRC 的侧车静默隐藏 `Query` 结果。
 - MAC 本身不提供单调性，检测“旧但合法的元数据重放”需要同时启用
-  `WithDurableHighWater(true)`。密钥轮换会重写两个 META 槽、两个锚点槽与两个
-  TAIL 槽；在同时加载新旧密钥打开后，用 `SetActiveKey(当前 ID)` 可强制完成重写，
-  之后才能退役旧密钥。
-- `BackupNow` 在启用 MAC 时写出 v2 `BACKUP.snap`。`DecodeBackupSet` 对此类快照
-  失败关闭；使用 `DecodeBackupSetWithMetadataKey`、`RestoreDirWithMetadataKey`，
-  或给 `RestoreBackup` 传入相同密钥选项（`WithMetadataKey`，或
-  `WithEncryption` + `WithMetadataMAC(true)`）完成校验与还原。错误密钥返回
-  `ErrAuth`。
+  `WithDurableHighWater(true)`。密钥轮换会重写两个 META 槽、两个锚点槽、两个
+  TAIL 槽与全部已认证侧车；在同时加载新旧密钥打开后，用 `SetActiveKey(当前 ID)`
+  可强制完成重写，之后才能退役旧密钥。
+- `BackupNow` 在启用 MAC 时写出带认证标志的 `BACKUP.snap`。`DecodeBackupSet`
+  对此类快照失败关闭；使用 `DecodeBackupSetWithMetadataKey`、
+  `RestoreDirWithMetadataKey`，或给 `RestoreBackup` 传入相同密钥选项
+  （`WithMetadataKey`，或 `WithEncryption` + `WithMetadataMAC(true)`）完成校验与
+  还原。错误密钥返回 `ErrAuth`。
 
 ## 主要选项
 
@@ -372,6 +507,10 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 
 ## 已知限制
 
+> 本节编号条目保留历史演进说明；其中出现的 META v2、侧车 v1/v2、`BACKUP.snap`
+> v5–v8 等版本号均早于格式统一，仅用于理解旧目录，当前写方只写统一
+> `FormatVersion`。
+
 1. **最高创建段缺失且没有持久 lastLSN**：即使默认自愈，若最高创建分段只有
    kind=5（存在性）而没有 kind=1 的 `lastLSN` 证据，继续写入可能复用已分配的
    LSN，因此仍返回 `ErrMissingSegment`。请从备份恢复或提供外部高水位证据。
@@ -391,19 +530,19 @@ err := w.BackupNow(ctx) // 轮转活动段并等待其备份完成
 5. **缺口集合上限**：恢复锚点最多保存 1024 个缺口区间，超出后坍缩为水位并置
    `Stats.RecoveryGapDegraded`。默认 `WithAutoRepair(true)` 会接受新缺口并通过
    `Stats.RecoveryMissingLSNs`/`ErrorHandler` 报告；严格审计可设置
-   `WithAutoRepair(false)` 恢复 v1 拒绝行为，或显式 `WithAllowLSNGaps(true)`。
+   `WithAutoRepair(false)` 恢复严格拒绝行为，或显式 `WithAllowLSNGaps(true)`。
 6. **Windows 目录项持久性**：平台不提供目录 fsync；依赖 MANIFEST kind=5/kind=1、
    META 双副本与恢复锚点。
 7. **Close 与读者**：Close 释放目录锁但不等待读者；跨进程删除可能影响存活 Reader。
 8. **控制请求**：`Sync`/`Rotate`/`SetActiveKey`/`Truncate` 无 ctx 参数，队列满时按背压等待。
 9. **KeyIndex**：可选内存索引。完整、未溢出的索引直接按 LSN 列表读取；索引缺失、
    旧格式、检查点前缀或溢出时只扫描/重建**该分段**，不再回退全 WAL 线性扫描。
-   重建成功会原子升级 `.idx`；溢出段按查询目标 Key 做单段扫描。侧车 v2 持久化
+   重建成功会原子升级 `.idx`；溢出段按查询目标 Key 做单段扫描。侧车在统一版本下持久化
    每段用户记录的稠密偏移表（受 `maxDenseRecords` 限制），精确 Key 命中优先按
    精确偏移一次位置读取；查询按有界窗口复制 LSN，不会整表复制。缺失或不可用的
    侧车按分段负缓存，随机读不会重复 `open/stat/decode`；索引重建或侧车重写会清除
-   该缓存。新读取方接受 v1（无稠密偏移/无同步标志）、v2 与 v3（带元数据 MAC）
-  侧车；启用 MAC 时只信任通过 v3 标签校验的侧车。
+   该缓存。窗口内统一版本、带统一标记的侧车均可读取；启用 MAC 时只信任带认证
+  标志且标签校验通过的侧车，其余从分段重建。
    **检查点侧车只携带稀疏索引与稠密偏移，不复制 Key 索引**：检查点不再为复制整个
    键映射而阻塞写入方，侧车也不再随唯一键数量放大；活动段查询仍直接使用内存索引，
    从检查点侧车恢复的封段查询按需重建该分段索引，绝不静默少返回。

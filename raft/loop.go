@@ -534,6 +534,15 @@ func (n *Node) step(m *Message) {
 		n.metrics.messagesDropped.Add(1)
 		return
 	}
+	// A single frame must not be able to consume the term space. Legitimate
+	// terms grow by one per election; anything beyond maxTermJump is a fault or
+	// an attack and is dropped before it can advance n.term. | 单条帧不得耗尽任期
+	// 空间。合法任期每次选举只加一；超过 maxTermJump 的只能来自故障或攻击，在推进
+	// n.term 之前丢弃。
+	if m.Term > n.term && m.Term-n.term > maxTermJump {
+		n.metrics.messagesDropped.Add(1)
+		return
+	}
 	if m.Term < n.term {
 		// Stale requests and most stale responses are ignored. Pre-vote replies
 		// echo the responder's term, which may legitimately lag the candidate,
@@ -545,6 +554,14 @@ func (n *Node) step(m *Message) {
 		default:
 			return
 		}
+	}
+	if m.Term > n.term && n.inVoteLease(m) {
+		// A live leader was heard from within the minimum election timeout.
+		// Adopting the higher term here would depose that leader on behalf of a
+		// partitioned or stale candidate. | 在最小选举超时内收到过存活领导者的消息。
+		// 此处采纳更高任期会让被分区或过期的候选者罢免该领导者。
+		n.metrics.messagesDropped.Add(1)
+		return
 	}
 	if m.Term > n.term {
 		switch m.Type {

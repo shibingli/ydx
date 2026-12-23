@@ -1201,13 +1201,16 @@ type TCPTransportOptions struct {
 	// 应提高该值。
 	MaxConns int
 	// FrameMaxAge enables HMAC-covered frame freshness and replay rejection.
-	// Zero disables it. A positive value is the accepted clock window; frames
-	// carry a timestamp and a sender-wide monotonic counter. SharedSecret is
-	// required, and every peer must understand the auth frame flag; enable it
-	// only after the whole cluster is upgraded. | FrameMaxAge 启用 HMAC 覆盖的帧
-	// 新鲜度与重放拒绝。零值关闭；正值是接受的时钟窗口；帧携带时间戳与发送方全局
-	// 单调计数器。必须配置 SharedSecret，且所有对端都要理解 auth 帧标志；请在全集群
-	// 升级后再启用。
+	// Zero selects a five-minute window whenever a secret is configured; a
+	// negative value disables the check explicitly. A positive value sets the
+	// accepted clock window; frames carry a timestamp and a sender-wide
+	// monotonic counter. SharedSecret or GroupSecrets is required, and every
+	// peer must understand the auth frame flag, so finish upgrading the whole
+	// cluster before relying on a custom value. | FrameMaxAge 启用 HMAC 覆盖的帧
+	// 新鲜度与重放拒绝。配置密钥时零值选择五分钟窗口；负值显式关闭检查。正值设置
+	// 接受的时钟窗口；帧携带时间戳与发送方全局单调计数器。必须配置 SharedSecret 或
+	// GroupSecrets，且所有对端都要理解 auth 帧标志，因此自定义值应在全集群升级完成后
+	// 使用。
 	FrameMaxAge time.Duration
 	// DerivePerGroupKeys derives one HKDF-SHA256 HMAC subkey per Raft group from
 	// SharedSecret, using the info string "raft/group/<group>". The group ID is
@@ -1258,11 +1261,10 @@ func NewTCPTransport(opts TCPTransportOptions) (*TCPTransport, error) {
 	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
 		return nil, errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
 	}
-	if opts.FrameMaxAge < 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge must not be negative")
-	}
-	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret or GroupSecrets")
+	frameAge, err := resolveFrameMaxAge(opts.FrameMaxAge,
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0)
+	if err != nil {
+		return nil, err
 	}
 	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
@@ -1272,7 +1274,7 @@ func NewTCPTransport(opts TCPTransportOptions) (*TCPTransport, error) {
 		return nil, err
 	}
 	backend := &tcpBackend{tlsConfig: opts.TLSConfig, timeout: opts.DialTimeout}
-	st, err := newStreamTransport(backend, opts.ListenAddr, keys, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, opts.FrameMaxAge)
+	st, err := newStreamTransport(backend, opts.ListenAddr, keys, opts.Queue, opts.MaxFrameBytes, opts.MaxConns, opts.DialTimeout, frameAge)
 	if err != nil {
 		return nil, err
 	}

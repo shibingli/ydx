@@ -102,6 +102,17 @@ Windows 上没有 gcc 时用 clang；不得因未指定 CC 就跳过 `-race`。
 - [ ] 没有外键、GORM 关联标签、cgo SQLite 驱动。
 - [ ] 基准只在 `benchmarks/*`。
 - [ ] 注释、日志、错误文案中英文同步。
+- [ ] 持久化产物与线格式使用组件的单一 `FormatVersion` 与统一标记；写方写最高版本，
+      读方接受向前 3 个小版本，窗口外 `ErrUnsupported`；格式变更已提升版本、保留旧
+      解码/迁移分支并新增兼容测试。
+- [ ] MANIFEST 在启用元数据密钥时由分片 `.mac` 认证，认证后才参与恢复决策；
+      未认证/缺失标签回退目录扫描，标签错误 `ErrAuth`。
+- [ ] 备份快照、`.bak` 标记与 MANIFEST 记录同时携带 `FormatVersion` 与
+      `BackupDataVersion`，两者独立校验；数据版本提升已提供窗口内全部转换器；
+      可写 Open/编码/恢复都走转换，目标非当前或来源非法失败关闭；低版本
+      升级已先迁移、本地校验通过，多副本已用 `wal.MigrationReport`/
+      `CompareMigrationReports` 确认目标版本一致且无 `Pending` 后才切换，切换后不再
+      写旧版本（细则见 `CLAUDE.md` §3“磁盘与线格式版本”）。
 
 `repotest` 会自动检查以上大部分规则；仍需人工确认语义与文档。
 

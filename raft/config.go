@@ -179,12 +179,15 @@ type Config struct {
 	// Default 1 MiB. | MaxBatchBytes 限制单条 AppendEntries 的负载字节数，默认 1 MiB。
 	MaxBatchBytes int
 	// MaxProposalBytes rejects a single proposal larger than this before it
-	// enters the log. Default 1 MiB. Keep it below the transport's frame/body
-	// limit (TCP/HTTP MaxFrameBytes/MaxBodyBytes; RDMA chunking has no slot
-	// limit) so an accepted entry can always be replicated. | MaxProposalBytes
-	// 在单条提案进入日志前拒绝超过该值的负载。默认 1 MiB。应低于传输的帧/请求体
-	// 上限（TCP/HTTP 的 MaxFrameBytes/MaxBodyBytes；RDMA 分块不受槽位限制），确保
-	// 已接受的日志项总能被复制。
+	// enters the log. Default 1 MiB minus one entry header, so it fits the
+	// default MaxBatchBytes. Keep it below the transport's frame/body limit
+	// (TCP/HTTP MaxFrameBytes/MaxBodyBytes; RDMA chunking has no slot limit) so
+	// an accepted entry can always be replicated. MaxBatchBytes must be at least
+	// MaxProposalBytes plus one entry header. | MaxProposalBytes 在单条提案进入日志前
+	// 拒绝超过该值的负载。默认为 1 MiB 减去一条日志项头，从而放入默认
+	// MaxBatchBytes。应低于传输的帧/请求体上限（TCP/HTTP 的
+	// MaxFrameBytes/MaxBodyBytes；RDMA 分块不受槽位限制），确保已接受的日志项总能被
+	// 复制。MaxBatchBytes 必须至少为 MaxProposalBytes 加一条日志项头。
 	MaxProposalBytes int
 	// MaxInflightMsgs caps pipelined AppendEntries messages per follower.
 	// Default 512; values above 1048576 are rejected. A deeper pipeline keeps
@@ -429,7 +432,10 @@ func (c *Config) defaults() {
 		c.MaxBatchBytes = 1 << 20
 	}
 	if c.MaxProposalBytes <= 0 {
-		c.MaxProposalBytes = 1 << 20
+		// Leave room for one entry header inside the default batch budget so the
+		// largest accepted proposal is always durably replicable. | 在默认批次预算内
+		// 预留一条日志项头的空间，使最大的已接受提案总能被持久复制。
+		c.MaxProposalBytes = (1 << 20) - entryOverhead
 	}
 	if c.MaxInflightMsgs <= 0 {
 		c.MaxInflightMsgs = 512
@@ -575,6 +581,16 @@ func (c *Config) validate() error {
 		// 跟随者永久无法追平。
 		return errs.Detail(ErrInvalidConfig, "MaxBatchBytes %d exceeds wire entry limit %d",
 			c.MaxBatchBytes, maxEntryBytes)
+	}
+	if c.MaxBatchBytes < c.MaxProposalBytes+entryOverhead {
+		// Every accepted proposal must fit one AppendEntries including its entry
+		// header. With equal default limits the largest proposals would be sent
+		// once and then dropped by the receiver's byte budget forever. | 每个被接受的
+		// 提案必须连同日志项头一起放入单条 AppendEntries。默认上限相等时，最大的提案
+		// 只会被发送一次，随后永远被接收方的字节预算丢弃。
+		return errs.Detail(ErrInvalidConfig,
+			"MaxBatchBytes %d must be at least MaxProposalBytes+%d (%d) | MaxBatchBytes 必须至少为 MaxProposalBytes+%d（%d）",
+			c.MaxBatchBytes, entryOverhead, c.MaxProposalBytes+entryOverhead, entryOverhead, c.MaxProposalBytes+entryOverhead)
 	}
 	if c.SnapshotChunkBytes < 0 {
 		return errs.Detail(ErrInvalidConfig, "SnapshotChunkBytes %d must not be negative",

@@ -389,9 +389,9 @@ func (w *WAL) writeBufferBatchMax(parts int) int {
 // 所有 WAL 共享：它取决于 CPU 与内存子系统，而非目录。
 var (
 	crcCalibrationOnce    sync.Once
-	crcCalibrationMin     int
+	crcCalibrationValue   atomic.Int64
 	memcpyCalibrationOnce sync.Once
-	memcpyCalibrationBps  int64
+	memcpyCalibrationBps  atomic.Int64
 )
 
 // calibratedCRCCombineMin measures the scan rate and the fixed combination
@@ -401,7 +401,23 @@ var (
 // 测量扫描速率与合并固定成本，推导出复用记录校验比二次扫描更便宜的记录大小。两个
 // 探针都在固定时间窗内运行，使粗糙的平台计时器也能给出可用比例。
 func calibratedCRCCombineMin() int {
+	// Start from the conservative default and calibrate in the background. The
+	// probes used to run synchronously on the first Open, adding roughly 20 ms
+	// of wall time before a single record could be written. The default is a
+	// safe threshold; later opens use the measured value. | 先使用保守默认值并在
+	// 后台标定。探针此前在首次 Open 同步运行，在写入第一条记录前增加约 20 ms 墙钟
+	// 时间。默认值是安全阈值；后续 Open 使用实测值。
 	crcCalibrationOnce.Do(func() {
+		crcCalibrationValue.Store(defaultCRCCombineBytes)
+		go calibrateCRCCombine()
+	})
+	return int(crcCalibrationValue.Load())
+}
+
+// calibrateCRCCombine performs the one-time probe and publishes the result. |
+// calibrateCRCCombine 执行一次性探针并发布结果。
+func calibrateCRCCombine() {
+	{
 		payload := make([]byte, 4<<20)
 		for i := range payload {
 			payload[i] = byte(i)
@@ -435,7 +451,7 @@ func calibratedCRCCombineMin() int {
 		elapsed = time.Since(start)
 		_ = sink
 		if scanBps <= 0 || combines == 0 || elapsed <= 0 {
-			crcCalibrationMin = defaultCRCCombineBytes
+			crcCalibrationValue.Store(defaultCRCCombineBytes)
 			return
 		}
 		combineCost := elapsed.Seconds() / float64(combines)
@@ -450,9 +466,8 @@ func calibratedCRCCombineMin() int {
 		if derived > maxCRCCombineBytes {
 			derived = maxCRCCombineBytes
 		}
-		crcCalibrationMin = derived
-	})
-	return crcCalibrationMin
+		crcCalibrationValue.Store(int64(derived))
+	}
 }
 
 // measureScan is an opaque scan so the calibration loop cannot fold the calls.
@@ -465,6 +480,16 @@ func measureScan(p []byte) uint32 { return checksum(p) }
 // 只测量一次复制带宽。
 func calibratedMemcpyBps() int64 {
 	memcpyCalibrationOnce.Do(func() {
+		memcpyCalibrationBps.Store(1 << 30)
+		go calibrateMemcpy()
+	})
+	return memcpyCalibrationBps.Load()
+}
+
+// calibrateMemcpy probes the copy bandwidth once in the background. |
+// calibrateMemcpy 在后台执行一次性复制带宽探针。
+func calibrateMemcpy() {
+	{
 		src := make([]byte, 64<<10)
 		dst := make([]byte, len(src))
 		for i := range src {
@@ -483,9 +508,8 @@ func calibratedMemcpyBps() int64 {
 		if bps < 1<<20 {
 			bps = 1 << 20
 		}
-		memcpyCalibrationBps = bps
-	})
-	return memcpyCalibrationBps
+		memcpyCalibrationBps.Store(bps)
+	}
 }
 
 // measureCopy prevents dead-store elimination in the bandwidth probe. |

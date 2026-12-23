@@ -220,6 +220,9 @@ func TestHTTPPerGroupKeysSignature(t *testing.T) {
 	ring := newFrameKeyring(secret, true)
 	tr, err := NewHTTPTransport(HTTPTransportOptions{
 		ID: 2, SharedSecret: secret, DerivePerGroupKeys: true,
+		// The test exercises signature selection, not frame freshness. |
+		// 本测试只验证签名密钥选择，不验证帧新鲜度。
+		FrameMaxAge: -1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1058,6 +1061,9 @@ func TestHTTPGroupSecretsSignature(t *testing.T) {
 	}
 	tr, err := NewHTTPTransport(HTTPTransportOptions{
 		ID: 2, GroupSecrets: map[GroupID][]byte{10: secretA},
+		// Signature selection only; freshness is covered separately. |
+		// 仅验证签名选择；新鲜度由单独用例覆盖。
+		FrameMaxAge: -1,
 	})
 	if err != nil {
 		t.Fatal(err)

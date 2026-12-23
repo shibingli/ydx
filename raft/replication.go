@@ -44,6 +44,17 @@ func (n *Node) maybeSendAppend(to NodeID) {
 		return
 	}
 	if next > n.log.lastIndex {
+		if pr.match < n.log.lastIndex {
+			// The final AppendEntries response for the suffix was lost, so next
+			// already passed the tail while match still lags. An empty append at
+			// the acknowledged position re-opens the acknowledgement path without
+			// resending entries; without it a sequential client (and a read-only
+			// workload waiting for the new leader's no-op) can stall forever. |
+			// 后缀的最后一条 AppendEntries 响应已丢失：next 已越过末尾而 match 仍落后。
+			// 在已确认位置发送空追加可重新打开确认路径，无需重发日志项；否则顺序客户端
+			// （以及等待新领导者 no-op 的纯读负载）可能永久停滞。
+			n.probeTail(to, next)
+		}
 		return
 	}
 	// Bound the source range before slicing. Otherwise a leader with a long log
@@ -534,6 +545,38 @@ func (n *Node) handleHeartbeatResp(m *Message) {
 		pr.match >= n.log.lastIndex {
 		n.sendTimeoutNow()
 	}
+}
+
+// probeTail sends an empty AppendEntries at the last position the leader
+// believes it has sent. It is the only way to recover a lost final
+// acknowledgement once next has advanced past the log tail: a follower that
+// already has the suffix acknowledges it, while a shorter or divergent follower
+// rejects with a hint that rewinds next and resends the real entries. Probing at
+// match instead would acknowledge only the old prefix and reset the heartbeat
+// rewind counter without making progress. | probeTail 在领导者认为已发送的最后
+// 位置发送空 AppendEntries。一旦 next 越过日志末尾，这是恢复丢失的最终确认的唯一
+// 方式：已拥有该后缀的跟随者会确认它，较短或分叉的跟随者会以提示拒绝并让 next 回退
+// 重发真实日志项。改在 match 处探测只会确认旧前缀，并重置心跳回退计数而不产生进展。
+func (n *Node) probeTail(to NodeID, next uint64) {
+	if next == 0 {
+		return
+	}
+	prev := next - 1
+	if prev > n.log.lastIndex {
+		prev = n.log.lastIndex
+	}
+	term, err := n.log.term(prev)
+	if err != nil {
+		return
+	}
+	n.send(Message{
+		Type:     MsgApp,
+		To:       to,
+		Term:     n.term,
+		LogIndex: prev,
+		LogTerm:  term,
+		Commit:   n.committed,
+	})
 }
 
 // heartbeatRound sends periodic heartbeats, starts a lease round when needed,

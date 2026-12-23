@@ -80,7 +80,7 @@ func (n *Node) handleSnapshot(m *Message) {
 			_ = os.Remove(stagedFile)
 		}
 	}()
-	if snap.Index == 0 || snap.Index > maxCounter || snap.Term == 0 || snap.Term > maxCounter ||
+	if snap.Index == 0 || snap.Index >= maxSafeCounter || snap.Term == 0 || snap.Term >= maxSafeCounter ||
 		snap.Term > m.Term {
 		n.send(Message{Type: MsgSnapResp, To: m.From, Term: n.term, Reject: true,
 			Index: n.committed, LogIndex: snap.Index})

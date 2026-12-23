@@ -69,6 +69,15 @@ type scanBase struct {
 	keyIndexOverflow bool
 	keyIndexComplete bool
 	atHeader         bool
+	// durable records that the scan base's confirmed range is backed by
+	// persisted evidence (a synced seal, a synced prefix or a MAC-verified
+	// sidecar), not by the opener's syncOnRotate assumption. A corrupt marker
+	// inside that range is proven acknowledged data, so it must fail instead of
+	// being truncated as a torn tail. | durable 记录扫描基线的已确认区间由持久证据
+	// （已同步封印、已同步前缀或 MAC 校验过的侧车）支撑，而不是打开方的
+	// syncOnRotate 假设。该区间内的损坏标记属于已证明的确认数据，必须失败而不是当作
+	// 撕裂尾截断。
+	durable bool
 }
 
 // scanCommit is the committed state at the last verified commit marker. | scanCommit
@@ -112,8 +121,24 @@ func (w *WAL) recover() error {
 		return err
 	}
 	w.meta = meta
-	man, manExists, manCorrupt, err := openManifest(w.dir, w.opts.manifestEnabled, w.opts.manifestShardRecords,
-		w.opts.manifestCompactRatio, w.opts.fileMode, w.opts.readOnly)
+	// A derived metadata key needs an identity for Open-time MANIFEST migration,
+	// before resolveEncryption publishes w.activeKeyID. META is the durable
+	// source of that identity; without it, the encryption ring's suggested key
+	// is the best available hint. An existing signed .mac header overrides a
+	// zero hint inside openManifest. | 派生元数据密钥在 resolveEncryption 发布
+	// w.activeKeyID 之前需要身份来完成打开期 MANIFEST 迁移。META 是该身份的持久
+	// 来源；没有 META 时，加密密钥环的建议密钥是最佳提示。openManifest 内已存在的
+	// 已签 .mac 头部会覆盖零提示。
+	manifestKeyIDHint := uint32(0)
+	if meta.hasState {
+		manifestKeyIDHint = meta.state.activeKeyID
+	}
+	if manifestKeyIDHint == 0 && w.opts.keyRing != nil {
+		manifestKeyIDHint = w.opts.keyRing.SuggestedActiveID()
+	}
+	man, manExists, manCorrupt, manAuthenticated, err := openManifest(w.dir, w.opts.manifestEnabled, w.opts.manifestShardRecords,
+		w.opts.manifestCompactRatio, w.opts.fileMode, w.opts.readOnly,
+		manifestAuth{mac: w.metaMAC, keyID: func() uint32 { return w.activeKeyID }, keyIDHint: manifestKeyIDHint})
 	if err != nil {
 		return err
 	}
@@ -182,17 +207,25 @@ func (w *WAL) recover() error {
 		anchorValid = false
 		w.anchor = nil
 	}
-	// MANIFEST records are CRC-only. Once an authenticated META or anchor
-	// exists, the manifest may be forged by anyone with directory write access;
-	// it must not drive retirement, deletion, or high-water adoption. A full
-	// directory scan replaces the manifest fast path in that mode. Plaintext
-	// directories, and the explicit one-time legacy migration, retain the old
-	// behavior. | MANIFEST 记录仅含 CRC。只要存在已认证 META 或锚点，任何具备目录写
-	// 权限的人都能伪造 MANIFEST；它不得驱动退休、删除或水位采纳。该模式下用完整
-	// 目录扫描取代 MANIFEST 快路径。明文目录与显式一次性旧目录迁移保留原行为。
-	authenticatedWitness := (metaValid && meta.macSeen) ||
-		(anchorValid && w.anchorFile != nil && w.anchorFile.macSeen)
-	manifestTrusted := !(w.metaMAC != nil && w.metaMAC.enabled && authenticatedWitness)
+	// A v9 MANIFEST authenticates every record with a per-shard .mac sidecar. In
+	// an authenticated directory a verified MANIFEST is a trustworthy witness:
+	// segment membership, retirement, synced-seal evidence and firstLSN/commitSeq
+	// may come from it and drive the fast path. A CRC-only MANIFEST (no .mac) is
+	// still forgeable and must not drive membership, retirement, deletion or
+	// high-water adoption; the directory scan remains authoritative. Without an
+	// authenticated witness the manifest is equally unsafe: it decides whether the
+	// directory looks empty, so a forged retire-only shard could hide every
+	// segment and bypass the no-witness downgrade gate. Plaintext directories (no
+	// metadata key) keep the CRC fast path. | v9 MANIFEST 用每分片的 .mac 旁挂文件
+	// 认证每条记录。已认证目录中通过校验的 MANIFEST 是可信见证：分段成员、退休、
+	// 封印同步证据与 firstLSN/commitSeq 可来自它并驱动快路径。仅含 CRC 的 MANIFEST
+	// （没有 .mac）仍可伪造，不得驱动分段成员、退休、删除或水位采纳；目录扫描仍是
+	// 权威。没有已认证见证时同样不能信任它：它决定目录是否为空，伪造一条仅含退休
+	// 记录的分片就能隐藏所有分段并绕过无见证降级门禁。无元数据密钥的明文目录保留
+	// CRC 快路径。
+	authenticatedDir := w.metaMAC != nil && w.metaMAC.enabled
+	manifestAuthenticated := manAuthenticated
+	manifestTrusted := !authenticatedDir || manifestAuthenticated
 	manifestUsable := manifestUsableRaw && manifestTrusted
 	stateFromAnchor := false
 	usedDirScan := false
@@ -204,7 +237,7 @@ func (w *WAL) recover() error {
 	var manSegs map[uint64]*segment
 	var manMaxSeq, manMaxCreated uint64
 
-	if w.opts.manifestEnabled && manExists && !manCorrupt {
+	if w.opts.manifestEnabled && manExists && !manCorrupt && manifestTrusted {
 		data := man.snapshot()
 		segs = data.segments
 		retired = &retiredSet{floor: data.retireFloor, m: data.retired}
@@ -237,35 +270,15 @@ func (w *WAL) recover() error {
 			if data.walIDSet && data.walID != state.walID {
 				return errs.Detail(ErrCorrupt, "MANIFEST walID does not match META | MANIFEST walID 与 META 不一致")
 			}
-			// MANIFEST records are CRC-only. When META is authenticated, an
-			// unauthenticated manifest must not advance the destructive truncation
-			// watermark or the commit sequence beyond the authenticated META, and
-			// must not exhaust the commit sequence. Fall back to a directory scan
-			// and ignore its retirement claims in that case. | MANIFEST 记录仅含
-			// CRC。META 已认证时，未认证 MANIFEST 不得把破坏性截断水位或提交序号推进到
-			// 已认证 META 之上，也不得耗尽提交序号。此时回退目录扫描并忽略其退休声明。
-			distrustManifest := w.metaMAC != nil && w.metaMAC.enabled && meta.macSeen &&
-				(data.firstLSN > state.firstLSN || data.commitSeq > state.commitSeq)
-			switch {
-			case !manifestTrusted:
-				// Keep the manifest's segment summaries for the fast path, but
-				// never let their watermarks, commit sequence or retirement claims
-				// drive deletion. | 保留 MANIFEST 的分段摘要以走快路径，但绝不让其
-				// 水位、提交序号或退休声明驱动删除。
-				manRetired = nil
-			case distrustManifest:
-				usedDirScan = true
-				manRetired = nil
-				manSegs = nil
-				manMaxSeq = 0
-				manMaxCreated = 0
-			default:
-				if data.firstLSN > state.firstLSN {
-					state.firstLSN = data.firstLSN
-				}
-				if data.commitSeq > state.commitSeq {
-					state.commitSeq = data.commitSeq
-				}
+			// This branch is only reached for a trusted manifest: a plaintext
+			// directory or one whose .mac tags verified. Adopting its watermarks
+			// preserves the fast path. | 只有可信 MANIFEST 会进入本分支：明文目录或
+			// .mac 标签已校验通过的目录。采纳其水位以保留快路径。
+			if data.firstLSN > state.firstLSN {
+				state.firstLSN = data.firstLSN
+			}
+			if data.commitSeq > state.commitSeq {
+				state.commitSeq = data.commitSeq
 			}
 		} else if data.walIDSet {
 			state.walID = data.walID
@@ -392,8 +405,16 @@ func (w *WAL) recover() error {
 			return errs.Detail(ErrAuth,
 				"authenticated and unauthenticated metadata copies disagree; refusing a downgrade | 已认证与未认证元数据副本不一致；拒绝降级")
 		}
-		if !metaAuthenticated && !anchorAuthenticated {
-			dataExists := len(segs) > 0 || state.nextLSN > state.firstLSN || state.commitSeq > 0
+		if !metaAuthenticated && !anchorAuthenticated && !manifestAuthenticated {
+			// Derive the evidence from directory truth and an authenticated
+			// MANIFEST only: a forged CRC-only retire shard must not make a
+			// non-empty directory look empty. Sidecars, authenticated manifests and
+			// backups survive a deletion of every .wal file and still prove prior
+			// data. | 证据只来自目录事实与已认证 MANIFEST：伪造的仅含 CRC 的退休分片
+			// 不得让非空目录看起来为空。侧车、已认证 MANIFEST 与备份即使所有 .wal 都被
+			// 删除也仍然证明曾经存在数据。
+			dataExists := len(segs) > 0 || state.nextLSN > state.firstLSN ||
+				state.commitSeq > 0 || w.recoveryArtifactsPresent()
 			if dataExists && !w.opts.allowUnauthenticatedMetadata {
 				return errs.Detail(ErrAuth,
 					"no authenticated metadata witness for a non-empty WAL; use WithAllowUnauthenticatedMetadata only for a one-time legacy upgrade | 非空 WAL 没有已认证元数据见证；仅一次性旧目录升级可显式启用 WithAllowUnauthenticatedMetadata")
@@ -401,9 +422,11 @@ func (w *WAL) recover() error {
 		}
 	}
 	// Deleting every authenticated metadata copy must not silently downgrade to
-	// a CRC-only auto-repair when the caller supplied a metadata key. | 调用方
-	// 提供元数据密钥时，删除全部已认证元数据副本不得静默降级为仅 CRC 的自动修复。
-	if w.metaMAC != nil && w.metaMAC.enabled && !metaValid && !anchorValid && len(segs) > 0 {
+	// a CRC-only auto-repair when the caller supplied a metadata key. An
+	// authenticated MANIFEST is itself a durable witness and may drive the
+	// repair. | 调用方提供元数据密钥时，删除全部已认证元数据副本不得静默降级为
+	// 仅 CRC 的自动修复。已认证 MANIFEST 本身就是持久见证，可以驱动修复。
+	if w.metaMAC != nil && w.metaMAC.enabled && !metaValid && !anchorValid && !manifestAuthenticated && len(segs) > 0 {
 		return errs.Detail(ErrAuth,
 			"authenticated metadata is missing; refusing to auto-repair from unauthenticated segments | 已认证元数据缺失；拒绝从未认证分段自动修复")
 	}
@@ -434,6 +457,8 @@ func (w *WAL) recover() error {
 	// META 或锚点可信时，任何分段的 baseLSN 都不得高于恢复出的 nextLSN：否则攻击者
 	// 可通过空段头抬高水位，并让它被签入 META/TAIL。崩溃前刚创建的分段等于恢复出的
 	// nextLSN，因此只拒绝严格超出。
+	authenticatedWitness := (metaValid && meta.macSeen) ||
+		(anchorValid && w.anchorFile != nil && w.anchorFile.macSeen)
 	if authenticatedWitness && state.nextLSN > 0 {
 		if err := validateSegmentBases(segs, state.nextLSN); err != nil {
 			return err
@@ -1035,9 +1060,58 @@ func (w *WAL) sweepOrphanSidecars() {
 	}
 }
 
+// recoveryArtifactsPresent reports whether the directory holds any file that
+// can only come from a WAL that once accepted data. It refuses a silent
+// downgrade to a "new empty WAL" when every authenticated witness and every
+// segment has been removed but sidecars, manifests or backups remain. |
+// recoveryArtifactsPresent 报告目录中是否存在只能由曾经接收数据的 WAL 产生的文件。
+// 当全部已认证见证与分段都被删除、但侧车/MANIFEST/备份仍在时，用它拒绝静默降级为
+// “全新空 WAL”。
+func (w *WAL) recoveryArtifactsPresent() bool {
+	entries, err := os.ReadDir(w.dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			if e.Name() == manifestDirName {
+				return true
+			}
+			continue
+		}
+		name := e.Name()
+		switch {
+		case strings.HasSuffix(name, segmentSuffix),
+			strings.HasSuffix(name, indexSuffix),
+			name == backupSnapshotName,
+			name == recoveryFileName,
+			name == metaFileName,
+			name == metaMirrorName:
+			return true
+		}
+	}
+	return false
+}
+
+// readSegmentMagic reads the first eight bytes of a segment file. | readSegmentMagic
+// 读取分段文件的前八个字节。
+func readSegmentMagic(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	var buf [8]byte
+	if _, err := io.ReadFull(f, buf[:]); err != nil {
+		return "", false
+	}
+	return string(buf[:]), true
+}
+
 // scanDirectory rebuilds segment summaries by reading the directory. | scanDirectory
 // 通过读取目录重建分段摘要。
 func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64, error) {
+	w.dirScanned = true
 	segs := make(map[uint64]*segment)
 	retired := newRetiredSet()
 	entries, err := os.ReadDir(w.dir)
@@ -1045,10 +1119,29 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 		return nil, nil, 0, 0, errs.WrapDetail(err, ErrStorage, "read directory | 读取目录失败")
 	}
 	var maxSeq uint64
-	var shortSeqs []uint64
+	type shortSegment struct {
+		seq  uint64
+		size int64
+	}
+	var shortSeqs []shortSegment
 	for _, e := range entries {
 		if !w.opts.readOnly && !e.IsDir() && isTempFileName(e.Name()) {
 			_ = os.Remove(filepath.Join(w.dir, e.Name()))
+			continue
+		}
+		if _, isIndex := parseSequence(e.Name(), indexSuffix); isIndex {
+			// A newer sidecar carries fields this binary cannot honor. Rebuilding
+			// it as the current version would silently downgrade acknowledged
+			// metadata, so the directory is treated as unreadable. | 更新的侧车
+			// 携带本二进制无法兑现的字段。按当前版本重建会静默降级已确认元数据，因此
+			// 把目录视为不可读。
+			sv, verr := sidecarVersionAt(filepath.Join(w.dir, e.Name()))
+			if errors.Is(verr, ErrUnsupported) {
+				return nil, nil, 0, 0, verr
+			}
+			if verr == nil && sv < FormatVersion {
+				w.sawOldSidecars = true
+			}
 			continue
 		}
 		seq, ok := parseSequence(e.Name(), segmentSuffix)
@@ -1065,7 +1158,7 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 			// highest such file can be discarded; anything else is corruption. |
 			// 短于段头的文件是段头尚未持久化就崩溃的创建过程，从未接受记录；
 			// 仅最高序号的这种文件可丢弃，其它情况属于损坏。
-			shortSeqs = append(shortSeqs, seq)
+			shortSeqs = append(shortSeqs, shortSegment{seq: seq, size: info.Size()})
 			continue
 		}
 		seg, err := w.summaryFromFile(seq, info.Size())
@@ -1078,11 +1171,41 @@ func (w *WAL) scanDirectory() (map[uint64]*segment, *retiredSet, uint64, uint64,
 		}
 	}
 	if len(shortSeqs) > 0 {
-		if len(shortSeqs) > 1 || (maxSeq > 0 && shortSeqs[0] < maxSeq) {
-			return nil, nil, 0, 0, errs.Detail(ErrCorrupt, "incomplete segment %[1]d is not the newest segment | 不完整分段 %[1]d 不是最高序号分段", shortSeqs[0])
+		if len(shortSeqs) > 1 || (maxSeq > 0 && shortSeqs[0].seq < maxSeq) {
+			return nil, nil, 0, 0, errs.Detail(ErrCorrupt, "incomplete segment %[1]d is not the newest segment | 不完整分段 %[1]d 不是最高序号分段", shortSeqs[0].seq)
 		}
+		seq, size := shortSeqs[0].seq, shortSeqs[0].size
+		if size > 0 {
+			// Any bytes may include acknowledged records: a legacy YDRWAL01
+			// segment can be shorter than the current 64-byte header, and a torn
+			// current header may still sit above a durable record. Deleting such
+			// a file would silently lose those records and let LSNs be reused. |
+			// 任何字节都可能包含已确认记录：旧 YDRWAL01 分段可以短于当前 64 字节头，
+			// 撕裂的当前头之下也可能仍有持久记录。删除该文件会静默丢失这些记录并允许
+			// LSN 被复用。
+			// Only the legacy YDRWAL01 container can carry acknowledged records
+			// below the 64-byte current header: a YDXWAL01 record always starts
+			// after that header. A truncated legacy segment must never be deleted;
+			// every other short file is a creation that crashed before its header
+			// became durable. Deleting it would only be unsafe for legacy data,
+			// which the magic identifies. | 只有旧 YDRWAL01 容器能在当前 64 字节
+			// 段头之下携带已确认记录：YDXWAL01 记录总是从该段头之后开始。截断的旧分段
+			// 绝不能删除；其他短文件都是段头持久化前崩溃的创建过程。删除只对旧格式数据
+			// 不安全，而旧格式由 magic 识别。
+			magic, magicOK := readSegmentMagic(segmentPath(w.dir, seq))
+			if !magicOK {
+				return nil, nil, 0, 0, errs.Detail(ErrCorrupt,
+					"incomplete segment %[1]d holds %[2]d bytes and cannot be identified; refusing to delete it | 不完整分段 %[1]d 含有 %[2]d 字节且无法识别；拒绝删除", seq, size)
+			}
+			if magic == legacySegmentMagic {
+				return nil, nil, 0, 0, errs.Detail(ErrUnsupported,
+					"legacy YDRWAL01 segment %[1]d is truncated; migrate it with the old version instead of deleting it | 旧 YDRWAL01 分段 %[1]d 被截断；请用旧版本迁移，不要删除", seq)
+			}
+		}
+		// A zero-length file is a creation that crashed before writing its
+		// header. It never accepted a record. | 零长度文件是写头前崩溃的创建过程，
+		// 从未接受记录。
 		if !w.opts.readOnly {
-			seq := shortSeqs[0]
 			_ = removeIfExists(segmentPath(w.dir, seq))
 			_ = removeIfExists(sidecarPath(w.dir, seq))
 			_ = removeIfExists(backupPath(w.dir, seq))
@@ -1121,7 +1244,15 @@ func (w *WAL) summaryFromFile(seq uint64, size int64) (*segment, error) {
 	seg := newSegmentSummary(seq, h.baseLSN, h.baseLSN-1, size, h.walID, w.dir)
 	seg.createdNano = h.createdNano
 	seg.validated.Store(true)
-	if sc, err := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC); err == nil && sc.seq == seq && sc.baseLSN == h.baseLSN && sc.walID == h.walID {
+	sc, scErr := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC)
+	if errors.Is(scErr, ErrUnsupported) {
+		// A newer sidecar carries fields this binary cannot honor. Rescanning
+		// would then re-seal the segment and overwrite it with the current
+		// layout, silently downgrading durable metadata. | 更新的侧车携带本二进制
+		// 无法兑现的字段。重扫后重新封印会用当前布局覆盖它，静默降级持久元数据。
+		return nil, scErr
+	}
+	if scErr == nil && sc.seq == seq && sc.baseLSN == h.baseLSN && sc.walID == h.walID {
 		if !sc.checkpoint && sc.segmentBytes == uint64(size) {
 			seg.lastLSN = sc.lastLSN
 			seg.recordCount = sc.recordCount
@@ -1149,10 +1280,22 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		info, statErr := os.Stat(seg.path)
 		switch {
 		case statErr == nil && info.Size() == seg.size:
-			if !w.opts.readOnly {
-				w.enqueueBackup(seg)
+			// The summary came from a MAC-verified sidecar or a trusted manifest,
+			// but the file itself is replaced independently. Decode the header
+			// before skipping the scan so a future-version or foreign segment
+			// cannot be adopted, appended to, or deleted by retention through this
+			// fast path. A mismatch falls through to the full open, which reports
+			// the precise error or rescans. | 摘要来自 MAC 校验过的侧车或可信
+			// MANIFEST，但文件本身可被独立替换。跳过扫描前先解码段头，避免未来版本或
+			// 外来分段经此快路径被采纳、追加或被保留策略删除；不一致则落到完整打开，
+			// 由它报告精确错误或重扫。
+			if h, _, herr := readSegmentHeaderFile(seg.path); herr == nil &&
+				h.seq == seg.seq && h.baseLSN == seg.baseLSN {
+				if !w.opts.readOnly {
+					w.enqueueBackup(seg)
+				}
+				return nil, 0, seg.commitSeq, state.firstLSN, nil
 			}
-			return nil, 0, seg.commitSeq, state.firstLSN, nil
 		case os.IsNotExist(statErr):
 			if !w.opts.allowLSNGaps {
 				return nil, 0, state.commitSeq, state.firstLSN, errs.Detail(ErrMissingSegment, "last segment %[1]d is missing | 最后分段 %[1]d 缺失", seg.seq)
@@ -1250,16 +1393,20 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// 宁可保留标记也不截断可能已确认数据的失败安全策略，绝不能让摘要跳过校验。
 	var confirmedLast uint64
 	var confirmedEnd int64
+	durable := false
 	switch {
 	case seg.syncedSeal && seg.size >= fileSize:
 		confirmedLast = math.MaxUint64
 		confirmedEnd = fileSize
+		durable = true
 	case seg.syncedSeal:
 		confirmedLast = seg.lastLSN + 1
 		confirmedEnd = seg.size
+		durable = true
 	case seg.prefixSynced && seg.size > 0:
 		confirmedLast = seg.lastLSN + 1
 		confirmedEnd = seg.size
+		durable = true
 	case w.opts.syncOnRotate:
 		confirmedLast = math.MaxUint64
 		confirmedEnd = fileSize
@@ -1267,7 +1414,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 		confirmedLast = state.nextLSN
 		confirmedEnd = fileSize
 	}
-	base := scanBase{lastLSN: seg.baseLSN - 1, atHeader: true, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd}
+	base := scanBase{lastLSN: seg.baseLSN - 1, atHeader: true, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd, durable: durable}
 	trusted := false
 	// Use persisted evidence as a trusted full description or checkpoint prefix.
 	// Without persisted evidence the summary may describe bytes that never
@@ -1293,6 +1440,7 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 				lastLSN: seg.lastLSN, recordCount: seg.recordCount, crc: seg.crc,
 				commitSeq: seg.commitSeq, minTime: seg.minTime, maxTime: seg.maxTime,
 				atHeader: false, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd,
+				durable: durable,
 			}
 			trusted = true
 		}
@@ -1306,8 +1454,12 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 	// dataSynced 表明其字节已同步时才可使用。该标志位于受 CRC 保护的侧车内，独立于
 	// 打开方选项与 MANIFEST 可用性；未同步封段写下的侧车不会被之后的严格打开提升为
 	// 证据。
-	if sc, err := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC); err == nil && sc.seq == seg.seq && sc.baseLSN == h.baseLSN && sc.walID == walID {
-		if sc.segmentBytes > uint64(fileSize) {
+	sc2, sc2Err := loadSidecarCtxMAC(context.Background(), seg.idxPath, w.metaMAC)
+	if errors.Is(sc2Err, ErrUnsupported) {
+		return nil, 0, state.commitSeq, state.firstLSN, sc2Err
+	}
+	if sc2Err == nil && sc2.seq == seg.seq && sc2.baseLSN == h.baseLSN && sc2.walID == walID {
+		if sc2.segmentBytes > uint64(fileSize) {
 			// B5: a crash before the sidecar invalidation can leave a sidecar that
 			// claims bytes past the current file end. Do not trust it as a prefix;
 			// scan from the header (or MANIFEST prefix) and accept only when the
@@ -1317,15 +1469,15 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 			// （或 MANIFEST 前缀）扫描，仅当已提交水位到达文件末尾时接受，随后正常的
 			// 非空路径会重写侧车。
 			staleSidecar = true
-		} else if sc.dataSynced && !sc.checkpoint && sc.segmentBytes == uint64(fileSize) {
+		} else if sc2.dataSynced && !sc2.checkpoint && sc2.segmentBytes == uint64(fileSize) {
 			seg.metaMu.Lock()
-			seg.lastLSN = sc.lastLSN
-			seg.recordCount = sc.recordCount
+			seg.lastLSN = sc2.lastLSN
+			seg.recordCount = sc2.recordCount
 			seg.size = fileSize
-			seg.minTime = sc.minTime
-			seg.maxTime = sc.maxTime
-			seg.crc = sc.segmentCRC
-			seg.commitSeq = sc.commitSeq
+			seg.minTime = sc2.minTime
+			seg.maxTime = sc2.maxTime
+			seg.crc = sc2.segmentCRC
+			seg.commitSeq = sc2.commitSeq
 			seg.syncedSeal = true
 			seg.metaMu.Unlock()
 			seg.setState(segmentSealed)
@@ -1333,33 +1485,38 @@ func (w *WAL) openLastSegment(seg *segment, state metaState, walID [16]byte, fir
 			if !w.opts.readOnly {
 				w.enqueueBackup(seg)
 			}
-			return nil, 0, sc.commitSeq, state.firstLSN, nil
-		} else if sc.dataSynced {
+			return nil, 0, sc2.commitSeq, state.firstLSN, nil
+		} else if sc2.dataSynced {
 			// The sidecar prefix carries the sparse/key index and commitSeq. It is
 			// at least as new as the MANIFEST summary and keeps the indexes complete,
 			// so prefer it. A checkpoint sidecar proves only its prefix, never the
 			// tail. | 侧车前缀携带稀疏/Key 索引与 commitSeq，不旧于 MANIFEST 摘要且
 			// 能保持索引完整，因此优先使用。检查点侧车只证明其前缀，绝不证明尾部。
-			if sc.checkpoint {
+			if sc2.checkpoint {
 				seg.metaMu.Lock()
 				seg.prefixSynced = true
 				seg.metaMu.Unlock()
 			}
-			start = int64(sc.segmentBytes)
+			start = int64(sc2.segmentBytes)
 			// The sidecar is durable evidence for its own prefix; extend the
 			// corroboration window to cover it. | 侧车是其前缀的持久证据；把佐证
 			// 窗口扩展到覆盖该前缀。
-			if sc.lastLSN+1 > confirmedLast {
-				confirmedLast = sc.lastLSN + 1
+			if sc2.lastLSN+1 > confirmedLast {
+				confirmedLast = sc2.lastLSN + 1
 			}
-			if int64(sc.segmentBytes) > confirmedEnd {
-				confirmedEnd = int64(sc.segmentBytes)
+			if int64(sc2.segmentBytes) > confirmedEnd {
+				confirmedEnd = int64(sc2.segmentBytes)
 			}
+			// A MAC-verified sidecar is durable evidence for its prefix even when
+			// it is a checkpoint. | 经 MAC 校验的侧车即使属于检查点，也是其前缀的
+			// 持久证据。
+			durable = true
 			base = scanBase{
-				lastLSN: sc.lastLSN, recordCount: sc.recordCount, crc: sc.segmentCRC,
-				commitSeq: sc.commitSeq, minTime: sc.minTime, maxTime: sc.maxTime,
-				sparse: sc.sparse, keyIndex: sc.keyIndex, keyIndexComplete: sc.keyIndexComplete,
+				lastLSN: sc2.lastLSN, recordCount: sc2.recordCount, crc: sc2.segmentCRC,
+				commitSeq: sc2.commitSeq, minTime: sc2.minTime, maxTime: sc2.maxTime,
+				sparse: sc2.sparse, keyIndex: sc2.keyIndex, keyIndexComplete: sc2.keyIndexComplete,
 				atHeader: false, confirmedLast: confirmedLast, confirmedEnd: confirmedEnd,
+				durable: true,
 			}
 			trusted = true
 		}
@@ -2774,6 +2931,15 @@ func (w *WAL) scanSegment(ctx context.Context, seg *segment, f *os.File, start, 
 	}
 	if pending.active && pending.startOff < out.verifiedEnd {
 		return out, errs.Detail(ErrCorrupt, "transaction block has no control record | 事务块没有控制记录")
+	}
+	if out.corrupt && allowTruncate && base.durable && corruptOff < base.confirmedEnd {
+		// The damage starts inside a range that persisted evidence proves was
+		// synchronized. Truncating here would silently discard acknowledged
+		// data; report corruption instead. | 损坏起点位于持久证据证明已同步的区间
+		// 内。在此截断会静默丢弃已确认数据；应报告损坏。
+		return out, errs.Detail(ErrCorrupt,
+			"corrupt record at offset %[1]d lies inside durable evidence (through offset %[2]d) | 偏移 %[1]d 的损坏记录位于持久证据区间内（截至偏移 %[2]d）",
+			corruptOff, base.confirmedEnd)
 	}
 	if out.corrupt && allowTruncate && corruptEnd > corruptOff {
 		// A structurally valid but inconsistent commit marker is still damage.

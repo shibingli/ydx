@@ -84,10 +84,10 @@ type RDMATransportOptions struct {
 	// 默认值。
 	ReadTimeout time.Duration
 	// FrameMaxAge enables HMAC-covered frame freshness and replay rejection;
-	// see TCPTransportOptions.FrameMaxAge. SharedSecret is required and every
-	// peer must understand the auth frame flag. | FrameMaxAge 启用 HMAC 覆盖的帧
-	// 新鲜度与重放拒绝；见 TCPTransportOptions.FrameMaxAge。必须配置 SharedSecret，
-	// 且所有对端都要理解 auth 帧标志。
+	// see TCPTransportOptions.FrameMaxAge. Zero selects a five-minute window
+	// when a secret is configured and a negative value disables it. |
+	// FrameMaxAge 启用 HMAC 覆盖的帧新鲜度与重放拒绝；见
+	// TCPTransportOptions.FrameMaxAge。配置密钥时零值选择五分钟窗口，负值关闭。
 	FrameMaxAge time.Duration
 	// DerivePerGroupKeys derives one HKDF-SHA256 HMAC subkey per Raft group and
 	// binds the group ID into the authenticated frame header (wire version 2);
@@ -132,11 +132,9 @@ func validateRDMAOptions(opts RDMATransportOptions) error {
 	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
 		return errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
 	}
-	if opts.FrameMaxAge < 0 {
-		return errs.Detail(ErrInvalidConfig, "FrameMaxAge must not be negative")
-	}
-	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 {
-		return errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret or GroupSecrets")
+	if _, err := resolveFrameMaxAge(opts.FrameMaxAge,
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0); err != nil {
+		return err
 	}
 	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
 		return errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")

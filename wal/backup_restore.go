@@ -2,6 +2,7 @@ package wal
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -87,6 +88,13 @@ func restoreDirWithMAC(ctx context.Context, backupDir, walDir string, mac *metad
 	if err != nil {
 		return err
 	}
+	if set.DataVersion != BackupDataVersion {
+		converted, convErr := convertBackupSetDataVersion(set, set.DataVersion)
+		if convErr != nil {
+			return convErr
+		}
+		set = converted
+	}
 	if info, statErr := os.Stat(walDir); statErr == nil {
 		if !info.IsDir() {
 			return errs.Detail(ErrInvalidOptions, "%s is not a directory | %s 不是目录", walDir, walDir)
@@ -123,7 +131,7 @@ func restoreDirWithMAC(ctx context.Context, backupDir, walDir string, mac *metad
 		}
 		idxSrc := filepath.Join(backupDir, zeroPad20(m.Seq)+indexSuffix)
 		idxDst := filepath.Join(tmp, zeroPad20(m.Seq)+indexSuffix)
-		if err := copyBackupIndex(ctx, idxSrc, idxDst, m.IdxCRC); err != nil {
+		if err := copyBackupIndex(ctx, idxSrc, idxDst, m.IdxCRC, mac); err != nil {
 			return err
 		}
 	}
@@ -215,7 +223,7 @@ func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta) erro
 	if _, err := in.Seek(0, io.SeekStart); err != nil {
 		return errs.WrapDetail(err, ErrBackup, "rewind backup segment %d | 回退备份分段 %d 失败", m.Seq, m.Seq)
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return errs.WrapDetail(err, ErrStorage, "create restored segment | 创建恢复分段失败")
 	}
@@ -257,6 +265,24 @@ func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta) erro
 	if off != int64(m.Bytes) || crc != m.SegmentCRC {
 		return errs.Detail(ErrBackup, "backup segment %[1]d failed size/CRC verification | 备份分段 %[1]d 大小/CRC 校验失败", m.Seq)
 	}
+	// Restore publishes a current-format WAL. Rewrite an older compatible
+	// segment header before publication; the segment CRC covers bytes after the
+	// header, so migrating the header changes neither the payload CRC nor the
+	// sidecar metadata. | 恢复发布当前格式的 WAL。发布前把低版本兼容段头重写为当前
+	// 版本；分段 CRC 只覆盖段头之后的字节，因此迁移段头不改变负载 CRC 与侧车元数据。
+	var hdrVersion [2]byte
+	if _, err := out.ReadAt(hdrVersion[:], segOffVersion); err != nil {
+		return errs.WrapDetail(err, ErrStorage, "read restored segment version | 读取恢复分段版本失败")
+	}
+	if binary.LittleEndian.Uint16(hdrVersion[:]) < FormatVersion {
+		var newHdr [segmentHeaderSize]byte
+		encodeSegmentHeader(newHdr[:], segmentHeader{
+			seq: hdr.seq, baseLSN: hdr.baseLSN, createdNano: hdr.createdNano, walID: hdr.walID,
+		})
+		if _, err := out.WriteAt(newHdr[:], 0); err != nil {
+			return errs.WrapDetail(err, ErrStorage, "migrate restored segment header | 迁移恢复分段段头失败")
+		}
+	}
 	if err := out.Sync(); err != nil {
 		return errs.WrapDetail(err, ErrStorage, "sync restored segment | 同步恢复分段失败")
 	}
@@ -269,7 +295,7 @@ func copyBackupSegment(ctx context.Context, src, dst string, m SegmentMeta) erro
 
 // copyBackupIndex copies an optional sidecar and verifies its CRC. | copyBackupIndex
 // 复制可选侧车并校验其 CRC。
-func copyBackupIndex(ctx context.Context, src, dst string, wantCRC uint32) error {
+func copyBackupIndex(ctx context.Context, src, dst string, wantCRC uint32, mac *metadataMAC) error {
 	data, err := readFileLimited(src, maxSidecarBytes)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -279,6 +305,24 @@ func copyBackupIndex(ctx context.Context, src, dst string, wantCRC uint32) error
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if len(data) < 12 || string(data[:8]) != sidecarMagic {
+		// Optional derived index; a missing or unreadable one is rebuilt. |
+		// 可选派生索引；缺失或不可读时会重建。
+		return nil
+	}
+	if v := binary.LittleEndian.Uint16(data[8:]); v < FormatVersion ||
+		binary.LittleEndian.Uint16(data[10:])&formatFlagUnified == 0 {
+		// Older sidecars are not copied into a current-format restore; the
+		// segment is re-indexed on demand. | 低版本侧车不复制进当前格式的恢复目录；
+		// 需要时从分段重建。
+		return nil
+	}
+	if _, err := decodeSidecarWithMAC(data, mac); err != nil {
+		// An index that does not authenticate or decode under the restore's key
+		// policy is not published; the segment is re-indexed on demand. |
+		// 在恢复密钥策略下无法认证或解码的索引不发布；分段会按需重建索引。
+		return nil
 	}
 	if wantCRC == 0 {
 		// The backup set carries no sidecar checksum. Publishing an
@@ -338,6 +382,17 @@ func writeRestoredMetadata(dir string, set BackupSet, mac *metadataMAC) error {
 	for _, g := range set.Gaps {
 		gapSet.add(g.Start, g.End)
 	}
+	maxGaps := anchorMaxGaps
+	if mac != nil && mac.enabled {
+		maxGaps = anchorMaxGapsMAC
+	}
+	if gapSet.count() > maxGaps {
+		// A forged or oversized backup set must not produce an anchor slot that
+		// cannot be decoded; collapse to the conservative floor like a normal
+		// persist does. | 伪造或超大的备份集不得产出无法解码的锚点槽；像正常持久化
+		// 一样坍缩为保守水位。
+		gapSet.collapseToFloor()
+	}
 	gapEnd := gapSet.maxEnd()
 	gaps := gapSet.snapshot()
 	st := metaState{
@@ -347,7 +402,7 @@ func writeRestoredMetadata(dir string, set BackupSet, mac *metadataMAC) error {
 		flags: flags,
 	}
 	var slot [metaSlotSize]byte
-	if mac != nil {
+	if mac != nil && mac.enabled {
 		if err := encodeMetaSlotMAC(slot[:], st, mac); err != nil {
 			return err
 		}
@@ -375,7 +430,7 @@ func writeRestoredMetadata(dir string, set BackupSet, mac *metadataMAC) error {
 		commitSeq: set.CommitSeq, activeKeyID: set.ActiveKeyID, activeKeyKCV: set.ActiveKeyKCV,
 		gaps: gaps,
 	}
-	if mac != nil {
+	if mac != nil && mac.enabled {
 		encoded, err := encodeAnchorMAC(anchor, mac)
 		if err != nil {
 			return err

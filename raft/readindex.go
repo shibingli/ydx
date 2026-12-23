@@ -391,7 +391,7 @@ func (n *Node) confirmReadRound(r *readRound, pos uint64) {
 // extendLease 从轮次发送时刻延长领导租约。进行中的转移会为其目标绕过预投票，因此
 // 转移期间的法定人数轮次绝不能重建转移开始时特意清除的租约。
 func (n *Node) extendLease(r *readRound) {
-	if n.cfg.DisableCheckQuorum || n.leadTransferee != 0 || n.transferActive.Load() {
+	if n.cfg.DisableCheckQuorum || n.leadTransferee != 0 || n.transferActive.Load() || n.transferLeaseBlocked {
 		return
 	}
 	// A lease read must observe a state that already includes an entry from the

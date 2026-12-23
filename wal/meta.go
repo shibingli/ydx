@@ -12,22 +12,7 @@ import (
 
 // META layout constants. | META 布局常量。
 const (
-	metaMagic = "YDXMETA1"
-	// metaVersion 2 marks the v0.2.0 metadata generation. It prevents v0.1.x
-	// readers from opening a directory whose MANIFEST retire records now use
-	// prefix-watermark semantics; v0.2.0 readers still accept v1 slots. |
-	// metaVersion 2 标记 v0.2.0 元数据代次，阻止 v0.1.x 读者打开退休记录已改为
-	// 前缀水位语义的目录；v0.2.0 读者仍接受 v1 槽。
-	metaVersion   = uint16(2)
-	metaVersionV1 = uint16(1)
-	// metaVersionMAC marks the authenticated metadata generation. It keeps the
-	// 128-byte slot layout and every published field offset: the HMAC occupies
-	// the previously reserved 100..124 bytes. Readers that predate this version
-	// reject it with ErrUnsupported instead of misreading it. |
-	// metaVersionMAC 标记已认证的元数据代次。它保持 128 字节槽布局与全部已发布字段
-	// 偏移：HMAC 占用原先保留的 100..124 字节。早于该版本的读者会得到
-	// ErrUnsupported，而不是误读。
-	metaVersionMAC = uint16(3)
+	metaMagic      = "YDXMETA1"
 	metaHeaderSize = uint32(128)
 	metaSlotSize   = 128
 	metaFileSize   = 256
@@ -55,15 +40,15 @@ const (
 	// 绝不清除，避免后续 Open 静默放弃回滚检测。bit5 保持未知，使历史迁移规则测试
 	// 仍覆盖未知位。
 	metaFlagDurableHWM = uint16(1 << 6)
-	// metaFlagAuthenticated is a sticky marker written with every v3 slot and
-	// every v2 anchor. It lets recovery distinguish a directory that was once
+	// metaFlagAuthenticated is a sticky marker written with every authenticated
+	// META slot and anchor. It lets recovery distinguish a directory that was once
 	// protected by metadata MACs from a pre-MAC directory, so replacing all
-	// authenticated slots with CRC-only v2 slots cannot silently downgrade it. |
-	// metaFlagAuthenticated 随每个 v3 槽与 v2 锚点写入，具有粘性。它让恢复区分
+	// authenticated slots with CRC-only slots cannot silently downgrade it. |
+	// metaFlagAuthenticated 随每个已认证 META 槽与锚点写入，具有粘性。它让恢复区分
 	// “曾经受元数据 MAC 保护”的目录与 MAC 之前的目录，使把全部已认证槽替换为仅 CRC
-	// 的 v2 槽无法静默降级。
+	// 的仅 CRC 槽无法静默降级。
 	metaFlagAuthenticated = uint16(1 << 7)
-	metaKnownFlags        = uint16(0xDF)
+	metaKnownFlags        = uint16(0x80DF)
 )
 
 // META field offsets inside one 128-byte slot. | 单个 128 字节槽内的字段偏移。
@@ -130,8 +115,8 @@ func encodeMetaSlot(dst []byte, st metaState) {
 		dst[i] = 0
 	}
 	copy(dst[metaOffMagic:], metaMagic)
-	binary.LittleEndian.PutUint16(dst[metaOffVersion:], metaVersion)
-	binary.LittleEndian.PutUint16(dst[metaOffFlags:], st.flags)
+	binary.LittleEndian.PutUint16(dst[metaOffVersion:], FormatVersion)
+	binary.LittleEndian.PutUint16(dst[metaOffFlags:], st.flags|formatFlagUnified)
 	binary.LittleEndian.PutUint32(dst[metaOffHeaderSize:], metaHeaderSize)
 	binary.LittleEndian.PutUint64(dst[metaOffGeneration:], st.generation)
 	binary.LittleEndian.PutUint64(dst[metaOffNextSeq:], st.nextSeq)
@@ -146,16 +131,15 @@ func encodeMetaSlot(dst []byte, st metaState) {
 	binary.LittleEndian.PutUint32(dst[metaCRCOffset:], checksum(dst[:metaCRCOffset]))
 }
 
-// encodeMetaSlotMAC encodes one authenticated v3 slot. The tag covers every
+// encodeMetaSlotMAC encodes one authenticated META slot. The tag covers every
 // published field from the magic through activeKeyKCV; the trailing CRC then
 // covers the fields and the tag so a torn or altered slot fails structure
-// checks before authentication. | encodeMetaSlotMAC 编码一个已认证的 v3 槽。
+// checks before authentication. | encodeMetaSlotMAC 编码一个已认证的 META 槽。
 // 标签覆盖从 magic 到 activeKeyKCV 的全部已发布字段；尾部 CRC 随后覆盖字段与标签，
 // 使撕裂或改动的槽在认证前先失败结构校验。
 func encodeMetaSlotMAC(dst []byte, st metaState, mac *metadataMAC) error {
 	st.flags |= metaFlagAuthenticated
 	encodeMetaSlot(dst, st)
-	binary.LittleEndian.PutUint16(dst[metaOffVersion:], metaVersionMAC)
 	tag, err := mac.sign(metadataMACDomainMeta, dst[:metaMACOffset], st.activeKeyID)
 	if err != nil {
 		return err
@@ -177,10 +161,10 @@ func decodeMetaSlot(slot []byte) (metaState, bool, error) {
 	return decodeMetaSlotWithMAC(slot, nil)
 }
 
-// decodeMetaSlotWithMAC decodes one slot and verifies its CRC and, for v3, its
-// HMAC. A MAC failure is fatal: the caller must never fall back to a CRC-only
+// decodeMetaSlotWithMAC decodes one slot and verifies its CRC and, when the
+// authenticated flag is set, its HMAC. A MAC failure is fatal: the caller must never fall back to a CRC-only
 // interpretation of a slot that claims authentication. | decodeMetaSlotWithMAC
-// 解码一个槽并校验 CRC；v3 槽还要校验 HMAC。MAC 失败是致命错误：调用方绝不把
+// 解码一个槽并校验 CRC；带认证标志的槽还要校验 HMAC。MAC 失败是致命错误：调用方绝不把
 // 声称已认证的槽退回为仅校验 CRC 的解释。
 func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, error) {
 	if len(slot) < metaSlotSize {
@@ -202,17 +186,17 @@ func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, erro
 	if got, want := binary.LittleEndian.Uint32(slot[metaCRCOffset:]), checksum(slot[:metaCRCOffset]); got != want {
 		return metaState{}, false, nil
 	}
-	if version > metaVersionMAC {
-		return metaState{}, false, errs.Detail(ErrUnsupported, "META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d",
-			version, metaVersionMAC)
+	flags := binary.LittleEndian.Uint16(slot[metaOffFlags:])
+	// Version before layout: a future layout must be ErrUnsupported rather than
+	// ignored as a damaged slot. | 先解释版本再解释布局：未来布局必须返回
+	// ErrUnsupported，而不是被当作损坏槽忽略。
+	if err := checkFormatVersion(version, flags); err != nil {
+		return metaState{}, false, err
 	}
-	if (version != metaVersion && version != metaVersionV1 && version != metaVersionMAC) || headerSize != metaHeaderSize {
-		// A CRC-valid slot with an unknown low version is still not a layout this
-		// binary understands; ignore it and let a redundant copy provide state. |
-		// CRC 有效但版本低且未知的槽仍不是本二进制理解的布局；忽略它，让冗余副本提供状态。
+	if headerSize != metaHeaderSize {
 		return metaState{}, false, nil
 	}
-	if version == metaVersionMAC {
+	if flags&metaFlagAuthenticated != 0 {
 		if mac == nil || !mac.enabled {
 			return metaState{}, false, errs.Detail(ErrAuth, "authenticated META requires WithMetadataKey or WithMetadataMAC | 已认证 META 需要 WithMetadataKey 或 WithMetadataMAC")
 		}
@@ -221,16 +205,7 @@ func decodeMetaSlotWithMAC(slot []byte, mac *metadataMAC) (metaState, bool, erro
 		}
 	}
 	var st metaState
-	st.flags = binary.LittleEndian.Uint16(slot[metaOffFlags:])
-	if version == metaVersionMAC {
-		// Sidecars written before the sticky bit existed are still authentic
-		// witnesses; normalize them in memory so the next persist records it. |
-		// 在粘性位存在之前写入的 v3 槽仍是可信见证；在内存中归一化，使下一次持久化记录该位。
-		st.flags |= metaFlagAuthenticated
-	} else if st.flags&metaFlagAuthenticated != 0 {
-		return metaState{}, false, errs.Detail(ErrAuth,
-			"unauthenticated META claims the authenticated flag | 未认证 META 声称已认证")
-	}
+	st.flags = flags &^ formatFlagUnified
 	st.generation = binary.LittleEndian.Uint64(slot[metaOffGeneration:])
 	st.nextSeq = binary.LittleEndian.Uint64(slot[metaOffNextSeq:])
 	st.nextLSN = binary.LittleEndian.Uint64(slot[metaOffNextLSN:])
@@ -295,11 +270,7 @@ type metaStore struct {
 	dir      string
 	state    metaState
 	fileMode os.FileMode
-	// preferred is the version written by the next persist: v3 with metadata
-	// MACs and v2 otherwise. | preferred 是下一次持久化写入的版本：启用元数据
-	// MAC 时为 v3，否则为 v2。
-	preferred uint16
-	hasState  bool
+	hasState bool
 	// macSeen records that at least one slot was authenticated in this store;
 	// it lets recovery require the same protection from the anchor and TAIL. |
 	// macSeen 记录本存储至少有一个槽已认证，使恢复对锚点与 TAIL 要求同等保护。
@@ -307,6 +278,14 @@ type metaStore struct {
 	// upgrade forces one rewrite when the selected slot is older than preferred. |
 	// upgrade 在选中的槽低于 preferred 时强制重写一次。
 	upgrade bool
+	// sawOldVersion records a valid slot written below FormatVersion. A writable
+	// Open rewrites both slots at the current version before serving. |
+	// sawOldVersion 记录发现低于 FormatVersion 的有效槽；可写 Open 在服务前把两个
+	// 槽重写为当前版本。
+	sawOldVersion bool
+	// oldVersion is the lowest valid slot version below FormatVersion. | oldVersion
+	// 是低于 FormatVersion 的最低有效槽版本。
+	oldVersion uint16
 	// forceRewrite requires writing both slots with one generation, so a
 	// sanctioned NoSync rollback does not leave an older higher-generation slot
 	// that the next Open would reject. | forceRewrite 要求把同一代次写入两个槽，
@@ -316,13 +295,12 @@ type metaStore struct {
 
 // openMetaStore reads both META files and selects the newest valid generation. | openMetaStore
 // 读取两个 META 文件并选择最新的有效代。An optional metadata MAC verifier
-// authenticates v3 slots; v3 slots without a usable key fail closed. |
-// 可选的元数据 MAC 校验器认证 v3 槽；v3 槽没有可用密钥时失败关闭。
+// authenticates flagged slots; an authenticated slot without a usable key fails
+// closed. | 可选的元数据 MAC 校验器认证带标志的槽；已认证槽没有可用密钥时失败关闭。
 func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*metaStore, error) {
 	s := &metaStore{
-		dir:       dir,
-		fileMode:  fileMode,
-		preferred: metaVersion,
+		dir:      dir,
+		fileMode: fileMode,
 		files: [2]*metaFile{
 			{path: filepath.Join(dir, metaFileName)},
 			{path: filepath.Join(dir, metaMirrorName)},
@@ -330,9 +308,6 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 	}
 	if len(macs) > 0 {
 		s.mac = macs[0]
-	}
-	if s.mac != nil && s.mac.enabled {
-		s.preferred = metaVersionMAC
 	}
 	var records [4]metaSlotRecord
 	nrec := 0
@@ -360,9 +335,9 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 			// ignored. | 未来写者可能扩展了槽布局。必须失败关闭，而不是静默按当前
 			// 大小重写；版本已知的超长文件只是损坏或扩展副本，可以忽略。
 			if len(data) >= metaSlotSize && string(data[metaOffMagic:metaOffMagic+8]) == metaMagic {
-				if v := binary.LittleEndian.Uint16(data[metaOffVersion:]); v > metaVersionMAC {
+				if v := binary.LittleEndian.Uint16(data[metaOffVersion:]); v > FormatVersion {
 					return nil, errs.Detail(ErrUnsupported,
-						"META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d", v, metaVersionMAC)
+						"META version %[1]d is newer than %[2]d | META 版本 %[1]d 高于 %[2]d", v, FormatVersion)
 				}
 			}
 			continue
@@ -381,7 +356,13 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 				continue
 			}
 			version := binary.LittleEndian.Uint16(data[off+metaOffVersion:])
-			if version == metaVersionMAC {
+			if version < FormatVersion {
+				s.sawOldVersion = true
+				if s.oldVersion == 0 || version < s.oldVersion {
+					s.oldVersion = version
+				}
+			}
+			if state.flags&metaFlagAuthenticated != 0 {
 				anyMAC = true
 			}
 			records[nrec] = metaSlotRecord{
@@ -413,7 +394,7 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 	// An authenticated generation is a monotonic marker: a newer CRC-only slot
 	// can only be a downgrade attempt, never a legitimate write. |
 	// 已认证代次是单调标记：更新却仅含 CRC 的槽只可能是降级尝试，绝不是合法写入。
-	if anyMAC && records[top].version != metaVersionMAC {
+	if anyMAC && records[top].state.flags&metaFlagAuthenticated == 0 {
 		return nil, errs.Detail(ErrAuth, "META generation %[1]d is newer than an authenticated slot but lacks a MAC | META 代次 %[1]d 比已认证槽更新却缺少 MAC",
 			records[top].state.generation)
 	}
@@ -445,8 +426,51 @@ func openMetaStore(dir string, fileMode os.FileMode, macs ...*metadataMAC) (*met
 	s.state = records[top].state
 	s.hasState = true
 	s.macSeen = anyMAC
-	s.upgrade = records[top].version < s.preferred
+	s.upgrade = false
+	if s.sawOldVersion {
+		// Both slots must move to the current version before any append; a
+		// half-migrated pair would keep an old slot authoritative. |
+		// 任何追加前两个槽都必须迁移到当前版本；只迁移一半会让旧槽继续权威。
+		s.forceRewrite = true
+	}
 	return s, nil
+}
+
+// metaStatesEqual compares every persisted META field. | metaStatesEqual 比较所有
+// 持久化 META 字段。
+func metaStatesEqual(a, b metaState) bool {
+	return a.generation == b.generation && a.nextSeq == b.nextSeq &&
+		a.nextLSN == b.nextLSN && a.createdNano == b.createdNano &&
+		a.firstLSN == b.firstLSN && a.commitSeq == b.commitSeq &&
+		a.gapFloor == b.gapFloor && a.activeKeyKCV == b.activeKeyKCV &&
+		a.walID == b.walID && a.activeKeyID == b.activeKeyID &&
+		a.flags == b.flags
+}
+
+// verifyMetaFormat re-reads both META files after a version migration and
+// compares the authoritative fields with the in-memory state. |
+// verifyMetaFormat 在版本迁移后重读两个 META 文件，并把权威字段与内存状态比较。
+func (w *WAL) verifyMetaFormat() error {
+	if w.meta == nil || !w.meta.sawOldVersion {
+		return nil
+	}
+	check, err := openMetaStore(w.dir, w.opts.fileMode, w.metaMAC)
+	if err != nil {
+		return err
+	}
+	if check.sawOldVersion || !check.hasState {
+		return errs.Detail(ErrCorrupt, "META migration did not reach the current version | META 迁移未到达当前版本")
+	}
+	want, got := w.meta.state, check.state
+	if want.walID != got.walID || want.nextLSN != got.nextLSN ||
+		want.nextSeq != got.nextSeq || want.firstLSN != got.firstLSN ||
+		want.commitSeq != got.commitSeq || want.gapFloor != got.gapFloor ||
+		want.activeKeyID != got.activeKeyID || want.activeKeyKCV != got.activeKeyKCV ||
+		want.flags != got.flags {
+		return errs.Detail(ErrCorrupt, "META migration verification mismatch | META 迁移校验不一致")
+	}
+	w.meta.sawOldVersion = false
+	return nil
 }
 
 // checkMetaTransition rejects generation/flag/high-water rollback. On an
@@ -496,8 +520,8 @@ func checkMetaTransition(newer, older metaState) error {
 	return nil
 }
 
-// encodeStoreSlot encodes st in the store's preferred version. | encodeStoreSlot
-// 按存储的首选版本编码 st。
+// encodeStoreSlot encodes st at the unified format version. | encodeStoreSlot
+// 以统一格式版本编码 st。
 func (s *metaStore) encodeStoreSlot(dst []byte, st metaState) error {
 	if s.mac != nil && s.mac.enabled {
 		return encodeMetaSlotMAC(dst, st, s.mac)
@@ -528,6 +552,15 @@ func (s *metaStore) write(st metaState) error {
 	if err := s.encodeStoreSlot(slot[:], st); err != nil {
 		return err
 	}
+	// Verify the encoded slot before overwriting either file, so an encoding bug
+	// cannot destroy the last good copy. | 覆盖任一文件前校验编码槽，使编码缺陷不会
+	// 破坏最后一份好副本。
+	if got, ok, err := decodeMetaSlotWithMAC(slot[:], s.mac); err != nil || !ok || !metaStatesEqual(got, st) {
+		if err != nil {
+			return err
+		}
+		return errs.Detail(ErrCorrupt, "encoded META slot failed verification | 编码后的 META 槽校验失败")
+	}
 	var firstErr error
 	committed := false
 	for _, mf := range s.files {
@@ -545,7 +578,7 @@ func (s *metaStore) write(st metaState) error {
 		}
 		mf.hasValid = true
 		mf.state = st
-		mf.version = s.preferred
+		mf.version = FormatVersion
 		if !committed {
 			s.state = st
 			s.hasState = true
@@ -564,6 +597,12 @@ func (s *metaStore) write(st metaState) error {
 // | writeBoth 把同一状态写入两个 META 文件的两个槽。仅用于被允许的 NoSync 回退：
 // 若另一槽保留上一代的更高水位，下一次代次检查会失败。
 func (s *metaStore) writeBoth(st metaState) error {
+	if s.mac != nil && s.mac.enabled {
+		// Keep the in-memory state identical to the encoded slot so migration
+		// verification compares the authenticated flag too. | 让内存状态与编码槽一致，
+		// 使迁移校验也覆盖认证标志。
+		st.flags |= metaFlagAuthenticated
+	}
 	if s.hasState {
 		if st.generation <= s.state.generation {
 			st.generation = s.state.generation + 1
@@ -577,6 +616,15 @@ func (s *metaStore) writeBoth(st metaState) error {
 	var slot [metaSlotSize]byte
 	if err := s.encodeStoreSlot(slot[:], st); err != nil {
 		return err
+	}
+	// Verify the encoded slot before overwriting either file, so an encoding bug
+	// cannot destroy the last good copy. | 覆盖任一文件前校验编码槽，使编码缺陷不会
+	// 破坏最后一份好副本。
+	if got, ok, err := decodeMetaSlotWithMAC(slot[:], s.mac); err != nil || !ok || !metaStatesEqual(got, st) {
+		if err != nil {
+			return err
+		}
+		return errs.Detail(ErrCorrupt, "encoded META slot failed verification | 编码后的 META 槽校验失败")
 	}
 	var firstErr error
 	committed := false
@@ -623,7 +671,7 @@ func (s *metaStore) writeBoth(st metaState) error {
 		mf.current = 1
 		mf.hasValid = true
 		mf.state = st
-		mf.version = s.preferred
+		mf.version = FormatVersion
 		if !committed {
 			s.state = st
 			s.hasState = true
@@ -667,7 +715,7 @@ func (s *metaStore) createMetaFile(mf *metaFile, slot []byte) error {
 	}
 	mf.exists = true
 	mf.current = 0
-	mf.version = s.preferred
+	mf.version = FormatVersion
 	if mf.f != nil {
 		_ = mf.f.Close()
 		mf.f = nil

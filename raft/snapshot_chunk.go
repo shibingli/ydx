@@ -67,9 +67,12 @@ type pendingSnapshotChunk struct {
 // 上限。发送方最多在途 8 个分块和 32 MiB；接收方最多缓存同样数量与字节预算的乱序
 // 数据。两个上限均与镜像大小无关，恶意或停滞对端无法无界增长内存。
 const (
-	snapshotChunkWindowChunks   = 8
-	snapshotChunkWindowBytes    = 32 << 20
-	snapshotChunkPendingChunks  = snapshotChunkWindowChunks
+	snapshotChunkWindowChunks  = 8
+	snapshotChunkWindowBytes   = 32 << 20
+	snapshotChunkPendingChunks = snapshotChunkWindowChunks
+	// snapshotInitialCapacity bounds the payload memory reserved before any
+	// chunk arrives. | snapshotInitialCapacity 限制首个分块到达前预留的负载内存。
+	snapshotInitialCapacity     = 4 << 20
 	snapshotChunkPendingBytes   = snapshotChunkWindowBytes
 	snapshotReassemblyIdleTicks = 60
 )

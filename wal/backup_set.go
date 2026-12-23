@@ -14,36 +14,12 @@ import (
 // restore-complete backup. | 备份快照线格式。集合元数据由 SnapshotBackup 实现
 // 最后写入，因此它的存在就是完整恢复集的提交点。
 const (
-	backupSnapshotMagic   = "YDXBSN01"
-	backupSnapshotVersion = uint16(1)
-	// backupSnapshotVersionMAC appends a truncated HMAC-SHA256 tag after the
-	// CRC. Readers that predate it return ErrUnsupported. | backupSnapshotVersionMAC
-	// 在 CRC 之后追加截断的 HMAC-SHA256 标签；早于它的读者返回 ErrUnsupported。
-	backupSnapshotVersionMAC = uint16(2)
-	// backupSnapshotVersionHWM and backupSnapshotVersionHWMMAC add the sticky
-	// durable-high-water marker. The version bump makes older readers reject the
-	// snapshot instead of silently restoring a WAL without rollback detection. |
-	// backupSnapshotVersionHWM 与 backupSnapshotVersionHWMMAC 增加粘性持久高水位
-	// 标记。版本提升让旧读者拒绝快照，而不是静默恢复一个失去回滚检测的 WAL。
-	backupSnapshotVersionHWM    = uint16(3)
-	backupSnapshotVersionHWMMAC = uint16(4)
-	// The tail variants record NextLSN/CommitSeq above the last sealed segment.
-	// A NoSync tail loss or an accepted gap leaves the source high water beyond
-	// the captured segments; restoring only LastLSN+1 would reuse LSNs that were
-	// already acknowledged. Older readers reject these versions instead of
-	// silently restoring an older high water. | tail 变体记录高于最后封段的
-	// NextLSN/CommitSeq。NoSync 尾部丢失或已接受缺口会让源高水位超过已捕获分段；
-	// 只恢复到 LastLSN+1 会复用已确认的 LSN。旧读者拒绝这些版本，而不是静默恢复
-	// 较低的高水位。
-	backupSnapshotVersionTail       = uint16(5)
-	backupSnapshotVersionTailMAC    = uint16(6)
-	backupSnapshotVersionTailHWM    = uint16(7)
-	backupSnapshotVersionTailHWMMAC = uint16(8)
-	backupSnapshotHeaderSize        = uint32(104)
-	backupSegmentEntrySize          = 80
-	backupGapEntrySize              = 16
-	backupSnapshotTrailer           = 4
-	backupSnapshotMACSize           = metadataMACSize
+	backupSnapshotMagic      = "YDXBSN01"
+	backupSnapshotHeaderSize = uint32(104)
+	backupSegmentEntrySize   = 80
+	backupGapEntrySize       = 16
+	backupSnapshotTrailer    = 4
+	backupSnapshotMACSize    = metadataMACSize
 )
 
 // Backup snapshot header offsets. | 备份快照头字段偏移。
@@ -195,10 +171,10 @@ func validateBackupSet(set BackupSet) error {
 }
 
 // EncodeBackupSet encodes a restore-complete set. The trailing CRC covers
-// every preceding byte; when the set carries a metadata key, a v2 snapshot with
+// every preceding byte; when the set carries a metadata key, the snapshot carries
 // a truncated HMAC-SHA256 tag is written instead. | EncodeBackupSet 编码完整
 // 恢复集。尾部 CRC 覆盖之前全部字节；集合携带元数据密钥时改为写出带截断
-// HMAC-SHA256 标签的 v2 快照。
+// 截断 HMAC-SHA256 标签。
 func EncodeBackupSet(set BackupSet) ([]byte, error) {
 	return encodeBackupSet(set, set.macKey)
 }
@@ -218,39 +194,35 @@ func EncodeBackupSetWithMetadataKey(set BackupSet, key []byte) ([]byte, error) {
 
 // encodeBackupSet implements both snapshot versions. | encodeBackupSet 实现两种快照版本。
 func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
+	// Writers always emit the highest backup data version; an older set is
+	// converted first so no data is relabelled without its converter. |
+	// 写方总是写最高备份数据版本；旧数据集先经转换器升级，绝不在没有转换器时重标。
+	if set.DataVersion != 0 && set.DataVersion != BackupDataVersion {
+		converted, convErr := convertBackupSetDataVersion(set, set.DataVersion)
+		if convErr != nil {
+			return nil, convErr
+		}
+		set = converted
+	}
+	set.DataVersion = BackupDataVersion
 	if err := validateBackupSet(set); err != nil {
 		return nil, err
 	}
 	mac := len(macKey) > 0
 	trailer := backupSnapshotTrailer
-	version := backupSnapshotVersion
-	tail := set.NextLSN > set.LastLSN+1
-	switch {
-	case tail && set.DurableHighWater && mac:
+	version := FormatVersion
+	if mac {
 		trailer += backupSnapshotMACSize
-		version = backupSnapshotVersionTailHWMMAC
-	case tail && set.DurableHighWater:
-		version = backupSnapshotVersionTailHWM
-	case tail && mac:
-		trailer += backupSnapshotMACSize
-		version = backupSnapshotVersionTailMAC
-	case tail:
-		version = backupSnapshotVersionTail
-	case set.DurableHighWater && mac:
-		trailer += backupSnapshotMACSize
-		version = backupSnapshotVersionHWMMAC
-	case set.DurableHighWater:
-		version = backupSnapshotVersionHWM
-	case mac:
-		trailer += backupSnapshotMACSize
-		version = backupSnapshotVersionMAC
 	}
 	size := int(backupSnapshotHeaderSize) + len(set.Segments)*backupSegmentEntrySize +
 		len(set.Gaps)*backupGapEntrySize + trailer
 	buf := make([]byte, size)
 	copy(buf[bsOffMagic:], backupSnapshotMagic)
 	binary.LittleEndian.PutUint16(buf[bsOffVersion:], version)
-	var flags uint16
+	flags := formatFlagUnified
+	if mac {
+		flags |= metaFlagAuthenticated
+	}
 	if set.Encrypted {
 		flags |= metaFlagEncrypted
 	}
@@ -274,6 +246,10 @@ func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
 	binary.LittleEndian.PutUint32(buf[bsOffSegmentCount:], uint32(len(set.Segments)))
 	binary.LittleEndian.PutUint64(buf[bsOffActiveKCV:], set.ActiveKeyKCV)
 	binary.LittleEndian.PutUint32(buf[bsOffGapCount:], uint32(len(set.Gaps)))
+	// Backup data semantics version lives in the reserved header area, separate
+	// from the container FormatVersion. | 备份数据语义版本位于头部保留区，与容器
+	// FormatVersion 分离。
+	binary.LittleEndian.PutUint16(buf[bsOffReserved:], set.DataVersion)
 	off := int(backupSnapshotHeaderSize)
 	for _, m := range set.Segments {
 		e := buf[off : off+backupSegmentEntrySize]
@@ -305,8 +281,8 @@ func encodeBackupSet(set BackupSet, macKey []byte) ([]byte, error) {
 }
 
 // DecodeBackupSet decodes and validates a restore-complete set. An
-// authenticated v2 snapshot cannot be decoded without a metadata key and fails
-// closed with ErrAuth. | DecodeBackupSet 解码并校验完整恢复集。已认证 v2 快照
+// authenticated snapshot cannot be decoded without a metadata key and fails
+// closed with ErrAuth. | DecodeBackupSet 解码并校验完整恢复集。已认证快照
 // 没有元数据密钥时无法解码，以 ErrAuth 失败关闭。
 func DecodeBackupSet(data []byte) (BackupSet, error) {
 	return decodeBackupSet(data, nil)
@@ -334,32 +310,27 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 		return BackupSet{}, errs.Detail(ErrCorrupt, "bad backup snapshot magic | 备份快照 magic 非法")
 	}
 	version := binary.LittleEndian.Uint16(data[bsOffVersion:])
+	headerFlags := binary.LittleEndian.Uint16(data[bsOffFlags:])
+	if err := checkFormatVersion(version, headerFlags); err != nil {
+		return BackupSet{}, err
+	}
+	dataVersion := binary.LittleEndian.Uint16(data[bsOffReserved:])
+	if err := checkBackupDataVersion(dataVersion); err != nil {
+		return BackupSet{}, err
+	}
+	if binary.LittleEndian.Uint16(data[bsOffReserved+2:]) != 0 {
+		// The remaining reserved bytes must stay zero; nonzero is a newer field
+		// this build cannot interpret. | 其余保留字节必须为零；非零是本构建无法解释
+		// 的更新字段。
+		return BackupSet{}, errs.Detail(ErrUnsupported,
+			"backup snapshot reserved field 0x%[1]04x is newer than this reader | 备份快照保留字段 0x%[1]04x 高于本读取方支持",
+			binary.LittleEndian.Uint16(data[bsOffReserved+2:]))
+	}
 	trailer := backupSnapshotTrailer
-	authenticated := false
-	durableHWM := false
-	switch version {
-	case backupSnapshotVersion:
-	case backupSnapshotVersionMAC:
-		authenticated = true
+	authenticated := headerFlags&metaFlagAuthenticated != 0
+	durableHWM := headerFlags&metaFlagDurableHWM != 0
+	if authenticated {
 		trailer += backupSnapshotMACSize
-	case backupSnapshotVersionHWM:
-		durableHWM = true
-	case backupSnapshotVersionHWMMAC:
-		durableHWM = true
-		authenticated = true
-		trailer += backupSnapshotMACSize
-	case backupSnapshotVersionTail:
-	case backupSnapshotVersionTailMAC:
-		authenticated = true
-		trailer += backupSnapshotMACSize
-	case backupSnapshotVersionTailHWM:
-		durableHWM = true
-	case backupSnapshotVersionTailHWMMAC:
-		durableHWM = true
-		authenticated = true
-		trailer += backupSnapshotMACSize
-	default:
-		return BackupSet{}, errs.Detail(ErrUnsupported, "unsupported backup snapshot version %[1]d | 不支持的备份快照版本 %[1]d", version)
 	}
 	if binary.LittleEndian.Uint32(data[bsOffHeaderSize:]) != backupSnapshotHeaderSize {
 		return BackupSet{}, errs.Detail(ErrUnsupported, "unsupported backup snapshot layout | 不支持的备份快照布局")
@@ -382,10 +353,10 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 		}
 	} else if len(keys) > 0 {
 		// A caller that supplied a metadata key asked for authentication. A
-		// CRC-only v1 snapshot is forgeable by anyone with write access to the
+		// CRC-only snapshot is forgeable by anyone with write access to the
 		// backup store, so accepting it would silently defeat the key. Use
 		// DecodeBackupSet / RestoreDir explicitly for unauthenticated legacy
-		// restores. | 提供元数据密钥的调用方要求认证。仅 CRC 的 v1 快照可被任何有备份
+		// restores. | 提供元数据密钥的调用方要求认证。仅 CRC 的快照可被任何有备份
 		// 存储写权限的人伪造，接受它会静默使密钥失效。需要未认证旧式恢复时请显式使用
 		// DecodeBackupSet / RestoreDir。
 		return BackupSet{}, errs.Detail(ErrAuth,
@@ -403,11 +374,12 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 		int(backupSnapshotHeaderSize)+segCount*backupSegmentEntrySize+gapCount*backupGapEntrySize != len(body) {
 		return BackupSet{}, errs.Detail(ErrCorrupt, "backup snapshot section sizes do not match the file | 备份快照各段长度与文件不匹配")
 	}
-	flags := binary.LittleEndian.Uint16(data[bsOffFlags:])
+	flags := headerFlags &^ formatFlagUnified
 	if flags&^metaKnownFlags != 0 {
 		return BackupSet{}, errs.Detail(ErrUnsupported, "unknown backup snapshot flags 0x%04x | 未知备份快照 flags 0x%04x", flags, flags)
 	}
 	set := BackupSet{
+		DataVersion:      dataVersion,
 		CreatedNano:      int64(binary.LittleEndian.Uint64(data[bsOffCreatedNano:])),
 		FirstLSN:         binary.LittleEndian.Uint64(data[bsOffFirstLSN:]),
 		LastLSN:          binary.LittleEndian.Uint64(data[bsOffLastLSN:]),
@@ -420,10 +392,6 @@ func decodeBackupSet(data []byte, keys [][]byte) (BackupSet, error) {
 		HashAlgorithm:    HashAlgorithm((flags >> metaFlagHashShift) & metaFlagHashMask),
 		ActiveKeyID:      binary.LittleEndian.Uint32(data[bsOffActiveKeyID:]),
 		ActiveKeyKCV:     binary.LittleEndian.Uint64(data[bsOffActiveKCV:]),
-	}
-	if (flags&metaFlagDurableHWM != 0) != durableHWM {
-		return BackupSet{}, errs.Detail(ErrCorrupt,
-			"backup snapshot HWM flag and version disagree | 备份快照高水位标志与版本不一致")
 	}
 	copy(set.WalID[:], data[bsOffWalID:])
 	off := int(backupSnapshotHeaderSize)
@@ -489,8 +457,18 @@ func (w *WAL) captureBackupSet() *BackupSet {
 	if w.serializableDurable {
 		hash = w.hashAlg
 	}
+	dataVersion, err := backupCaptureDataVersion(BackupDataVersion, w.manifest)
+	if err != nil {
+		// A future data-semantics version needs durable evidence in the MANIFEST,
+		// and a non-current view must never relabel current data. Both fail
+		// closed. | 未来的数据语义版本需要 MANIFEST 中的持久证据，非当前视图也绝不
+		// 重标当前数据；两者都失败关闭。
+		w.setPoison(err)
+		return nil
+	}
 	set := &BackupSet{
-		WalID: w.walID, CreatedNano: w.createdNano, FirstLSN: w.firstLSN,
+		DataVersion: dataVersion,
+		WalID:       w.walID, CreatedNano: w.createdNano, FirstLSN: w.firstLSN,
 		Encrypted: w.encrypted, Serializable: w.serializableDurable,
 		DurableHighWater: w.hwmEnabled,
 		HashAlgorithm:    hash, ActiveKeyID: w.activeKeyID, ActiveKeyKCV: w.activeKCV,

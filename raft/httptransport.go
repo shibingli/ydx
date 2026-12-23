@@ -134,10 +134,10 @@ type HTTPTransportOptions struct {
 	// 出站队列长度，默认 64。
 	Queue int
 	// FrameMaxAge enables HMAC-covered frame freshness and replay rejection.
-	// See TCPTransportOptions.FrameMaxAge. SharedSecret is required and every
-	// peer must understand the auth frame flag. | FrameMaxAge 启用 HMAC 覆盖的帧
-	// 新鲜度与重放拒绝；见 TCPTransportOptions.FrameMaxAge。必须配置 SharedSecret，
-	// 且所有对端都要理解 auth 帧标志。
+	// See TCPTransportOptions.FrameMaxAge: zero selects a five-minute window
+	// when a secret is configured and a negative value disables it. |
+	// FrameMaxAge 启用 HMAC 覆盖的帧新鲜度与重放拒绝；见
+	// TCPTransportOptions.FrameMaxAge：配置密钥时零值选择五分钟窗口，负值关闭。
 	FrameMaxAge time.Duration
 	// DerivePerGroupKeys derives one HKDF-SHA256 HMAC subkey per Raft group from
 	// SharedSecret and binds the group ID into the authenticated frame header
@@ -252,11 +252,10 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 	if len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 && !opts.AllowInsecure {
 		return nil, errs.Detail(ErrInvalidConfig, "shared secret or GroupSecrets is required unless AllowInsecure is set")
 	}
-	if opts.FrameMaxAge < 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge must not be negative")
-	}
-	if opts.FrameMaxAge > 0 && len(opts.SharedSecret) == 0 && len(opts.GroupSecrets) == 0 {
-		return nil, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret or GroupSecrets")
+	frameAge, err := resolveFrameMaxAge(opts.FrameMaxAge,
+		len(opts.SharedSecret) > 0 || len(opts.GroupSecrets) > 0)
+	if err != nil {
+		return nil, err
 	}
 	if opts.DerivePerGroupKeys && len(opts.SharedSecret) == 0 {
 		return nil, errs.Detail(ErrInvalidConfig, "DerivePerGroupKeys requires SharedSecret")
@@ -273,10 +272,10 @@ func NewHTTPTransport(opts HTTPTransportOptions) (*HTTPTransport, error) {
 		keys:            keys,
 		maxBody:         opts.MaxBodyBytes,
 		queue:           opts.Queue,
-		frameMaxAge:     opts.FrameMaxAge,
+		frameMaxAge:     frameAge,
 		bodyReadTimeout: opts.BodyReadTimeout,
 		incarnation:     newIncarnation(),
-		replay:          newReplayGuard(opts.FrameMaxAge),
+		replay:          newReplayGuard(frameAge),
 		peers:           make(map[NodeID]*httpPeer),
 		stopCh:          make(chan struct{}),
 		preAuth:         newPreAuthGate(preAuthBytes),
@@ -1085,7 +1084,17 @@ func decodeFrameAuthMode(frame []byte, requireGroup bool) ([]Message, *frameAuth
 		return nil, nil, 0, errs.Detail(ErrTooLarge, "http frame messages %d for %d bytes",
 			count, len(payload)-d.pos)
 	}
-	msgs := make([]Message, 0, count)
+	// Allocate incrementally. A claimed count that passes the byte check but
+	// whose body is truncated can otherwise force an allocation of up to
+	// maxFrameMessages Message values (tens of MiB, ~25x amplification) from a
+	// few MiB of wire bytes. | 增量分配。通过字节检查但帧体被截断的声明数量，否则可能
+	// 仅用几 MiB 线字节就分配最多 maxFrameMessages 个 Message（数十 MiB，约 25 倍
+	// 放大）。
+	capacity := count
+	if capacity > entryInitialCapacity {
+		capacity = entryInitialCapacity
+	}
+	msgs := make([]Message, 0, capacity)
 	for i := uint64(0); i < count; i++ {
 		length := d.uvarint()
 		if d.err != nil {

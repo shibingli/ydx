@@ -46,7 +46,7 @@ func TestRetiredHighestSequenceIsNotActivated(t *testing.T) {
 	// the recovery anchor are lost. | 模拟中断的“截断到末尾”：MANIFEST 带有截断
 	// 水位和每个已创建序号的退休记录，而 META 与恢复锚点已丢失。
 	o := defaultOptions()
-	m, _, _, err := openManifest(dir, true, o.manifestShardRecords, o.manifestCompactRatio, 0o600, false)
+	m, _, _, _, err := openManifest(dir, true, o.manifestShardRecords, o.manifestCompactRatio, 0o600, false, manifestAuth{})
 	if err != nil {
 		t.Fatal(err)
 	}

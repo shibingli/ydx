@@ -37,7 +37,7 @@ func TestBackupMarkerMAC(t *testing.T) {
 		t.Fatal("authenticated marker accepted without a key")
 	}
 
-	data, err := readFileLimited(path, int64(backupHeaderSizeMAC))
+	data, err := readFileLimited(path, int64(backupHeaderSize))
 	if err != nil {
 		t.Fatal(err)
 	}

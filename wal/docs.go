@@ -194,60 +194,158 @@
 //
 // WithMetadataKey supplies an explicit key of at least 16 bytes, expands it
 // with HKDF-SHA256 (info "ydx/wal/metadata"), and enables HMAC-SHA256
-// authentication of META slots, the recovery anchor, TAIL, and BACKUP.snap.
-// WithMetadataMAC(true) enables the same protection for an encrypted WAL by
-// deriving a metadata key from every master key with the same HKDF step. Tags
-// are truncated to 24 bytes inside the existing META slot reserved area and
-// appended to the anchor, snapshot, and sidecar trailers, so no published field
-// offset moves. New readers accept old CRC-only v1/v2 metadata only for a
-// one-time upgrade: a non-empty directory with no authenticated witness needs
-// WithAllowUnauthenticatedMetadata(true), otherwise Open fails closed with
-// ErrAuth. Replacing every META slot with a self-consistent CRC-only v2 slot is
-// therefore rejected before recovery can retire segments. Keyed backup decode
-// and restore reject v1 CRC-only snapshots with ErrAuth, and an authenticated
-// directory refuses unauthenticated v1/v2 sidecars (they are rebuilt from the
-// segment). A v3 META or sidecar without a key, a failed tag, or a newer
-// unauthenticated slot over an authenticated one fails closed; there is no
-// CRC-only fallback. When a key is supplied, deleting every authenticated
-// metadata copy also refuses auto-repair. SetActiveKey rewrites both META,
-// anchor, and TAIL slots with the active key, so calling it with the current ID
-// after opening with both old and new keys retires the old key. The MAC key is
-// never persisted. Because MACs do not themselves provide monotonicity, pair
-// them with WithDurableHighWater(true) to detect replay of an old but valid
-// META/anchor generation. | WithMetadataKey 提供至少 16 字节的显式密钥，经
-// HKDF-SHA256（info "ydx/wal/metadata"）扩展，启用 META 槽、恢复锚点、TAIL 与
-// BACKUP.snap 的 HMAC-SHA256 认证。WithMetadataMAC(true) 为加密 WAL 以同一 HKDF
-// 步骤从每个主密钥派生元数据密钥，启用同等保护。标签截断为 24 字节，放在 META 槽
-// 既有保留区，并追加到锚点、快照与侧车尾部，因此没有任何已发布字段偏移移动。新读者
-// 只允许一次性升级旧的仅 CRC v1/v2 元数据：非空目录没有已认证见证时必须显式传入
-// WithAllowUnauthenticatedMetadata(true)，否则 Open 以 ErrAuth 失败关闭。因此把全部
-// META 槽替换为自洽的仅 CRC v2 槽会在恢复删段之前被拒绝。带密钥的备份解码/恢复拒绝
-// v1 仅 CRC 快照并返回 ErrAuth；已认证目录拒绝未认证的 v1/v2 侧车（从分段重建）。
-// v3 META/侧车缺少密钥、标签失败，或已认证槽之上出现更新却未认证的槽，都以 ErrAuth
-// 失败关闭，绝不回退到仅 CRC。提供密钥时，删除全部已认证元数据副本也会拒绝自动修复。
-// SetActiveKey 会用活动密钥重写两个 META、锚点与 TAIL 槽；同时加载新旧密钥打开后，
-// 以当前 ID 调用它即可完成重写并退役旧密钥。MAC 密钥绝不持久化。MAC 本身不提供
-// 单调性，应与 WithDurableHighWater(true) 搭配以检测旧但合法的 META/锚点代次重放。
+// authentication of META slots, the recovery anchor, TAIL, .idx sidecars, .bak
+// markers, BACKUP.snap, and the v9 MANIFEST. WithMetadataMAC(true) enables the
+// same protection for an encrypted WAL by deriving a metadata key from every
+// master key with the same HKDF step. Tags are truncated to 24 bytes inside the
+// existing META slot reserved area and appended to the anchor, snapshot, sidecar
+// and .bak trailers, so no published field offset moves. Every artifact shares
+// one FormatVersion: readers accept the current version and three previous minor
+// versions and refuse anything outside that window or without the unified
+// marker. Within the window, a non-empty directory with no authenticated witness
+// needs WithAllowUnauthenticatedMetadata(true) for a one-time upgrade, otherwise
+// Open fails closed with ErrAuth. Replacing every META slot with a self-consistent
+// CRC-only slot is therefore rejected before recovery can retire segments. |
+// WithMetadataKey 提供至少 16 字节的显式密钥，经 HKDF-SHA256（info
+// "ydx/wal/metadata"）扩展，启用 META 槽、恢复锚点、TAIL、`.idx` 侧车、`.bak`
+// 标记、`BACKUP.snap` 与 v9 MANIFEST 的 HMAC-SHA256 认证。WithMetadataMAC(true)
+// 为加密 WAL 以同一 HKDF 步骤从每个主密钥派生元数据密钥，启用同等保护。标签截断为
+// 24 字节，放在 META 槽既有保留区，并追加到锚点、快照、侧车与 `.bak` 尾部，因此
+// 没有任何已发布字段偏移移动。所有产物共享一个 FormatVersion：读方接受当前版本与
+// 向前 3 个小版本，窗口外或缺少统一标记一律拒绝。窗口内，非空目录没有已认证见证时
+// 必须显式传入 WithAllowUnauthenticatedMetadata(true) 完成一次性升级，否则 Open
+// 以 ErrAuth 失败关闭。因此把全部 META 槽替换为自洽的仅 CRC 槽会在恢复删段之前被
+// 拒绝。
 //
-// BackupNow writes a v2 (or v4 with durable high water, v6/v8 with a tail
-// high water) BACKUP.snap with a tag when metadata MACs are enabled. When the
-// source nextLSN/commitSeq is above
-// the last sealed segment, the tail variants v5-v8 preserve that high water and
-// record the tail gap, so a restore never reuses an acknowledged LSN.
-// DecodeBackupSet fails closed on such a snapshot;
-// DecodeBackupSetWithMetadataKey, RestoreDirWithMetadataKey, and
-// RestoreBackup with the same key options verify it. A caller that supplies a
-// key but presents a v1 CRC-only snapshot gets ErrAuth; unauthenticated legacy
-// restores must explicitly use DecodeBackupSet/RestoreDir without a key. The
-// v3/v4 snapshots carry the sticky durable-high-water marker, and restore writes
-// authenticated v3 META, v2 anchor, and TAIL directly. |
-// 启用元数据 MAC 时，BackupNow 写出带标签的 v2（启用持久高水位时为 v4）
-// BACKUP.snap；当源 nextLSN/commitSeq 高于最后封段时，tail 变体 v5–v8 保留该高水位
-// 并记录尾部缺口，使恢复绝不复用已确认 LSN。DecodeBackupSet 对此类快照失败关闭；DecodeBackupSetWithMetadataKey、
-// RestoreDirWithMetadataKey 以及带相同密钥选项的 RestoreBackup 会校验它。提供密钥
-// 却收到 v1 仅 CRC 快照时返回 ErrAuth；未认证旧式恢复必须显式使用不带密钥的
-// DecodeBackupSet/RestoreDir。v3/v4 快照携带粘性持久高水位标记，恢复直接写出已认证
-// 的 v3 META、v2 锚点与 TAIL。
+// A v9 MANIFEST authenticates every 120-byte record through a sibling
+// NNNNNNNN.mac sidecar: a 24-byte header (magic, FormatVersion, flags, shard
+// index, active key ID, CRC) followed by one truncated HMAC-SHA256 tag per
+// record. The tag input binds the shard index, record index, active key ID and
+// the record bytes, so records cannot be reordered or moved between shards
+// undetected; record flag bit 6 marks a shard covered by .mac. Writers emit the
+// sidecar on append, rotation, compaction, rewrite, migration and key rotation
+// whenever a metadata key is configured; without a key neither the sidecar nor
+// the flag is written. Readers verify every tag. A CRC, shard-index or key-ID
+// mismatch, or more tags than records, fails closed with ErrAuth; fewer tags than
+// records is the crash window between the shard and sidecar fsyncs and only
+// makes the manifest unauthenticated. A completely missing .mac does the same:
+// recovery falls back to the directory scan and a writable open regenerates the
+// tags, so a missing sidecar is never reported as corruption. A MANIFEST whose
+// tags verified is a trusted witness for segment membership, retirement,
+// synced-seal evidence and firstLSN/commitSeq even when META and the anchor are
+// gone; a CRC-only or unsigned manifest still cannot drive membership,
+// retirement, deletion or watermarks. Migration from v8 rewrites every shard at
+// v9, regenerates .mac, rechecks the canonical digest and verifies the tags
+// before switching; any mismatch restores the staged shards. |
+// v9 MANIFEST 用旁挂的 NNNNNNNN.mac 认证每条 120 字节记录：24 字节头部（magic、
+// FormatVersion、flags、分片索引、活动密钥 ID、CRC）后每条记录一个截断
+// HMAC-SHA256 标签。标签输入绑定分片索引、记录索引、活动密钥 ID 与记录字节，因此
+// 重排记录或跨分片搬移都会被检测；记录标志 bit 6 表示该分片带 `.mac`。配置元数据
+// 密钥时，追加、轮转、压缩、重写、迁移与密钥轮换都会写出旁挂文件；无密钥时既不写
+// 旁挂文件也不置位。读方逐条校验标签：CRC、分片索引或密钥 ID 不符，或标签多于记录，
+// 以 ErrAuth 失败关闭；标签少于记录是分片与旁挂文件 fsync 之间的崩溃窗口，只让
+// MANIFEST 未认证。完全缺失 `.mac` 同样只让 MANIFEST 未认证：恢复回退目录
+// 扫描，可写打开会重新生成标签，因此缺失旁挂文件绝不被报告为损坏。标签校验通过的
+// MANIFEST 是可信见证，即使 META 与锚点都已丢失，也可提供分段成员、退休、封印同步
+// 证据与 firstLSN/commitSeq；仅 CRC 或未签名的 MANIFEST 仍不得驱动成员、退休、删除
+// 或水位。v8→v9 迁移把全部分片重写为 v9、重新生成 `.mac`、重读规范摘要并在切换前
+// 校验标签；任何不一致都会恢复暂存分片。
+//
+// Keyed backup decode and restore reject unauthenticated snapshots with ErrAuth,
+// and an authenticated directory refuses sidecars without the authentication
+// flag (they are rebuilt from the segment). SetActiveKey rewrites both META,
+// anchor and TAIL slots, re-signs every authenticated sidecar and re-signs the
+// manifest .mac tag stream immediately. MACs do not provide
+// monotonicity, so pair them with WithDurableHighWater(true) to detect replay of
+// an old but valid META/anchor generation. |
+// 带密钥的备份解码/恢复拒绝未认证快照并返回 ErrAuth；已认证目录拒绝无认证标志的
+// 侧车（从分段重建）。SetActiveKey 会重写两个 META、锚点与 TAIL 槽并重签全部已认证
+// 侧车，并立即重签 MANIFEST 的 `.mac` 标签流。MAC 本身不提供单调性，
+// 应与 WithDurableHighWater(true) 搭配以检测旧但合法的 META/锚点代次重放。
+// BackupNow writes one unified-format BACKUP.snap. Flags record the sticky
+// durable-high-water marker and, when metadata MACs are enabled, the
+// authentication tag. When the source nextLSN/commitSeq is above the last
+// sealed segment, the snapshot preserves that high water and records the tail
+// gap, so a restore never reuses an acknowledged LSN. DecodeBackupSet fails
+// closed on an authenticated snapshot; DecodeBackupSetWithMetadataKey,
+// RestoreDirWithMetadataKey, and RestoreBackup with the same key options verify
+// it. A caller that supplies a key but presents an unauthenticated snapshot
+// gets ErrAuth; unauthenticated restores must explicitly use
+// DecodeBackupSet/RestoreDir without a key. Restore writes unified-version
+// META, anchor, and TAIL directly. |
+// BackupNow 写出统一格式的 BACKUP.snap：flags 记录粘性持久高水位标记，启用元数据
+// MAC 时还记录认证标签。当源 nextLSN/commitSeq 高于最后封段时，快照保留该高水位
+// 并记录尾部缺口，使恢复绝不复用已确认 LSN。DecodeBackupSet 对已认证快照失败关闭；
+// DecodeBackupSetWithMetadataKey、RestoreDirWithMetadataKey 以及带相同密钥选项的
+// RestoreBackup 会校验它。提供密钥却收到未认证快照时返回 ErrAuth；未认证恢复必须
+// 显式使用不带密钥的 DecodeBackupSet/RestoreDir。恢复直接写出统一版本的 META、
+// 锚点与 TAIL。
+//
+// # Format versions | 格式版本
+//
+// Every on-disk artifact shares FormatVersion, and writers always emit the
+// highest version. Readers accept the current version and three previous minor
+// versions; anything outside that window, or lacking the unified marker, fails
+// closed with ErrUnsupported. Backup snapshots, .bak markers and MANIFEST
+// records carry a second, independent BackupDataVersion that describes the
+// semantics of the backed-up data (which
+// LSN, high-water, gap and segment fields are meaningful and how restore
+// interprets them). A layout change bumps FormatVersion; a data-semantics change
+// bumps BackupDataVersion; both are validated separately. Regenerable proofs
+// such as .bak markers require the current versions and are re-issued instead
+// of migrated. A writable Open converts an old data version through the
+// converter for that version before rewriting the MANIFEST at both current
+// versions; a read-only Open accepts old data semantics without rewriting.
+// EncodeBackupSet converts an explicitly old data version before writing, and
+// restore converts the snapshot before publishing. Capture requires the
+// MANIFEST view to already be at the current data version and poisons the WAL
+// otherwise. v1→v2 is an identity conversion; raising BackupDataVersion
+// requires a converter for every version in the compatibility window, and only
+// the current version is a valid conversion target. Upgrading a directory
+// to a newer FormatVersion requires migrating the old data, verifying the local
+// digests, verifying that every replica reports the same target format and data
+// versions with no pending migration, and only then switching; after the switch
+// no old version is written again. This repository
+// carries no pre-unification data, so older scattered formats are rejected
+// rather than guessed at. |
+// 所有磁盘产物共享 FormatVersion，写方总是写最高版本。读方接受当前版本与向前 3 个
+// 小版本；窗口外或缺少统一标记一律以 ErrUnsupported 失败关闭。备份快照、`.bak`
+// 标记与 MANIFEST 记录另有一个独立的 BackupDataVersion，描述被备份数据的语义（哪些 LSN、高水位、缺口与分段字段有意义
+// 以及恢复如何解释）。布局变化提升 FormatVersion，数据语义变化提升 BackupDataVersion，
+// 两者分别校验。`.bak` 等可再生成的凭据要求当前版本并重新签发，不做就地迁移；
+// 可写 Open 先用该版本的转换器转换旧数据版本，再以两个当前版本重写 MANIFEST；
+// 只读 Open 接受旧数据语义且不重写；编码与恢复在写出/发布前转换显式旧数据版本；
+// 捕获要求 MANIFEST 视图已是当前数据版本，否则 poison WAL。
+// v1→v2 是恒等转换；提升 BackupDataVersion 必须为兼容窗口内每个版本保留转换器，
+// 且只有当前版本是合法转换目标。恢复还会把兼容的旧段头迁移为当前容器版本。
+// 把目录升级到更高 FormatVersion 必须先迁移旧数据、校验本地摘要、
+// 确认每个副本报告相同的目标格式/数据版本且没有待迁移后才切换；切换后不再写旧版本。
+// 本仓库不携带统一之前的数据，旧的分散格式直接拒绝，不做猜测解释。
+//
+// # Migration reports | 迁移报告
+//
+// A successful Open publishes a MigrationReport through
+// (*WAL).MigrationReport. It records the lowest old versions observed, the
+// target versions, whether a writable Open rewrote old artifacts (Migrated) or
+// a read-only Open left them pending (Pending), and a canonical SHA-256 over the
+// post-Open MANIFEST view, META, TAIL and segment summaries. The digest is a
+// local proof for one directory (before/after a migration, or a byte copy of
+// it); independently created replicas have different walID, LSN and segment
+// layouts, so the digest must not be compared across them. A multi-replica
+// upgrade calls CompareMigrationReports with one report per replica: it
+// compares only ToFormatVersion and ToBackupDataVersion and requires every
+// report to prove a completed migration; CompareMigrationReportGroups adds the
+// requirement that every replica contains every group. Log and state-machine
+// consistency remains the consensus layer's responsibility.
+// |
+// 成功 Open 后可通过 (*WAL).MigrationReport 取得 MigrationReport。它记录观测到的
+// 最低旧版本、目标版本、可写 Open 是否重写了旧产物（Migrated）、只读 Open 是否留下
+// 待迁移（Pending），以及 Open 完成时 MANIFEST 视图、META、TAIL 与分段摘要的规范
+// SHA-256。摘要只对单个目录构成证明（迁移前后或该目录的字节副本）；独立创建的副本
+// walID、LSN 与分段布局不同，不得跨副本比较摘要。多副本升级用
+// CompareMigrationReports 接收每个副本一份报告：只比较 ToFormatVersion 与
+// ToBackupDataVersion，并要求每份报告证明迁移已完成；CompareMigrationReportGroups
+// 额外要求每个副本包含每个组。日志与状态机一致性仍由共识层负责。
 //
 // # Limits | 限制
 //
@@ -307,21 +405,20 @@
 // 检测到的幽灵段。严格 Open 在返回错误前会投递排队的恢复报告，使序号与精确 LSN
 // 区间保持可观测。
 //
-// Sidecars are versioned: readers accept v1 (sparse/key index only) and v2
-// (dense per-record offsets plus the synced-at-seal flag). Exact-key queries use
-// the dense table when present so a hit is one positional read; a missing or
-// unusable sidecar is negatively cached per segment so random reads do not
-// repeat open/stat/decode. Checkpoint sidecars deliberately omit the Key index
-// (they carry only the sparse index and dense offsets), so a checkpoint never
-// copies the writer's whole map; a sealed segment recovered from such a sidecar
-// rebuilds its Key index on demand instead of returning partial results. Pinned
+// Sidecars use the same unified FormatVersion. Exact-key queries use the dense
+// per-record offset table when present so a hit is one positional read; a
+// missing or unusable sidecar is negatively cached per segment so random reads
+// do not repeat open/stat/decode. Checkpoint sidecars deliberately omit the Key
+// index (they carry only the sparse index and dense offsets), so a checkpoint
+// never copies the writer's whole map; a sealed segment recovered from such a
+// sidecar rebuilds its Key index on demand instead of returning partial
+// results.
 // Scan/Query readers keep the segment view and FirstLSN captured at creation, so
 // a concurrent Truncate cannot omit records that existed when the read started. |
-// 侧车带版本：读取方接受 v1（仅稀疏/Key 索引）与 v2（每条记录的稠密偏移加
-// “封印已同步”标志）。精确 Key 查询在稠密表可用时每次命中只需一次位置读；缺失或
-// 不可用的侧车按分段负缓存，随机读不会重复 open/stat/decode。检查点侧车刻意省略
-// Key 索引（只携带稀疏索引与稠密偏移），因此检查点永不复制写入方的整个映射；从
-// 这类侧车恢复的封段会按需重建 Key 索引，而不是返回部分结果。固定范围的
+// 侧车使用同一个统一 FormatVersion。精确 Key 查询在稠密表可用时每次命中只需一次
+// 位置读；缺失或不可用的侧车按分段负缓存，随机读不会重复 open/stat/decode。检查点
+// 侧车刻意省略 Key 索引（只携带稀疏索引与稠密偏移），因此检查点永不复制写入方的整个
+// 映射；从这类侧车恢复的封段会按需重建 Key 索引，而不是返回部分结果。固定范围的
 // Scan/Query 读者保留创建时捕获的分段视图与 FirstLSN，并发 Truncate 不会跳过读取
 // 开始时仍存在的记录。
 //

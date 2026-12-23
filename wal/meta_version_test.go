@@ -1,7 +1,6 @@
 package wal
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,16 +9,17 @@ import (
 	"testing"
 )
 
-// TestMetaV1UpgradesToV2 verifies that a v1 META slot is accepted, rewritten
-// as v2 on the next persist, and keeps the records readable. | 验证 v1 META 槽
-// 被接受、在下一次持久化时写成 v2，且记录仍可读。
-func TestMetaV1UpgradesToV2(t *testing.T) {
+// TestMetaLegacyVersionIsRejected verifies the unified format policy: a slot
+// written before the unification (no unified marker) or below the compatibility
+// window is rejected instead of being guessed at. | 验证统一格式策略：统一之前
+// 写入（缺少统一标记）或低于兼容窗口的槽会被拒绝，而不是被猜测解释。
+func TestMetaLegacyVersionIsRejected(t *testing.T) {
 	dir := t.TempDir()
 	w, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Append(context.Background(), Record{Data: []byte("v1-meta")}); err != nil {
+	if _, err := w.Append(context.Background(), Record{Data: []byte("legacy")}); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {
@@ -31,47 +31,43 @@ func TestMetaV1UpgradesToV2(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Rewrite every valid slot as version 1 and refresh its CRC. |
-		// 把每个有效槽改回版本 1 并刷新 CRC。
 		for off := 0; off+metaSlotSize <= len(data); off += metaSlotSize {
 			slot := data[off : off+metaSlotSize]
 			if slot[0] == 0 {
 				continue
 			}
-			binary.LittleEndian.PutUint16(slot[metaOffVersion:], metaVersionV1)
+			// Version 3 was the pre-unification META generation and carries no
+			// unified marker. | 版本 3 是统一之前的 META 代次，且没有统一标记。
+			binary.LittleEndian.PutUint16(slot[metaOffVersion:], 3)
 			binary.LittleEndian.PutUint32(slot[metaCRCOffset:], checksum(slot[:metaCRCOffset]))
 		}
 		if err := os.WriteFile(path, data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	w2, err := Open(dir)
-	if err != nil {
-		t.Fatalf("open v1 META: %v", err)
+	if _, err := Open(dir); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Open err = %v, want ErrUnsupported", err)
 	}
-	rec, err := w2.Read(1)
-	if err != nil || !bytes.Equal(rec.Data, []byte("v1-meta")) {
-		t.Fatalf("read v1 META record: %q, %v", rec.Data, err)
+}
+
+// TestMetaCompatibilityWindow verifies that a slot at the oldest accepted
+// version with the unified marker decodes, while one below the window does
+// not. | 验证带统一标记、处于兼容窗口最旧版本の槽可以解码，低于窗口则不行。
+func TestMetaCompatibilityWindow(t *testing.T) {
+	var slot [metaSlotSize]byte
+	encodeMetaSlot(slot[:], metaState{
+		generation: 1, nextSeq: 1, nextLSN: 1, createdNano: 1, firstLSN: 1,
+		walID: [16]byte{1},
+	})
+	binary.LittleEndian.PutUint16(slot[metaOffVersion:], MinCompatibleFormatVersion)
+	binary.LittleEndian.PutUint32(slot[metaCRCOffset:], checksum(slot[:metaCRCOffset]))
+	if _, valid, err := decodeMetaSlot(slot[:]); err != nil || !valid {
+		t.Fatalf("oldest compatible slot: valid=%v err=%v", valid, err)
 	}
-	if err := w2.Close(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(filepath.Join(dir, metaFileName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	upgraded := false
-	for off := 0; off+metaSlotSize <= len(data); off += metaSlotSize {
-		slot := data[off : off+metaSlotSize]
-		if slot[0] == 0 {
-			continue
-		}
-		if binary.LittleEndian.Uint16(slot[metaOffVersion:]) == metaVersion {
-			upgraded = true
-		}
-	}
-	if !upgraded {
-		t.Fatal("META was not upgraded to v2")
+	binary.LittleEndian.PutUint16(slot[metaOffVersion:], MinCompatibleFormatVersion-1)
+	binary.LittleEndian.PutUint32(slot[metaCRCOffset:], checksum(slot[:metaCRCOffset]))
+	if _, _, err := decodeMetaSlot(slot[:]); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("below-window slot err = %v, want ErrUnsupported", err)
 	}
 }
 
@@ -117,17 +113,56 @@ func TestSerializableSM3AdoptedFromMeta(t *testing.T) {
 	}
 }
 
-// TestMetaVersionRejectsUnknown verifies that a future META version is not
-// silently parsed as v1/v2. | 验证未来 META 版本不会被静默当作 v1/v2 解析。
+// TestMetaVersionRejectsUnknown verifies that a future META version fails
+// closed instead of being parsed as the current layout. | 验证未来 META 版本失败
+// 关闭，而不是按当前布局解析。
 func TestMetaVersionRejectsUnknown(t *testing.T) {
 	var slot [metaSlotSize]byte
 	encodeMetaSlot(slot[:], metaState{
 		generation: 1, nextSeq: 1, nextLSN: 1, createdNano: 1, firstLSN: 1,
 		walID: [16]byte{1},
 	})
-	binary.LittleEndian.PutUint16(slot[metaOffVersion:], metaVersion+1)
+	binary.LittleEndian.PutUint16(slot[metaOffVersion:], FormatVersion+1)
 	binary.LittleEndian.PutUint32(slot[metaCRCOffset:], checksum(slot[:metaCRCOffset]))
 	if _, _, err := decodeMetaSlot(slot[:]); err == nil {
 		t.Fatal("unknown META version was accepted")
+	}
+}
+
+// TestMetaWriterUsesUnifiedVersion verifies that every META slot written by
+// this build carries the unified version and marker. | 验证本构建写出的每个
+// META 槽都携带统一版本与标记。
+func TestMetaWriterUsesUnifiedVersion(t *testing.T) {
+	dir := t.TempDir()
+	w, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Append(context.Background(), Record{Data: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, metaFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for off := 0; off+metaSlotSize <= len(data); off += metaSlotSize {
+		slot := data[off : off+metaSlotSize]
+		if slot[0] == 0 {
+			continue
+		}
+		found = true
+		if got := binary.LittleEndian.Uint16(slot[metaOffVersion:]); got != FormatVersion {
+			t.Fatalf("META version = %d, want %d", got, FormatVersion)
+		}
+		if flags := binary.LittleEndian.Uint16(slot[metaOffFlags:]); flags&formatFlagUnified == 0 {
+			t.Fatalf("META flags 0x%04x lack the unified marker", flags)
+		}
+	}
+	if !found {
+		t.Fatal("no META slot written")
 	}
 }

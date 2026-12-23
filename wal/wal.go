@@ -83,6 +83,10 @@ type WAL struct {
 	backupTarget      string
 
 	recoveryReports []error
+	// sawOldSidecars and dirScanned drive sidecar format migration on writable
+	// Open. | sawOldSidecars 与 dirScanned 驱动可写 Open 的侧车格式迁移。
+	sawOldSidecars bool
+	dirScanned     bool
 
 	segments      []*segment
 	aadScratch    []byte
@@ -210,6 +214,10 @@ type WAL struct {
 	hwmReady            bool
 	hashAlg             HashAlgorithm
 
+	// migration is captured by Open after every migration step and is immutable
+	// afterwards. | migration 由 Open 在全部迁移步骤后捕获，之后不可变。
+	migration migrationObservation
+
 	keyIndexOverflow bool
 	workersStarted   bool
 	// workersReady is the lock-free fast path for ensureWorkers. It is set only
@@ -326,6 +334,10 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 		w.abortOpen()
 		return nil, err
 	}
+	// Old-version flags are cleared by successful migrations, so capture them
+	// before the writable block rewrites anything. | 成功迁移会清除旧版本标志，
+	// 因此在可写块重写任何产物之前先捕获它们。
+	w.captureMigrationEvidence()
 	if !o.readOnly {
 		// A segment retired by an earlier cleaner may have lost its .wal but kept
 		// its .idx/.bak after a crash; remove those orphans before serving reads. |
@@ -383,6 +395,24 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 			w.abortOpen()
 			return nil, err
 		}
+		if err := w.verifyMetaFormat(); err != nil {
+			w.abortOpen()
+			return nil, err
+		}
+		if err := w.migrateAnchorFormat(); err != nil {
+			w.abortOpen()
+			return nil, err
+		}
+		if !w.dirScanned {
+			if err := w.detectOldSidecars(); err != nil {
+				w.abortOpen()
+				return nil, err
+			}
+		}
+		if err := w.migrateSidecars(); err != nil {
+			w.abortOpen()
+			return nil, err
+		}
 		writeAnchor := w.anchorFile != nil || w.stateDirty.Load() || anchorMissing
 		if writeAnchor {
 			if err := w.persistAnchorIfChanged(); err != nil {
@@ -397,6 +427,12 @@ func Open(dir string, opts ...Option) (*WAL, error) {
 			w.startWorkers()
 		}
 	}
+	// Fold in evidence discovered by the writable migrations (for example a
+	// sidecar version found after recovery's directory scan), then freeze the
+	// report before workers can append. | 合并可写迁移发现的证据（例如恢复目录
+	// 扫描之后才发现的侧车版本），并在 worker 追加前冻结报告。
+	w.captureMigrationEvidence()
+	w.finalizeMigrationReport()
 	w.flushRecoveryReports()
 	return w, nil
 }
@@ -654,6 +690,11 @@ func (w *WAL) Stats() Stats {
 	s.RecoveredFromAnchor = w.recoveredFromAnchor
 	s.AutoRepaired = w.autoRepaired
 	s.Poisoned = w.poisonedErr() != nil
+	s.FormatVersion = FormatVersion
+	s.BackupDataVersion = BackupDataVersion
+	if w.manifest != nil {
+		s.BackupDataVersion = w.manifest.dataVersion()
+	}
 	return s
 }
 

@@ -50,7 +50,7 @@ func decodeHardStateFile(data []byte) (HardState, error) {
 		Vote:   NodeID(binary.LittleEndian.Uint64(data[17:25])),
 		Commit: binary.LittleEndian.Uint64(data[25:33]),
 	}
-	if hs.Term > maxCounter || uint64(hs.Vote) > maxCounter || hs.Commit > maxCounter {
+	if hs.Term >= maxSafeCounter || uint64(hs.Vote) >= maxSafeCounter || hs.Commit >= maxSafeCounter {
 		return HardState{}, errs.Detail(ErrCorrupt,
 			"hard state exceeds counter limit | 硬状态超过计数上限")
 	}

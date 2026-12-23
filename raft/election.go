@@ -7,6 +7,42 @@ import (
 	ydlog "github.com/shibingli/ydx/log"
 )
 
+// voteForceContext marks a vote request created by a leadership transfer. A
+// voter that still holds a leader lease normally rejects higher-term vote
+// requests; the transfer target must be able to campaign immediately, so the
+// marker (covered by frame authentication) bypasses only that lease check. |
+// voteForceContext 标记由领导权转移产生的投票请求。仍持有领导租约的投票者通常会
+// 拒绝更高任期的投票请求；转移目标必须能立即竞选，因此该标记（受帧认证覆盖）只跳过
+// 租约检查。
+var voteForceContext = []byte("raft/transfer")
+
+// inVoteLease reports whether a higher-term vote request must be ignored
+// because this node heard from a live leader within its minimum election
+// timeout (the CheckQuorum voting lease). Ignoring the request neither advances
+// the term nor clears the leader, so a partitioned or stale candidate cannot
+// depose a healthy leader; the lease expires at the same bound that would make
+// this node start its own election. A leadership-transfer vote carries
+// voteForceContext and bypasses the lease. | inVoteLease 报告是否必须忽略更高任期的
+// 投票请求：本节点在最小选举超时内收到过存活领导者的消息（CheckQuorum 投票租约）。
+// 忽略请求既不推进任期也不清除领导者，因此被分区或过期的候选者无法罢免健康领导者；
+// 租约在本节点本应发起选举的同一时刻到期。领导权转移投票携带 voteForceContext，
+// 跳过租约检查。
+func (n *Node) inVoteLease(m *Message) bool {
+	if n.cfg.DisableCheckQuorum || n.state == StateLeader {
+		return false
+	}
+	switch m.Type {
+	case MsgVote:
+		if len(m.Context) == len(voteForceContext) && string(m.Context) == string(voteForceContext) {
+			return false
+		}
+	case MsgPreVote:
+	default:
+		return false
+	}
+	return n.leader != 0 && n.electionElapsed < n.electionTimeout
+}
+
 // campaign starts a pre-vote or a real election. Pre-vote probes the cluster
 // without advancing the term, so a partitioned member cannot depose a healthy
 // leader. | campaign 发起预投票或真实选举。预投票在不推进任期的情况下探测集群，
@@ -213,12 +249,21 @@ func (n *Node) startVote() {
 	// 持久化完成前不会计入自投票或成为领导者（见 maybeBecomeLeader）。这样把一次
 	// fsync 与网络往返重叠；持久化前崩溃只会丢失本次候选资格，因为选票不会被计入，
 	// 也不会执行领导者动作。
-	n.broadcastVoters(Message{
+	voteReq := Message{
 		Type:     MsgVote,
 		Term:     term,
 		LogIndex: last,
 		LogTerm:  lastTerm,
-	})
+	}
+	if n.forceCampaign {
+		// A leadership transfer asks voters to override a still-valid leader
+		// lease; the marker is authenticated together with the frame and never
+		// changes a vote beyond skipping the lease check. | 领导权转移要求投票者
+		// 覆盖仍然有效的领导租约；该标记随帧一起认证，除跳过租约检查外不改变选票语义。
+		voteReq.Context = voteForceContext
+		n.forceCampaign = false
+	}
+	n.broadcastVoters(voteReq)
 	n.deferAction(seq, func(err error) {
 		if err != nil || n.term != term || n.state != StateCandidate {
 			return
@@ -379,6 +424,8 @@ func (n *Node) becomeLeader() {
 	n.heartbeatElapsed = 0
 	n.leadTransferee = 0
 	n.transferElapsed = 0
+	n.transferLeaseBlocked = false
+	n.forceCampaign = false
 	n.leaveIndex = 0
 	n.removalIndex = 0
 	n.pendingRemoval = nil
@@ -476,6 +523,8 @@ func (n *Node) becomeFollower(term uint64, leader NodeID, persist bool) uint64 {
 	n.removalIndex = 0
 	n.leaseUntil = time.Time{}
 	n.publishLease()
+	n.transferLeaseBlocked = false
+	n.forceCampaign = false
 	n.remoteReads.failAll(ErrLeadershipLost)
 	n.termStartIndex = 0
 	var seq uint64
@@ -685,6 +734,7 @@ func (n *Node) handleTimeoutNow(m *Message) {
 		return
 	}
 	n.resetElection()
+	n.forceCampaign = true
 	n.campaign(false)
 }
 

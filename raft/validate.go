@@ -10,6 +10,25 @@ import "math"
 // 值。
 const maxCounter uint64 = math.MaxInt64
 
+// maxTermJump bounds how far one inbound message may advance the local term.
+// A legitimate leader's term grows by one per election, so a single jump past
+// this bound can only come from a fault or an attacker trying to exhaust the
+// term space; the message is dropped before any state transition. The bound is
+// far above any realistic term (one election per second for 136 years) so a
+// healthy cluster can never reach it. | maxTermJump 限制单条入站消息可推进本地任期
+// 的幅度。合法领导者的任期每次选举只增加一，超过该幅度只能来自故障或试图耗尽任期
+// 空间的攻击，消息在任何状态转换前被丢弃。该上界远高于任何现实任期（每秒一次选举
+// 连续 136 年），健康集群不可能触及。
+const maxTermJump uint64 = 1 << 32
+
+// maxSafeCounter is the highest term or index accepted from a peer or persisted
+// in a log. It leaves a full maxTermJump of headroom below maxCounter, so no
+// accepted value can bring term+1 or index+1 close to overflow even after the
+// largest allowed jump. | maxSafeCounter 是从对端接受或写入日志的最高任期或索引。
+// 它在 maxCounter 之下留出完整 maxTermJump 余量，因此即使经过最大允许跳变，任何
+// 被接受的值也不会让 term+1 或 index+1 接近溢出。
+const maxSafeCounter = maxCounter - maxTermJump
+
 // maxInboundContextBytes bounds the opaque Context of one message. Read
 // batching uses at most ~4 KiB; heartbeats use 16 bytes. Without this bound a
 // control-lane message could carry tens of MiB of Context and evade the
@@ -63,9 +82,15 @@ func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnaps
 	if m.Type != MsgApp && len(m.Entries) > 0 {
 		return false
 	}
-	if m.Term > maxCounter || m.Index > maxCounter || m.LogIndex > maxCounter ||
-		m.LogTerm > maxCounter || m.Commit > maxCounter ||
-		m.RejectHint > maxCounter || m.RejectTerm > maxCounter {
+	// Counters exactly at the ceiling are rejected too: accepting maxCounter as
+	// a term exhausts term+1 on every future election, and accepting it as a
+	// log or snapshot index makes the log permanently unable to append. A
+	// single authenticated frame must not be able to brick a replica. |
+	// 等于上限的计数同样拒绝：把 maxCounter 作为任期会耗尽此后每次选举的 term+1，
+	// 作为日志/快照索引则使日志永久无法追加。单条已认证帧不得让副本永久失效。
+	if m.Term >= maxSafeCounter || m.Index >= maxSafeCounter || m.LogIndex >= maxSafeCounter ||
+		m.LogTerm >= maxSafeCounter || m.Commit >= maxSafeCounter ||
+		m.RejectHint >= maxSafeCounter || m.RejectTerm >= maxSafeCounter {
 		return false
 	}
 	// A vote request's log term can never exceed the sender's term. Accepting
@@ -95,7 +120,7 @@ func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnaps
 		prevTerm := m.LogTerm
 		for i := range m.Entries {
 			e := &m.Entries[i]
-			if e.Index == 0 || e.Index > maxCounter || e.Term == 0 || e.Term > maxCounter ||
+			if e.Index == 0 || e.Index >= maxSafeCounter || e.Term == 0 || e.Term >= maxSafeCounter ||
 				e.Term > m.Term || e.Term < prevTerm || e.Index != prev+1 {
 				// An entry term ahead of its carrying message would let an
 				// authenticated but faulty peer install a term no election can
@@ -110,7 +135,7 @@ func validInboundLimits(m *Message, maxBatchBytes, maxBatchEntries int, maxSnaps
 		}
 	}
 	if s := m.Snapshot; s != nil {
-		if s.Index == 0 || s.Index > maxCounter || s.Term == 0 || s.Term > maxCounter ||
+		if s.Index == 0 || s.Index >= maxSafeCounter || s.Term == 0 || s.Term >= maxSafeCounter ||
 			s.Term > m.Term {
 			return false
 		}

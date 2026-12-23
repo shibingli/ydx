@@ -65,8 +65,12 @@ func (e Entry) clone() Entry {
 // size returns the approximate heap footprint used for batching and flow control.
 // | size 返回用于批处理与流控的近似内存占用。
 func (e Entry) size() int {
-	return len(e.Data) + 48
+	return len(e.Data) + entryOverhead
 }
+
+// entryOverhead is the fixed encoded cost of one entry beyond its payload. |
+// entryOverhead 是单条日志项在负载之外的固定编码开销。
+const entryOverhead = 48
 
 // HardState is the durable part of Raft state that must survive a crash. Commit
 // is persisted opportunistically to shorten recovery; safety does not depend on

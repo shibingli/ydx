@@ -188,6 +188,14 @@ type Stats struct {
 	RecoveredFromAnchor        bool
 	AutoRepaired               bool
 	Poisoned                   bool
+	// FormatVersion is the on-disk format version of this build. |
+	// FormatVersion 是本构建的磁盘格式版本。
+	FormatVersion uint16
+	// BackupDataVersion is the backup data-semantics version of the current
+	// MANIFEST (or of this build when no manifest exists). |
+	// BackupDataVersion 是当前 MANIFEST 的备份数据语义版本（无 MANIFEST 时为本构建
+	// 的版本）。
+	BackupDataVersion uint16
 }
 
 // EngineInfo describes the detected platform fast paths. | EngineInfo 描述探测到的平台快路径。
@@ -321,6 +329,14 @@ type RollbackGuard func(RollbackWitness) error
 // 可完整恢复的备份快照：包含重建 META、MANIFEST 与恢复锚点所需的元数据，以及
 // 覆盖 [FirstLSN,LastLSN] 的封段清单。
 type BackupSet struct {
+	// DataVersion is the backup data-semantics version, independent of the
+	// container FormatVersion. EncodeBackupSet always writes BackupDataVersion;
+	// DecodeBackupSet accepts the current version and three previous minor data
+	// versions and returns the version found in the snapshot. |
+	// DataVersion 是备份数据语义版本，独立于容器 FormatVersion。EncodeBackupSet
+	// 总是写 BackupDataVersion；DecodeBackupSet 接受当前与向前 3 个小数据版本，并
+	// 返回快照中实际的版本。
+	DataVersion  uint16
 	Segments     []SegmentMeta
 	Gaps         []BackupGap
 	CreatedNano  int64
@@ -343,10 +359,10 @@ type BackupSet struct {
 	HashAlgorithm    HashAlgorithm
 
 	// macKey is the metadata authentication key captured by the owning WAL. It
-	// is intentionally unexported: EncodeBackupSet writes a v2 snapshot when it
-	// is set, so snapshot targets never handle the key themselves. | macKey 是
-	// 所属 WAL 捕获的元数据认证密钥。它故意不导出：设置后 EncodeBackupSet 写出
-	// v2 快照，快照目标自身无需处理密钥。
+	// is intentionally unexported: EncodeBackupSet appends an authentication tag
+	// when it is set, so snapshot targets never handle the key themselves. |
+	// macKey 是所属 WAL 捕获的元数据认证密钥。它故意不导出：设置后
+	// EncodeBackupSet 追加认证标签，快照目标自身无需处理密钥。
 	macKey []byte
 }
 

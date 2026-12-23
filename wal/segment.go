@@ -19,7 +19,6 @@ const (
 	// legacySegmentMagic 是 YDXWAL01 之前的 raft WAL 分段标记；仅用于升级时给出
 	// 明确的迁移错误，而不是误报“损坏”。
 	legacySegmentMagic = "YDRWAL01"
-	segmentVersion     = uint16(1)
 	segmentHeaderSize  = uint32(64)
 	segmentCRCOffset   = 60
 )
@@ -57,6 +56,9 @@ type segmentHeader struct {
 	createdNano int64
 	walID       [16]byte
 	flags       uint16
+	// version is the container format version decoded from the header. |
+	// version 是从段头解码出的容器格式版本。
+	version uint16
 }
 
 // encodeSegmentHeader fills a 64-byte header. | encodeSegmentHeader 填充 64 字节分段头。
@@ -65,8 +67,8 @@ func encodeSegmentHeader(dst []byte, h segmentHeader) {
 		dst[i] = 0
 	}
 	copy(dst[segOffMagic:], segmentMagic)
-	binary.LittleEndian.PutUint16(dst[segOffVersion:], segmentVersion)
-	binary.LittleEndian.PutUint16(dst[segOffFlags:], h.flags)
+	binary.LittleEndian.PutUint16(dst[segOffVersion:], FormatVersion)
+	binary.LittleEndian.PutUint16(dst[segOffFlags:], h.flags|formatFlagUnified)
 	binary.LittleEndian.PutUint32(dst[segOffHeaderSize:], segmentHeaderSize)
 	binary.LittleEndian.PutUint64(dst[segOffSeq:], h.seq)
 	binary.LittleEndian.PutUint64(dst[segOffBaseLSN:], h.baseLSN)
@@ -97,12 +99,23 @@ func decodeSegmentHeader(p []byte) (segmentHeader, error) {
 	if got, want := binary.LittleEndian.Uint32(p[segOffCRC:]), checksum(p[:segmentCRCOffset]); got != want {
 		return segmentHeader{}, errs.Detail(ErrCorrupt, "segment header CRC mismatch | 分段头 CRC 不匹配")
 	}
-	if version != segmentVersion || headerSize != segmentHeaderSize {
-		return segmentHeader{}, errs.Detail(ErrUnsupported, "segment version %[1]d header %[2]d | 分段版本 %[1]d 头长度 %[2]d",
-			version, headerSize)
+	flags := binary.LittleEndian.Uint16(p[segOffFlags:])
+	if err := checkFormatVersion(version, flags); err != nil {
+		return segmentHeader{}, err
+	}
+	if headerSize != segmentHeaderSize {
+		return segmentHeader{}, errs.Detail(ErrUnsupported,
+			"segment header size %[1]d is not %[2]d | 分段头长度 %[1]d 不是 %[2]d",
+			headerSize, segmentHeaderSize)
+	}
+	if flags&^formatFlagUnified != 0 {
+		return segmentHeader{}, errs.Detail(ErrUnsupported,
+			"segment flags 0x%[1]04x are newer than this reader | 段 flags 0x%[1]04x 高于本读取方支持",
+			flags)
 	}
 	var h segmentHeader
-	h.flags = binary.LittleEndian.Uint16(p[segOffFlags:])
+	h.version = version
+	h.flags = flags
 	h.seq = binary.LittleEndian.Uint64(p[segOffSeq:])
 	h.baseLSN = binary.LittleEndian.Uint64(p[segOffBaseLSN:])
 	h.createdNano = int64(binary.LittleEndian.Uint64(p[segOffCreatedNano:]))
@@ -178,8 +191,13 @@ type segment struct {
 	// do not repeat open/stat/decode on every access. It is cleared whenever a
 	// sidecar is written for the segment. | missSidecar 负缓存缺失或不可用的侧车，
 	// 避免随机读每次都重复 open/stat/decode；为分段写入侧车时会清除该标记。
-	missSidecar      bool
-	sparseLoaded     bool
+	missSidecar  bool
+	sparseLoaded bool
+	// sparseRebuilt records that the sparse index was rebuilt by scanning once
+	// because the sidecar was missing or unusable. It prevents a rescan on every
+	// random read of a cold sealed segment. | sparseRebuilt 记录因侧车缺失或不可用
+	// 而通过一次扫描重建了稀疏索引，避免冷封段的每次随机读都重扫。
+	sparseRebuilt    bool
 	sparseComplete   bool
 	denseLoaded      bool
 	keyIndexLoaded   bool

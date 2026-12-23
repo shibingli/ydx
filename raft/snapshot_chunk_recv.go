@@ -12,7 +12,7 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 	// reassembly buffer. Invalid chunks leave term, leader and configuration
 	// untouched. | 在采用任期或分配重组缓冲前约束快照元数据。非法分块不会改变任期、
 	// 领导者或配置。
-	if snap.Index == 0 || snap.Index > maxCounter || snap.Term == 0 || snap.Term > maxCounter ||
+	if snap.Index == 0 || snap.Index >= maxSafeCounter || snap.Term == 0 || snap.Term >= maxSafeCounter ||
 		snap.Term > m.Term {
 		return
 	}
@@ -149,13 +149,23 @@ func (n *Node) handleSnapshotChunk(m *Message) {
 				},
 			}
 		} else {
+			// Allocate incrementally. The declared total arrives in a tiny frame;
+			// reserving the receiver's 256 MiB cap before a single payload byte is
+			// delivered would let one peer pin gigabytes across hosts. Capacity
+			// grows only with chunks that actually arrive. | 增量分配。声明的总长
+			// 来自一条很小的帧；在收到任何负载字节前按接收方 256 MiB 上限预分配，会让
+			// 单个对端在多台主机上钉住数 GB 内存。容量只随实际到达的分块增长。
+			initial := uint64(snapshotInitialCapacity)
+			if total < initial {
+				initial = total
+			}
 			inc = &incomingSnapshot{
 				from: m.From, term: m.Term, total: total, slot: true,
 				snap: &Snapshot{
 					Index:     snap.Index,
 					Term:      snap.Term,
 					ConfState: snap.ConfState.clone(),
-					Data:      make([]byte, int(total)),
+					Data:      make([]byte, 0, initial),
 				},
 			}
 		}
@@ -236,6 +246,21 @@ func (n *Node) bufferIncomingChunk(inc *incomingSnapshot, offset uint64, data []
 		end := offset + uint64(len(data))
 		if end > inc.total {
 			return false
+		}
+		if uint64(cap(inc.snap.Data)) < end {
+			capacity := uint64(cap(inc.snap.Data)) * 2
+			if capacity < end {
+				capacity = end
+			}
+			if capacity > inc.total {
+				capacity = inc.total
+			}
+			grown := make([]byte, len(inc.snap.Data), capacity)
+			copy(grown, inc.snap.Data)
+			inc.snap.Data = grown
+		}
+		if uint64(len(inc.snap.Data)) < end {
+			inc.snap.Data = inc.snap.Data[:end]
 		}
 		copy(inc.snap.Data[offset:end], data)
 		inc.pending[offset] = pendingSnapshotChunk{size: len(data)}

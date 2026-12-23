@@ -10,6 +10,37 @@ import (
 	"github.com/shibingli/ydx/errs"
 )
 
+// defaultFrameMaxAge is the freshness window applied when a transport has a
+// secret but no explicit FrameMaxAge. Secure by default: a captured frame stops
+// being replayable after this window. A negative FrameMaxAge disables the check
+// explicitly. Every peer must understand the authenticated frame header, so
+// enable mixed-version-friendly explicit values only after upgrading all
+// members. | defaultFrameMaxAge 是传输层配置了密钥但未显式设置 FrameMaxAge 时使用的
+// 新鲜度窗口。默认安全：抓到的帧在该窗口后不可重放。负值显式关闭检查。所有对端都必须
+// 理解认证帧头，因此只有在全集群升级后才应显式使用兼容混合版本的值。
+const defaultFrameMaxAge = 5 * time.Minute
+
+// resolveFrameMaxAge normalizes the FrameMaxAge option. Zero selects the secure
+// default when a secret is configured; a negative value disables freshness and
+// replay checks; a positive value without any secret is rejected. |
+// resolveFrameMaxAge 归一化 FrameMaxAge 选项。配置密钥时零值选择安全默认；负值关闭
+// 新鲜度与重放检查；正值但没有任何密钥则拒绝。
+func resolveFrameMaxAge(v time.Duration, hasKeys bool) (time.Duration, error) {
+	if v < 0 {
+		return 0, nil
+	}
+	if v == 0 {
+		if !hasKeys {
+			return 0, nil
+		}
+		return defaultFrameMaxAge, nil
+	}
+	if !hasKeys {
+		return 0, errs.Detail(ErrInvalidConfig, "FrameMaxAge requires SharedSecret or GroupSecrets | FrameMaxAge 需要 SharedSecret 或 GroupSecrets")
+	}
+	return v, nil
+}
+
 // Frame freshness metadata is optional and HMAC-covered. A frame carries a
 // wall-clock timestamp, a sender-wide monotonic counter and a random
 // incarnation ID. The timestamp is clamped forward by the sender so a backward

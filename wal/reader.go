@@ -650,10 +650,43 @@ func (w *WAL) startOffset(ctx context.Context, seg *segment, lsn uint64) int64 {
 	if idx := lsn - base; len(offsets) > 0 && idx < uint64(len(offsets)) {
 		return int64(offsets[idx])
 	}
-	// Build a dense index only for the newest segment. Older segments use the
-	// bounded sparse cache; this keeps dense-index memory O(active segment)
-	// instead of O(history). | 只为最新分段构建稠密索引；更旧的分段使用有界
-	// 稀疏缓存，使稠密索引内存为 O(活动段) 而非 O(历史)。
+	// Prefer the on-disk sidecar before rebuilding anything. A cold process
+	// previously rebuilt the dense index by scanning the whole segment even
+	// though the sidecar already carried one offset per record, turning a
+	// ~1 ms seek into ~10 ms and repeating it for every segment. The sidecar
+	// also supplies the sparse table, so one load serves both paths. |
+	// 先使用磁盘侧车，再考虑重建。冷进程此前即使侧车已携带每条记录的偏移，仍会扫描
+	// 整段重建稠密索引，把约 1 ms 的定位变成约 10 ms，且对每个分段重复。侧车同时
+	// 提供稀疏表，一次加载服务两条路径。
+	if seg.currentState() == segmentSealed && (len(offsets) == 0 || len(sparse) == 0) {
+		w.ensureSparse(ctx, seg)
+		seg.metaMu.RLock()
+		base = seg.baseLSN
+		offsets = seg.offsets
+		sparse = seg.sparse
+		recordCount = seg.recordCount
+		seg.metaMu.RUnlock()
+		if idx := lsn - base; len(offsets) > 0 && idx < uint64(len(offsets)) {
+			return int64(offsets[idx])
+		}
+	}
+	// A sidecar without dense offsets still needs a rebuild, but only for the
+	// newest segment. Older segments use the bounded sparse cache; this keeps
+	// dense-index memory O(active segment) instead of O(history). | 缺少稠密偏移的
+	// 侧车仍需重建，但只对最新分段；更旧的分段使用有界稀疏缓存，使稠密索引内存为
+	// O(活动段) 而非 O(历史)。
+	// A sealed segment whose sidecar is missing or unusable would otherwise fall
+	// back to the segment header and decode records forward on every random read
+	// (tens of milliseconds per lookup). Rebuild a sparse index once by scanning
+	// headers, then serve binary searches from it. | 侧车缺失或不可用的封段否则会
+	// 回退到段头并在每次随机读时向前解码记录（每次数十毫秒）。一次扫描段头重建稀疏
+	// 索引，之后用二分查找服务。
+	if len(sparse) == 0 && seg.currentState() == segmentSealed {
+		w.ensureSealedSparse(ctx, seg)
+		seg.metaMu.RLock()
+		sparse = seg.sparse
+		seg.metaMu.RUnlock()
+	}
 	if len(offsets) == 0 && seg.currentState() == segmentSealed && recordCount > 0 && recordCount <= maxDenseRecords && w.isNewestSegment(seg) {
 		w.ensureDense(ctx, seg)
 		seg.metaMu.RLock()
@@ -663,12 +696,6 @@ func (w *WAL) startOffset(ctx context.Context, seg *segment, lsn uint64) int64 {
 		if idx := lsn - base; len(offsets) > 0 && idx < uint64(len(offsets)) {
 			return int64(offsets[idx])
 		}
-	}
-	if len(sparse) == 0 && seg.currentState() == segmentSealed {
-		w.ensureSparse(ctx, seg)
-		seg.metaMu.RLock()
-		sparse = seg.sparse
-		seg.metaMu.RUnlock()
 	}
 	if len(sparse) == 0 {
 		return int64(segmentHeaderSize)
@@ -750,6 +777,86 @@ func (w *WAL) ensureDense(ctx context.Context, seg *segment) {
 	if !seg.denseLoaded && len(seg.offsets) == 0 {
 		seg.offsets = offsets
 		seg.denseLoaded = true
+	}
+	seg.metaMu.Unlock()
+}
+
+// ensureSealedSparse rebuilds a sealed segment's sparse index by scanning record
+// headers once. It runs at most once per segment per process and is skipped once
+// a sidecar-provided index exists. | ensureSealedSparse 通过一次扫描记录头重建封段
+// 的稀疏索引。每个分段每进程最多运行一次；已有侧车索引时跳过。
+func (w *WAL) ensureSealedSparse(ctx context.Context, seg *segment) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Serialize rebuilds so concurrent readers of a cold segment scan once. |
+	// 串行化重建，使冷分段的并发读者只扫描一次。
+	seg.indexMu.Lock()
+	defer seg.indexMu.Unlock()
+	seg.metaMu.RLock()
+	if seg.sparseLoaded || seg.sparseRebuilt || len(seg.sparse) > 0 {
+		seg.metaMu.RUnlock()
+		return
+	}
+	size := seg.size
+	base := seg.baseLSN
+	recordCount := seg.recordCount
+	seg.metaMu.RUnlock()
+	if size <= int64(segmentHeaderSize) || recordCount <= 0 {
+		return
+	}
+	f, err := openMetadataRead(seg.path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	if err := validateSegmentIdentity(seg, f); err != nil {
+		return
+	}
+	interval := int64(w.opts.indexIntervalBytes)
+	if interval <= 0 {
+		interval = 4096
+	}
+	sparse := make([]sparseEntry, 0, 64)
+	var hdr [recordHeaderSize]byte
+	br := bufio.NewReaderSize(io.NewSectionReader(segmentReaderAt{w: w, f: f},
+		int64(segmentHeaderSize), size-int64(segmentHeaderSize)), 256<<10)
+	var lastOff int64
+	for off := int64(segmentHeaderSize); off < size; {
+		if err := ctx.Err(); err != nil {
+			return
+		}
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			break
+		}
+		rh, err := parseRecordHeader(hdr[:])
+		if err != nil || rh.size < recordHeaderSize || off+int64(rh.size) > size {
+			break
+		}
+		if rh.flags&recordFlagCommitMark == 0 && rh.codec != codecTxnControl {
+			if len(sparse) == 0 || off-lastOff >= interval {
+				sparse = append(sparse, sparseEntry{lsn: rh.lsn, offset: off, timestamp: rh.timestamp})
+				lastOff = off
+				if len(sparse) >= maxDenseRecords {
+					break
+				}
+			}
+		}
+		if _, err := br.Discard(int(rh.size) - recordHeaderSize); err != nil {
+			break
+		}
+		off += int64(rh.size)
+	}
+	if len(sparse) == 0 {
+		return
+	}
+	seg.metaMu.Lock()
+	if !seg.sparseLoaded && len(seg.sparse) == 0 {
+		seg.indexGen++
+		seg.sparse = sparse
+		seg.sparseLoaded = true
+		seg.sparseComplete = sparse[0].lsn == base
+		seg.sparseRebuilt = true
 	}
 	seg.metaMu.Unlock()
 }

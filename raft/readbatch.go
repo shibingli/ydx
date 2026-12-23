@@ -59,13 +59,27 @@ func encodeReadBatch(reqs []forwardedRead, epoch uint64) []byte {
 // decodeReadBatch validates a batch context and returns its body and count. |
 // decodeReadBatch 校验合批上下文并返回正文与数量。
 func decodeReadBatch(data []byte, max int) ([]byte, int, bool) {
+	body, count, ok := decodeReadBatchLenient(data)
+	if !ok || count > max {
+		return nil, 0, false
+	}
+	return body, count, true
+}
+
+// decodeReadBatchLenient validates the batch structure without applying the
+// receiver's MaxReadBatch. It lets a leader reject an oversized batch instead of
+// dropping it: a silent drop leaves every forwarded reader waiting for its
+// context timeout when cluster settings differ across a mixed-version upgrade.
+// | decodeReadBatchLenient 校验合批结构但不应用接收方 MaxReadBatch。它让领导者拒绝
+// 超大合批而不是静默丢弃：混合版本升级期间各节点设置不一致时，静默丢弃会让每个转发
+// 读都等到上下文超时。
+func decodeReadBatchLenient(data []byte) ([]byte, int, bool) {
 	if len(data) < readBatchHeaderSize || string(data[:4]) != readBatchMagic ||
 		data[4] != readBatchVersion {
 		return nil, 0, false
 	}
 	count := int(data[5])
-	if count == 0 || count > max ||
-		len(data) != readBatchHeaderSize+count*readBatchContextLen {
+	if count == 0 || len(data) != readBatchHeaderSize+count*readBatchContextLen {
 		return nil, 0, false
 	}
 	return data[readBatchHeaderSize:], count, true
@@ -80,6 +94,14 @@ func decodeReadBatch(data []byte, max int) ([]byte, int, bool) {
 func (n *Node) handleReadIndexBatch(m *Message) {
 	body, count, ok := decodeReadBatch(m.Context, n.cfg.MaxReadBatch)
 	if !ok {
+		// A well-formed batch that exceeds this leader's MaxReadBatch is
+		// answered with a rejection so callers retry instead of timing out. |
+		// 结构合法但超过本领导者 MaxReadBatch 的合批以拒绝应答，调用方可重试而不是
+		// 等待超时。
+		if ctxs, _, valid := decodeReadBatchLenient(m.Context); valid {
+			n.replyRemoteRead(&remoteReadResponse{contexts: append([]byte(nil), ctxs...), from: m.From},
+				uint64(n.Leader()), true)
+		}
 		return
 	}
 	readContexts := append([]byte(nil), body...)
@@ -167,7 +189,15 @@ func (n *Node) handleReadIndexBatchResp(m *Message) {
 	if len(m.Context) == 0 || len(m.Context)%readBatchContextLen != 0 {
 		return
 	}
-	if m.Term != n.term || m.From != n.leader {
+	// A rejection must always end its callers, even when the leader or term
+	// changed while the reply was in flight. The reader that produced this
+	// batch was selected with a leader/term snapshot; requiring both to match
+	// again drops the rejection and leaves the caller to its context timeout.
+	// Successful indexes still require the sender to be the current leader of
+	// the current term. | 拒绝必须总是结束其调用方，即使应答在途期间领导者或任期已
+	// 变化。产生该批的读取用领导者/任期快照选择目标；再次要求两者匹配会丢弃拒绝，
+	// 让调用方等到上下文超时。成功索引仍要求发送方是当前任期的当前领导者。
+	if !m.Reject && (m.Term != n.term || m.From != n.leader) {
 		return
 	}
 	for off := 0; off < len(m.Context); off += readBatchContextLen {

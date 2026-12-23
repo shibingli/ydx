@@ -129,9 +129,11 @@
 // NewHTTPTransport and NewRDMATransport therefore reject an empty SharedSecret
 // unless AllowInsecure is set explicitly; every multi-node deployment must
 // configure TLS and/or SharedSecret (at least 16 bytes), and should use both for
-// encryption plus frame integrity. FrameMaxAge adds HMAC-covered timestamps and monotonic
-// counters, rejecting stale, future-dated and replayed frames; it requires a
-// shared secret and an all-upgraded cluster, and TLS remains the preferred
+// encryption plus frame integrity. FrameMaxAge adds HMAC-covered timestamps and
+// monotonic counters, rejecting stale, future-dated and replayed frames. It is on
+// by default with a five-minute window whenever a secret is configured; a
+// negative value disables it, and a custom window requires an all-upgraded
+// cluster. TLS remains the preferred
 // defense on untrusted networks. RDMA needs HMAC plus IPsec/MACsec for
 // confidentiality. TCP MaxFrameBytes and HTTP MaxBodyBytes must exceed the
 // largest encoded snapshot
@@ -152,8 +154,9 @@
 // 入站消息默认不认证。因此 NewTCPTransport、NewHTTPTransport 与 NewRDMATransport 在
 // SharedSecret 为空时拒绝创建，除非显式设置 AllowInsecure；所有多节点部署必须配置 TLS 和/或至少
 // 16 字节的 SharedSecret，并建议同时使用以获得加密与帧完整性。FrameMaxAge 增加
-// HMAC 覆盖的时间戳与单调计数器，拒绝过期、未来时间与重放帧；它要求共享密钥且全
-// 集群已升级，不可信网络仍应优先使用 TLS。RDMA 需要 HMAC 与 IPsec/MACsec 才能
+// HMAC 覆盖的时间戳与单调计数器，拒绝过期、未来时间与重放帧。配置密钥时默认以
+// 五分钟窗口开启；负值关闭，自定义窗口要求全集群已升级。不可信网络仍应优先使用
+// TLS。RDMA 需要 HMAC 与 IPsec/MACsec 才能
 // 保密。TCP MaxFrameBytes 与 HTTP MaxBodyBytes 必须大于最大快照
 // 的编码大小，除非启用分块。Config.SnapshotChunkBytes 通过逐块确认的
 // MsgSnapChunk 传输大镜像，解除传输帧上限；接收端仍会重组完整镜像，因此协议上限

@@ -19,7 +19,6 @@ import (
 const (
 	hwmFileName   = "TAIL"
 	hwmMagic      = "YDXHWM01"
-	hwmVersion    = uint16(1)
 	hwmSlotSize   = 160
 	hwmFileSize   = 2 * hwmSlotSize
 	hwmHeaderSize = uint32(68)
@@ -55,8 +54,8 @@ func encodeHWMState(dst []byte, st hwmState, mac *metadataMAC, activeKeyID uint3
 		dst[i] = 0
 	}
 	copy(dst[0:8], hwmMagic)
-	binary.LittleEndian.PutUint16(dst[8:], hwmVersion)
-	flags := st.flags &^ hwmFlagMAC
+	binary.LittleEndian.PutUint16(dst[8:], FormatVersion)
+	flags := (st.flags &^ hwmFlagMAC) | formatFlagUnified
 	if mac != nil && mac.enabled {
 		flags |= hwmFlagMAC
 	}
@@ -107,19 +106,19 @@ func decodeHWMState(slot []byte, mac *metadataMAC) (hwmState, bool, bool, error)
 	if got, want := binary.LittleEndian.Uint32(slot[hwmCRCOffset:]), checksum(slot[:hwmCRCOffset]); got != want {
 		return st, false, false, nil
 	}
-	if version > hwmVersion {
-		return st, false, false, errs.Detail(ErrUnsupported, "durable high-water version %[1]d is newer than %[2]d | 持久高水位版本 %[1]d 高于 %[2]d",
-			version, hwmVersion)
+	flags := binary.LittleEndian.Uint16(slot[10:])
+	// Version before layout: a future layout must fail as unsupported. |
+	// 先解释版本再解释布局：未来布局必须作为不支持失败。
+	if err := checkFormatVersion(version, flags); err != nil {
+		return st, false, false, err
 	}
-	if version != hwmVersion || binary.LittleEndian.Uint32(slot[12:]) != hwmHeaderSize {
-		// CRC-valid but not this layout: a torn or reused slot, not a future one. |
-		// CRC 有效但不是本布局：撕裂或复用的槽，而非未来版本。
+	if binary.LittleEndian.Uint32(slot[12:]) != hwmHeaderSize {
 		return st, false, false, nil
 	}
-	flags := binary.LittleEndian.Uint16(slot[10:])
-	if flags&^(hwmFlagMAC) != 0 {
+	if flags&^(hwmFlagMAC|formatFlagUnified) != 0 {
 		return st, false, false, errs.Detail(ErrUnsupported, "unknown durable high-water flags 0x%04x | 未知持久高水位 flags 0x%04x", flags, flags)
 	}
+	flags &^= formatFlagUnified
 	hasMAC := flags&hwmFlagMAC != 0
 	if hasMAC {
 		if mac == nil || !mac.enabled {
@@ -154,6 +153,12 @@ type hwmStore struct {
 	// hasMAC records that the selected slot was authenticated. | hasMAC 记录
 	// 选中的槽已认证。
 	hasMAC bool
+	// sawOldVersion records a slot written below FormatVersion. | sawOldVersion
+	// 记录发现低于 FormatVersion 的槽。
+	sawOldVersion bool
+	// oldVersion is the lowest valid slot version below FormatVersion. |
+	// oldVersion 是低于 FormatVersion 的最低有效槽版本。
+	oldVersion uint16
 }
 
 // openHWMStore reads both TAIL slots. A missing file is an empty store; an
@@ -202,6 +207,12 @@ func openHWMStore(path string, mode os.FileMode, mac *metadataMAC) (*hwmStore, e
 		}
 		if !valid {
 			continue
+		}
+		if v := binary.LittleEndian.Uint16(data[off+8:]); v < FormatVersion {
+			s.sawOldVersion = true
+			if s.oldVersion == 0 || v < s.oldVersion {
+				s.oldVersion = v
+			}
 		}
 		if slotMAC {
 			anyMAC = true
@@ -508,6 +519,38 @@ func (w *WAL) persistDurableHWM() error {
 	}
 	w.hwmMu.Lock()
 	defer w.hwmMu.Unlock()
+	if w.hwm.sawOldVersion {
+		// Verify the encoded slots before replacing the old pair. |
+		// 替换旧槽对前校验编码后的槽。
+		probe := st
+		probe.generation = 1
+		if w.hwm.has && w.hwm.state.generation >= probe.generation {
+			probe.generation = w.hwm.state.generation + 1
+		}
+		var slot [hwmSlotSize]byte
+		if err := encodeHWMState(slot[:], probe, w.metaMAC, w.activeKeyID); err != nil {
+			return err
+		}
+		got, ok, _, derr := decodeHWMState(slot[:], w.metaMAC)
+		if derr != nil || !ok || got.walID != st.walID || got.firstLSN != st.firstLSN ||
+			got.nextLSN != st.nextLSN || got.commitSeq != st.commitSeq {
+			return errs.Detail(ErrCorrupt, "durable high-water migration verification failed | 持久高水位迁移校验失败")
+		}
+		if err := w.hwm.rewrite(st, w.activeKeyID); err != nil {
+			return err
+		}
+		check, err := openHWMStore(hwmPath(w.dir), w.opts.fileMode, w.metaMAC)
+		if err != nil {
+			return err
+		}
+		if !check.has || check.state.walID != st.walID ||
+			check.state.firstLSN != st.firstLSN || check.state.nextLSN != st.nextLSN ||
+			check.state.commitSeq != st.commitSeq {
+			return errs.Detail(ErrCorrupt, "durable high-water migration verification failed | 持久高水位迁移校验失败")
+		}
+		w.hwm.sawOldVersion = false
+		return nil
+	}
 	return w.hwm.write(st, w.activeKeyID)
 }
 

@@ -73,7 +73,7 @@ func TestManifestUnknownVersionRejected(t *testing.T) {
 	rec := manifestRecord{kind: manifestKindSegment, seq: 1, baseLSN: 1, lastLSN: 2, segmentBytes: 200, walID: id}
 	var buf [manifestHeaderSize]byte
 	encodeManifestRecord(buf[:], rec)
-	binary.LittleEndian.PutUint16(buf[mfOffVersion:], manifestVersion+1)
+	binary.LittleEndian.PutUint16(buf[mfOffVersion:], FormatVersion+1)
 	binary.LittleEndian.PutUint32(buf[mfOffCRC:], checksum(buf[:manifestCRCOffset]))
 	if _, err := decodeManifestRecord(buf[:]); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("decode newer manifest err = %v, want ErrUnsupported", err)
