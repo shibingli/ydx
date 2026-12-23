@@ -7,7 +7,7 @@
 - 源码：<https://github.com/shibingli/ydx/tree/main/raft>
 - 协议：Apache-2.0
 - Go 版本：1.27.5
-- 发布标签：`raft/v0.1.32`
+- 发布标签：`raft/v0.1.33`
 
 ## 功能与特性
 
@@ -766,6 +766,15 @@ res, err := host.Propose(ctx, 10, []byte("set key=value"))
 - `FileStorageOptions.WALDir`/`SnapshotDir` 可把 WAL 与快照放到不同卷，配合
   `NodeHost` 的每组独立目录降低 fsync 与快照 I/O 相互干扰；目录仍需 0700 权限，
   `Dir` 下的锁保证单写者。
+
+## 升级迁移报告（多副本）
+
+`FileStorage.MigrationReport()` 与 `NodeHost.MigrationReports()` 暴露每组 WAL 在
+`Load`/`StartGroup` 时观测到的迁移报告（From/To 格式与备份数据版本、`Migrated`/
+`Pending`、本地摘要与水位）。升级前在**每个副本**上收集报告，用
+`wal.CompareMigrationReportGroups` 比较：所有副本目标版本一致、无 `Pending`、组完整
+才切换。报告不比较 WAL 内容摘要（各副本 walID/LSN/分段布局天然不同），数据一致性仍由
+Raft 日志/状态机校验。
 
 ## 限制与边界
 
