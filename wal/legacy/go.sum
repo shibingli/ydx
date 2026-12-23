@@ -12,8 +12,8 @@ github.com/shibingli/ydx/json v0.3.2 h1:e5UT0EfNfPGLdoeyumLVDm9FvSNOohZHJmrlEDKd
 github.com/shibingli/ydx/json v0.3.2/go.mod h1:VqOX4MX60oY+9SDxKWaWFFK400Qxb80EaynAro/Vk/0=
 github.com/shibingli/ydx/sysinfo v0.1.8 h1:V2Ja7KarX/z9L8tK0//DNJ85kWQLd5S0bL8WLqz8By8=
 github.com/shibingli/ydx/sysinfo v0.1.8/go.mod h1:C7Kf+u1Gn82t6+x2CGUOw94qTcxdiruQb0viOdBKas4=
-github.com/shibingli/ydx/wal v0.4.0 h1:PB6zsuEjtXvd7818pgtHljmxlrU52QGGpeXk0E0hxEE=
-github.com/shibingli/ydx/wal v0.4.0/go.mod h1:avSM+E3kJZ9dETs7AcFJb8qgIU1yf5tgDhq7aZn1arc=
+github.com/shibingli/ydx/wal v0.5.0 h1:KZKAyQWFXwSXH0NXroxBCvzOdyye6eKnY3aG363DlOw=
+github.com/shibingli/ydx/wal v0.5.0/go.mod h1:avSM+E3kJZ9dETs7AcFJb8qgIU1yf5tgDhq7aZn1arc=
 golang.org/x/crypto v0.58.0 h1:COkYLr4k7nDI4r6QtMML2AfzeIswWHAJthLS6K/M/54=
 golang.org/x/crypto v0.58.0/go.mod h1:Xh+kl5A+M0gMiWDytH2Hhr5Z7WbNCpv/eB/EFgfSk+w=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=

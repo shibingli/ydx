@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/shibingli/ydx/json v0.3.1
-	github.com/shibingli/ydx/rdma v0.1.15
+	github.com/shibingli/ydx/rdma v0.1.16
 	github.com/smallnest/gordma v0.3.0
 )
 
