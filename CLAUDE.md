@@ -260,6 +260,12 @@ GOWORK=off CGO_ENABLED=1 CC=clang go test ./... -race
 
 - 全仓验证：Windows 使用 PowerShell 7.x（`pwsh ./scripts/test-all.ps1`）；POSIX 使用
   `./scripts/test-all.sh`。
+- **测试执行位置与 OS 默认开关**：性能、压力、`-race` 与跨主机测试默认在远程 Linux
+  主机执行（c02–c04，经网关；c04 使用 16–31 核）；开发机只做 `gofmt`/`build`/`vet`。
+  `scripts/test-all.sh` 在 Linux 且存在 `/sys/class/infiniband` 时默认追加
+  `rdma`/`raft` 的 `-tags rdma` 构建、vet 与测试以及 `benchmarks/rdma` 编译；
+  Darwin/Windows 默认跳过这些套件，只构建桩实现。Windows race 默认 `CC=clang`。
+  不得要求在无 RDMA/io_uring 的平台上运行对应硬件套件。
 - CI 分层：`ci.yml` 是发布主线，在 Linux 上并行运行产品模块的 `go vet` / `go test`
   并对基准模块做编译检查；`ci-extra.yml` 异步运行 Windows/macOS 测试、六目标交叉编译、
   基准测试与手动 arm64，不阻塞主线。
