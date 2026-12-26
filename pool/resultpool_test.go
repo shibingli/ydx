@@ -3,6 +3,7 @@ package pool_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,5 +123,45 @@ func TestResultPoolNilTask(t *testing.T) {
 	future := p.Submit(context.Background(), nil)
 	if _, err := future.Wait(context.Background()); !errors.Is(err, pool.ErrNilTask) {
 		t.Fatalf("Submit(nil) error = %v, want ErrNilTask | 错误不符", err)
+	}
+}
+
+// TestResultPoolGoexitSettles verifies that a typed task terminating its
+// goroutine with runtime.Goexit settles the Future and keeps the pool usable. |
+// TestResultPoolGoexitSettles 验证类型化任务通过 runtime.Goexit 终止协程时会结算
+// Future 并保持池可用。
+func TestResultPoolGoexitSettles(t *testing.T) {
+	p := pool.NewResultPool[int](append(testOptions(),
+		pool.WithWorkers(1),
+		pool.WithShards(1),
+		pool.WithQueueSize(4),
+		pool.WithFallbackQueueSize(4),
+		pool.WithSpinCount(0),
+	)...)
+	defer p.Close()
+
+	future := p.Submit(context.Background(), func(context.Context) (int, error) {
+		runtime.Goexit()
+		return 0, nil
+	})
+	waited := make(chan error, 1)
+	go func() {
+		_, err := future.Wait(context.Background())
+		waited <- err
+	}()
+	select {
+	case err := <-waited:
+		if !errors.Is(err, pool.ErrTaskAborted) {
+			t.Fatalf("future error = %v, want ErrTaskAborted | Future 错误不符", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Future.Wait hung after runtime.Goexit | runtime.Goexit 后 Future.Wait 挂起")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := p.Call(ctx, func(context.Context) (int, error) { return 7, nil })
+	if err != nil || got != 7 {
+		t.Fatalf("Call after Goexit = (%d, %v), want (7, nil) | Goexit 后调用结果不符", got, err)
 	}
 }

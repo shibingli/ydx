@@ -3,6 +3,7 @@ package pool_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -430,6 +431,212 @@ func TestParamPoolBatchCloseSettlesFutures(t *testing.T) {
 	case <-closed:
 	case <-ctx.Done():
 		t.Fatal("Close did not return | Close 未返回")
+	}
+}
+
+// TestParamPoolGoexitSettles verifies that a handler calling runtime.Goexit
+// settles its Future, reports ErrTaskAborted and does not shrink the pool. |
+// TestParamPoolGoexitSettles 验证处理器调用 runtime.Goexit 时会结算 Future、上报
+// ErrTaskAborted 且不缩减池容量。
+func TestParamPoolGoexitSettles(t *testing.T) {
+	errCh := make(chan error, 2)
+	p := pool.NewParamPool[int, int](func(_ context.Context, n int) (int, error) {
+		if n < 0 {
+			runtime.Goexit()
+		}
+		return n * 2, nil
+	}, append(testOptions(),
+		pool.WithWorkers(1),
+		pool.WithShards(1),
+		pool.WithQueueSize(4),
+		pool.WithFallbackQueueSize(4),
+		pool.WithSpinCount(0),
+		pool.WithErrorHandler(func(err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}),
+	)...)
+	defer p.Close()
+
+	future := p.Submit(context.Background(), -1)
+	waited := make(chan error, 1)
+	go func() {
+		_, err := future.Wait(context.Background())
+		waited <- err
+	}()
+	select {
+	case err := <-waited:
+		if !errors.Is(err, pool.ErrTaskAborted) {
+			t.Fatalf("future error = %v, want ErrTaskAborted | Future 错误不符", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Future.Wait hung after runtime.Goexit | runtime.Goexit 后 Future.Wait 挂起")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		p.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait hung after runtime.Goexit | runtime.Goexit 后 Wait 挂起")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := p.Call(ctx, 21)
+	if err != nil || got != 42 {
+		t.Fatalf("Call after Goexit = (%d, %v), want (42, nil) | Goexit 后调用结果不符", got, err)
+	}
+
+	if err := p.Go(-2); err != nil {
+		t.Fatalf("Go: %v | 提交失败", err)
+	}
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, pool.ErrTaskAborted) {
+			t.Fatalf("handler error = %v, want ErrTaskAborted | 错误处理器错误不符", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("error handler not called after Goexit | Goexit 后错误处理器未调用")
+	}
+}
+
+// TestParamPoolBatchGoexitSettles verifies that a batched handler calling
+// runtime.Goexit settles the batch and keeps the pool usable. |
+// TestParamPoolBatchGoexitSettles 验证批量处理器调用 runtime.Goexit 时会结算批次并
+// 保持池可用。
+func TestParamPoolBatchGoexitSettles(t *testing.T) {
+	errCh := make(chan error, 2)
+	p := pool.NewParamPool[int, int](func(_ context.Context, n int) (int, error) {
+		if n < 0 {
+			runtime.Goexit()
+		}
+		return n, nil
+	}, append(testOptions(),
+		pool.WithWorkers(1),
+		pool.WithShards(1),
+		pool.WithQueueSize(4),
+		pool.WithFallbackQueueSize(4),
+		pool.WithSpinCount(0),
+		pool.WithErrorHandler(func(err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}),
+	)...)
+	defer p.Close()
+
+	if err := p.GoBatch([]int{-1, 2, 3}); err != nil {
+		t.Fatalf("GoBatch: %v | 批量提交失败", err)
+	}
+	waitDone := make(chan struct{})
+	go func() {
+		p.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait hung after batched Goexit | 批量 Goexit 后 Wait 挂起")
+	}
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, pool.ErrTaskAborted) {
+			t.Fatalf("handler error = %v, want ErrTaskAborted | 错误处理器错误不符", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("error handler not called after batched Goexit | 批量 Goexit 后错误处理器未调用")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	results, err := p.CallBatch(ctx, []int{1, 2, 3})
+	if err != nil {
+		t.Fatalf("CallBatch after Goexit: %v | Goexit 后批量调用失败", err)
+	}
+	for i, want := range []int{1, 2, 3} {
+		if results[i] != want {
+			t.Fatalf("results = %v, want %v | 批量结果不符", results, []int{1, 2, 3})
+		}
+	}
+}
+
+// TestParamPoolBatchFallbackAndDiscardStats verifies that a batch accepted by
+// the fallback ring and later discarded by Close is counted per element in
+// Fallback and Discarded, matching Submitted. | TestParamPoolBatchFallbackAndDiscardStats
+// 验证由溢出环接受、随后被 Close 丢弃的批次在 Fallback 与 Discarded 中按元素计数，与
+// Submitted 口径一致。
+func TestParamPoolBatchFallbackAndDiscardStats(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+	p := pool.NewParamPool[int, int](func(_ context.Context, n int) (int, error) {
+		if n == 0 {
+			close(started)
+			<-release
+		}
+		return n, nil
+	}, append(testOptions(),
+		pool.WithWorkers(1),
+		pool.WithShards(1),
+		pool.WithQueueSize(2),
+		pool.WithFallbackQueueSize(4),
+		pool.WithSpinCount(0),
+	)...)
+	t.Cleanup(func() {
+		releaseFn()
+		p.Close()
+	})
+
+	if err := p.Go(0); err != nil {
+		t.Fatalf("blocker: %v | 提交阻塞任务失败", err)
+	}
+	<-started
+	if err := p.Go(1); err != nil {
+		t.Fatalf("fill shard: %v | 填充分片失败", err)
+	}
+	if err := p.Go(2); err != nil {
+		t.Fatalf("fill shard: %v | 填充分片失败", err)
+	}
+	// The shard ring holds two jobs; the batch overflows to the fallback ring. |
+	// 分片环已有两个作业，批次将进入溢出环。
+	if err := p.GoBatch([]int{7, 8, 9}); err != nil {
+		t.Fatalf("GoBatch: %v | 批量提交失败", err)
+	}
+	if st := p.Stats(); st.Submitted != 6 || st.Queued != 3 {
+		t.Fatalf("stats while blocked = %+v, want Submitted=6 Queued=3 | 阻塞期间统计不符", st)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closed)
+	}()
+	// Resize observes the closing state without submitting more work. |
+	// Resize 观察关闭状态，且不会额外提交任务。
+	waitUntil(t, "pool closing", func() bool {
+		return errors.Is(p.Resize(1), pool.ErrPoolClosed)
+	})
+	releaseFn()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return | Close 未返回")
+	}
+
+	st := p.Stats()
+	if st.Fallback != 3 || st.Discarded != 5 {
+		t.Fatalf("fallback/discarded = %d/%d, want 3/5 | 溢出口径与丢弃口径未按批次元素计数", st.Fallback, st.Discarded)
+	}
+	if st.Submitted != 6 || st.Completed != 1 {
+		t.Fatalf("stats after close = %+v, want Submitted=6 Completed=1 | 关闭后统计不符", st)
 	}
 }
 

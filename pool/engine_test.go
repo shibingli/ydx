@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -45,7 +46,7 @@ func TestEngineSubmitRun(t *testing.T) {
 	e := newEngine[int](cfg, func(w *workerState, v int) {
 		values <- v
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	defer e.close(false)
 
 	for i := 0; i < 100; i++ {
@@ -91,7 +92,7 @@ func TestEngineNonblockingFull(t *testing.T) {
 			<-release
 		})
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	defer e.close(false)
 
 	if err := e.submit(0); err != nil {
@@ -146,8 +147,9 @@ func TestEngineCloseDiscard(t *testing.T) {
 		})
 		ran.Add(1)
 		w.count(1, 0, 0)
-	}, func(int) {
+	}, func(int) uint64 {
 		discarded.Add(1)
+		return 1
 	})
 
 	if err := e.submit(0); err != nil {
@@ -201,7 +203,7 @@ func TestEngineShutdownDrain(t *testing.T) {
 	e := newEngine[int](cfg, func(w *workerState, v int) {
 		ran.Add(1)
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	for i := 0; i < 50; i++ {
 		if err := e.submit(i); err != nil {
 			t.Fatalf("submit %d: %v | 提交失败", i, err)
@@ -228,7 +230,7 @@ func TestEngineWait(t *testing.T) {
 	e := newEngine[int](cfg, func(w *workerState, v int) {
 		ran.Add(1)
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	defer e.close(false)
 	for i := 0; i < 200; i++ {
 		if err := e.submit(i); err != nil {
@@ -248,7 +250,7 @@ func TestEngineResize(t *testing.T) {
 	cfg.shards = 1
 	e := newEngine[int](cfg, func(w *workerState, v int) {
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	defer e.close(false)
 
 	if err := e.resize(4); err != nil {
@@ -271,7 +273,7 @@ func TestEngineNoGoroutineLeak(t *testing.T) {
 		cfg := testEngineConfig()
 		e := newEngine[int](cfg, func(w *workerState, v int) {
 			w.count(1, 0, 0)
-		}, func(int) {})
+		}, func(int) uint64 { return 1 })
 		if err := e.submit(i); err != nil {
 			t.Fatalf("submit: %v | 提交失败", err)
 		}
@@ -300,7 +302,7 @@ func TestEngineStress(t *testing.T) {
 	e := newEngine[int](cfg, func(w *workerState, v int) {
 		values <- v
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	defer e.close(false)
 
 	var wg sync.WaitGroup
@@ -357,7 +359,7 @@ func TestEngineResizeUnderLoad(t *testing.T) {
 			duplicate.Store(true)
 		}
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	defer e.close(false)
 
 	stop := make(chan struct{})
@@ -428,7 +430,7 @@ func TestEngineCloseHandoffRace(t *testing.T) {
 		e := newEngine[int](cfg, func(w *workerState, v int) {
 			ran.Add(1)
 			w.count(1, 0, 0)
-		}, func(int) { discarded.Add(1) })
+		}, func(int) uint64 { discarded.Add(1); return 1 })
 
 		var wg sync.WaitGroup
 		start := make(chan struct{})
@@ -488,7 +490,7 @@ func TestEngineStatsFallbackRejected(t *testing.T) {
 			<-release
 		})
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	t.Cleanup(func() {
 		releaseFn()
 		e.close(false)
@@ -534,6 +536,71 @@ func TestEngineStatsFallbackRejected(t *testing.T) {
 	}
 }
 
+// TestEngineResizeShrinkConverges verifies that a shrink larger than the wake
+// buffer still retires every surplus worker. A pool created with two workers has
+// a 64-token wake buffer; growing it to 70 and shrinking back to one must not
+// leave parked workers behind. | TestEngineResizeShrinkConverges 验证超过唤醒缓冲容量
+// 的缩容仍会回收全部多余 worker。以 2 个 worker 创建的池只有 64 个唤醒令牌；扩容到 70 再
+// 缩容到 1 后不得残留休眠 worker。
+func TestEngineResizeShrinkConverges(t *testing.T) {
+	const grown = 70
+	cfg := testEngineConfig()
+	cfg.workers = 2
+	cfg.shards = 1
+	cfg.queueSize = 4
+	cfg.fallbackSize = 4
+	cfg.spinCount = 0
+	e := newEngine[int](cfg, func(w *workerState, v int) {
+		w.count(1, 0, 0)
+	}, func(int) uint64 { return 1 })
+	defer e.close(false)
+
+	waitFor(t, "initial workers parked", func() bool {
+		return e.stats().Workers == 2 && int(e.sleepers.Load()) == 2
+	})
+	if err := e.resize(grown); err != nil {
+		t.Fatalf("grow: %v | 扩容失败", err)
+	}
+	waitFor(t, "grown workers parked", func() bool {
+		return e.stats().Workers == grown && int(e.sleepers.Load()) == grown
+	})
+	if err := e.resize(1); err != nil {
+		t.Fatalf("shrink: %v | 缩容失败", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if e.stats().Workers == 1 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("workers after shrink = %d, want 1 | 缩容后 worker 数不符，存在无法被唤醒的多余 worker", e.stats().Workers)
+}
+
+// TestOptionsClampExtremeSizes verifies that hostile option sizes are clamped
+// before any allocation or goroutine spawn. | TestOptionsClampExtremeSizes 验证恶意
+// 选项尺寸在任何分配或协程创建之前被限幅。
+func TestOptionsClampExtremeSizes(t *testing.T) {
+	o := defaultOptions()
+	o.workers = math.MaxInt
+	o.shards = math.MaxInt
+	o.queueSize = math.MaxInt
+	o.fallbackSize = math.MaxInt
+	cfg := o.config()
+	if cfg.workers < 1 || cfg.workers > 1<<16 {
+		t.Fatalf("workers = %d, want within [1, 65536] | worker 数未限幅", cfg.workers)
+	}
+	if cfg.shards < 1 || cfg.shards > 1<<12 {
+		t.Fatalf("shards = %d, want within [1, 4096] | 分片数未限幅", cfg.shards)
+	}
+	if cfg.queueSize > maxRingCapacity {
+		t.Fatalf("queue size = %d, want <= %d | 队列容量未限幅", cfg.queueSize, maxRingCapacity)
+	}
+	if cfg.fallbackSize > maxRingCapacity {
+		t.Fatalf("fallback size = %d, want <= %d | 溢出队列容量未限幅", cfg.fallbackSize, maxRingCapacity)
+	}
+}
+
 // TestEngineStealOtherShard verifies that a worker whose home shard is empty can
 // dequeue from another shard. | TestEngineStealOtherShard 验证 home 分片为空的 worker
 // 可以从其它分片取走作业。
@@ -552,7 +619,7 @@ func TestEngineStealOtherShard(t *testing.T) {
 			<-release
 		}
 		w.count(1, 0, 0)
-	}, func(int) {})
+	}, func(int) uint64 { return 1 })
 	t.Cleanup(func() {
 		releaseFn()
 		e.close(false)

@@ -77,20 +77,27 @@ func (p *ParamPool[T, R]) putBatch(b *batchJob[T, R]) {
 	p.batchPool.Put(b)
 }
 
-// discard completes a discarded typed job with ErrPoolClosed and recycles its
-// batch header. | discard 用 ErrPoolClosed 完成被丢弃的类型化作业，并回收其批次头。
-func (p *ParamPool[T, R]) discard(j jobParam[T, R]) {
+// discard completes a discarded typed job with ErrPoolClosed, recycles its
+// batch header and reports how many user-visible tasks the job represented. |
+// discard 用 ErrPoolClosed 完成被丢弃的类型化作业、回收其批次头，并报告该作业代表的
+// 任务数。
+func (p *ParamPool[T, R]) discard(j jobParam[T, R]) uint64 {
 	if j.batch != nil {
+		dropped := uint64(len(j.batch.args))
+		if dropped == 0 {
+			dropped = 1
+		}
 		if j.batch.fut != nil {
 			j.batch.fut.finish(nil, ErrPoolClosed)
 		}
 		p.putBatch(j.batch)
-		return
+		return dropped
 	}
 	if j.fut != nil {
 		var zero R
 		j.fut.finish(zero, ErrPoolClosed)
 	}
+	return 1
 }
 
 // invoke calls the fixed handler and converts a panic into a PanicError. | invoke
@@ -123,24 +130,64 @@ func (p *ParamPool[T, R]) run(w *workerState, j jobParam[T, R]) {
 		p.complete(w, j, zero, err)
 		return
 	}
+	settled := false
+	defer func() {
+		if !settled {
+			// The handler terminated the worker goroutine with runtime.Goexit.
+			// Settle the Future so its waiter and pending accounting cannot hang.
+			// | 处理器通过 runtime.Goexit 终止了 worker 协程。结算 Future，使等待者与
+			// pending 计数不会挂起。
+			var zero R
+			p.complete(w, j, zero, ErrTaskAborted)
+		}
+	}()
 	value, err := p.invoke(w, ctx, j.arg)
+	settled = true
 	p.complete(w, j, value, err)
 }
 
-// runBatch executes every element of a batch in order. | runBatch 按顺序执行批次的每个
-// 元素。
+// runBatch executes every element of a batch in order. The deferred settle
+// converts a handler that terminates its goroutine into ErrTaskAborted so the
+// batch Future is always finished; the header is recycled afterwards. |
+// runBatch 按顺序执行批次的每个元素。延迟结算把终止协程的处理器转换为 ErrTaskAborted，
+// 使批次 Future 总能完成；随后回收批次头。
 func (p *ParamPool[T, R]) runBatch(w *workerState, b *batchJob[T, R]) {
-	defer p.putBatch(b)
-	ctx := b.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	var (
-		firstErr  error
+		settled   bool
+		inCall    bool
 		processed uint64
 		failed    uint64
 		panicked  uint64
 	)
+	// Recycle the header even when a handler terminates the goroutine while the
+	// settle below is reporting the abort. | 即使处理器在下方结算上报中止时终止协程，
+	// 也会回收批次头。
+	defer p.putBatch(b)
+	defer func() {
+		if settled {
+			return
+		}
+		// inCall is true only when the goroutine died inside the handler, so the
+		// aborted element is counted as a failure exactly once. | 仅当协程在处理器内
+		// 死亡时 inCall 才为 true，从而被中止的元素只计一次失败。
+		aborted := uint64(0)
+		if inCall {
+			aborted = 1
+		}
+		if p.metrics {
+			w.count(processed, failed+aborted, panicked)
+		}
+		if b.fut != nil {
+			b.fut.finish(b.results, ErrTaskAborted)
+		} else {
+			p.reportError(ErrTaskAborted)
+		}
+	}()
+	ctx := b.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var firstErr error
 	for i, arg := range b.args {
 		if b.ctx != nil {
 			if err := ctx.Err(); err != nil {
@@ -153,7 +200,9 @@ func (p *ParamPool[T, R]) runBatch(w *workerState, b *batchJob[T, R]) {
 				break
 			}
 		}
+		inCall = true
 		value, err := p.invoke(w, ctx, arg)
+		inCall = false
 		processed++
 		if b.results != nil {
 			b.results[i] = value
@@ -174,6 +223,7 @@ func (p *ParamPool[T, R]) runBatch(w *workerState, b *batchJob[T, R]) {
 			p.reportError(err)
 		}
 	}
+	settled = true
 	if p.metrics {
 		w.count(processed, failed, panicked)
 	}
@@ -429,7 +479,9 @@ func (p *ParamPool[T, R]) Close() { p.eng.close(false) }
 // Shutdown stops accepting tasks and drains the queues. | Shutdown 停止接受任务并排空队列。
 func (p *ParamPool[T, R]) Shutdown(ctx context.Context) error { return p.eng.shutdown(ctx) }
 
-// Resize changes the worker count. | Resize 调整 worker 数。
+// Resize changes the worker count. A non-positive value selects one worker and
+// values above 65536 are clamped. | Resize 调整 worker 数。非正数选择 1 个 worker，
+// 大于 65536 的值被限幅。
 func (p *ParamPool[T, R]) Resize(workers int) error { return p.eng.resize(workers) }
 
 // Stats returns a point-in-time snapshot. | Stats 返回瞬时快照。

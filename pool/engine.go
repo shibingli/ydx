@@ -47,15 +47,21 @@ type Stats struct {
 	Submitted uint64
 	// Completed is the number of finished tasks, successful or not. | Completed 是已完成任务数（无论成功与否）。
 	Completed uint64
-	// Failed is the number of tasks that returned an error. | Failed 是返回错误的任务数。
+	// Failed is the number of tasks that returned an error or aborted through
+	// runtime.Goexit. | Failed 是返回错误或因 runtime.Goexit 中止的任务数。
 	Failed uint64
 	// Panicked is the number of tasks that panicked. | Panicked 是发生 panic 的任务数。
 	Panicked uint64
 	// Rejected is the number of submissions rejected by a closed or full pool. | Rejected 是被关闭或满队列拒绝的提交数。
 	Rejected uint64
-	// Fallback is the number of tasks accepted by the shared overflow ring. | Fallback 是由共享溢出环接受的任务数。
+	// Fallback is the number of tasks accepted by the shared overflow ring;
+	// batch elements count individually. | Fallback 是由共享溢出环接受的任务数；批次按
+	// 元素计数。
 	Fallback uint64
-	// Discarded is the number of queued tasks dropped by Close. | Discarded 是 Close 丢弃的排队任务数。
+	// Discarded is the number of queued tasks dropped by Close. Fallback and
+	// Discarded count batch elements individually, matching Submitted. |
+	// Discarded 是 Close 丢弃的排队任务数。Fallback 与 Discarded 对批次按元素计数，与
+	// Submitted 口径一致。
 	Discarded uint64
 }
 
@@ -113,7 +119,7 @@ type engine[J any] struct {
 	fallbackSize int
 
 	run     func(*workerState, J)
-	discard func(J)
+	discard func(J) uint64
 
 	next paddedPos
 
@@ -188,18 +194,30 @@ func nextPowerOfTwo(n int) int {
 	return 1 << bits.Len(uint(n-1))
 }
 
+// spawnWorkerLocked appends and starts one worker. e.mu must be held. |
+// spawnWorkerLocked 追加并启动一个 worker。调用方必须持有 e.mu。
+func (e *engine[J]) spawnWorkerLocked() {
+	w := &workerState{id: e.nextID}
+	e.nextID++
+	e.workers = append(e.workers, w)
+	e.workerN.Add(1)
+	e.wg.Add(1)
+	go e.work(w, uint64(w.id)&e.shardMask)
+}
+
 // newEngine builds the rings and starts the initial workers. | newEngine 构造环并启动
 // 初始 worker。
-func newEngine[J any](cfg engineConfig, run func(*workerState, J), discard func(J)) *engine[J] {
-	if cfg.workers < 1 {
-		cfg.workers = 1
-	}
+func newEngine[J any](cfg engineConfig, run func(*workerState, J), discard func(J) uint64) *engine[J] {
+	cfg.workers = clampWorkers(cfg.workers)
 	if cfg.shards < 1 {
 		cfg.shards = 1
 	}
-	shards := nextPowerOfTwo(cfg.shards)
+	shards := clampShards(cfg.shards)
 	if cfg.queueSize > maxRingCapacity {
 		cfg.queueSize = maxRingCapacity
+	}
+	if cfg.fallbackSize > maxRingCapacity {
+		cfg.fallbackSize = maxRingCapacity
 	}
 	perShard := cfg.queueSize
 	if perShard < shards*2 {
@@ -227,7 +245,6 @@ func newEngine[J any](cfg engineConfig, run func(*workerState, J), discard func(
 		run:          run,
 		discard:      discard,
 		target:       cfg.workers,
-		nextID:       cfg.workers,
 		done:         make(chan struct{}),
 	}
 	for i := range e.shards {
@@ -247,13 +264,9 @@ func newEngine[J any](cfg engineConfig, run func(*workerState, J), discard func(
 	e.spaceCond = sync.NewCond(&e.spaceMu)
 	e.waitCond = sync.NewCond(&e.waitMu)
 
-	e.wg.Add(cfg.workers)
-	e.workerN.Store(int32(cfg.workers))
 	e.mu.Lock()
 	for i := 0; i < cfg.workers; i++ {
-		w := &workerState{id: i}
-		e.workers = append(e.workers, w)
-		go e.work(w, uint64(i)&e.shardMask)
+		e.spawnWorkerLocked()
 	}
 	e.mu.Unlock()
 
@@ -309,14 +322,14 @@ func (e *engine[J]) submitExtra(j J, extra uint64) error {
 			e.handoffN.Add(-1)
 		}
 	}
-	if e.trySubmitAt(j, start) {
+	if e.trySubmitAt(j, start, extra) {
 		return nil
 	}
 	if e.cfg.nonblocking {
 		return e.rejectSubmission(extra, ErrQueueFull)
 	}
 	for i := 0; i < spaceSpin; i++ {
-		if e.trySubmit(j) {
+		if e.trySubmit(j, extra) {
 			return nil
 		}
 		if i&15 == 0 {
@@ -331,7 +344,7 @@ func (e *engine[J]) submitExtra(j J, extra uint64) error {
 			return e.rejectSubmission(extra, ErrPoolClosed)
 		}
 		e.spaceWaiters.Add(1)
-		if e.trySubmit(j) {
+		if e.trySubmit(j, extra) {
 			e.spaceWaiters.Add(-1)
 			return nil
 		}
@@ -341,7 +354,7 @@ func (e *engine[J]) submitExtra(j J, extra uint64) error {
 			e.spaceWaiters.Add(-1)
 			return e.rejectSubmission(extra, ErrPoolClosed)
 		}
-		if e.trySubmit(j) {
+		if e.trySubmit(j, extra) {
 			e.spaceMu.Unlock()
 			e.spaceWaiters.Add(-1)
 			return nil
@@ -363,6 +376,20 @@ func (e *engine[J]) rejectSubmission(extra uint64, err error) error {
 	e.rejected.Add(1)
 	e.pendingDone()
 	return err
+}
+
+// discardJob drops one dequeued job, settles its handle and records how many
+// user-visible tasks it represents. A batch reports its element count so
+// Discarded uses the same task accounting as Submitted. | discardJob 丢弃一个已出队
+// 作业、结算其句柄并记录其代表的任务数。批次返回元素数，使 Discarded 与 Submitted 采用
+// 相同的任务计数口径。
+func (e *engine[J]) discardJob(j J) {
+	n := e.discard(j)
+	if n == 0 {
+		n = 1
+	}
+	e.discardedN.Add(n)
+	e.pendingDone()
 }
 
 // sealSubmissions closes the seal channel exactly once. Once pending is zero
@@ -399,13 +426,15 @@ func (e *engine[J]) submissionsSealed() bool {
 
 // trySubmit makes one nonblocking routing attempt from a random shard. |
 // trySubmit 从随机分片开始执行一次非阻塞路由尝试。
-func (e *engine[J]) trySubmit(j J) bool {
-	return e.trySubmitAt(j, e.next.v.Add(1)&e.shardMask)
+func (e *engine[J]) trySubmit(j J, extra uint64) bool {
+	return e.trySubmitAt(j, e.next.v.Add(1)&e.shardMask, extra)
 }
 
-// trySubmitAt scans shards from start and then the fallback ring. | trySubmitAt
-// 从 start 开始扫描分片，最后尝试 fallback 环。
-func (e *engine[J]) trySubmitAt(j J, start uint64) bool {
+// trySubmitAt scans shards from start and then the fallback ring. extra is the
+// number of companion tasks a batched job contributes so Fallback counts tasks
+// exactly like Submitted. | trySubmitAt 从 start 开始扫描分片，最后尝试 fallback 环。
+// extra 是批量作业附带的额外任务数，使 Fallback 与 Submitted 采用相同的任务计数口径。
+func (e *engine[J]) trySubmitAt(j J, start uint64, extra uint64) bool {
 	n := uint64(len(e.shards))
 	for i := uint64(0); i < n; i++ {
 		idx := (start + i) & e.shardMask
@@ -415,7 +444,7 @@ func (e *engine[J]) trySubmitAt(j J, start uint64) bool {
 		}
 	}
 	if e.fallback.tryEnqueue(j) {
-		e.fallbackN.Add(1)
+		e.fallbackN.Add(1 + extra)
 		e.wakeSleeper()
 		return true
 	}

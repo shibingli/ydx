@@ -40,12 +40,18 @@ func (e *engine[J]) findAny(home uint64) (J, bool) {
 	return e.steal(home)
 }
 
-// process runs one job and marks it finished. | process 执行一个作业并标记完成。
+// process runs one job and marks it finished. The bookkeeping lives in a defer
+// so a task that terminates its goroutine through runtime.Goexit still releases
+// its pending count; otherwise Wait and Close could hang forever. |
+// process 执行一个作业并标记完成。计数放在 defer 中，使通过 runtime.Goexit 终止协程的
+// 任务仍会释放 pending 计数；否则 Wait 与 Close 可能永久挂起。
 func (e *engine[J]) process(w *workerState, j J) {
 	w.running.Store(true)
+	defer func() {
+		w.running.Store(false)
+		e.completed(w)
+	}()
 	e.run(w, j)
-	w.running.Store(false)
-	e.completed(w)
 }
 
 // consumeHandoff handles a job delivered directly to an idle worker. | consumeHandoff
@@ -57,9 +63,7 @@ func (e *engine[J]) consumeHandoff(w *workerState, j J) {
 			e.process(w, j)
 			return
 		}
-		e.discard(j)
-		e.discardedN.Add(1)
-		e.pendingDone()
+		e.discardJob(j)
 		return
 	}
 	e.process(w, j)
@@ -70,6 +74,12 @@ func (e *engine[J]) work(w *workerState, home uint64) {
 	defer func() {
 		e.mu.Lock()
 		e.removeWorkerLocked(w)
+		// A task killed this goroutine through runtime.Goexit. Replace it so the
+		// pool keeps its target and queued work keeps draining. Normal retirement
+		// and close leave the target satisfied, so the check below is a no-op for
+		// them. | 任务通过 runtime.Goexit 终止了本协程。补充 worker，使池保持目标数量
+		// 并继续排空队列。正常退休与关闭时目标已满足，因此下面的检查对它们是无操作。
+		e.replaceWorkerLocked()
 		e.mu.Unlock()
 		e.wg.Done()
 	}()
@@ -123,9 +133,7 @@ func (e *engine[J]) handleClosedJob(w *workerState, j J, graceful bool) {
 		e.process(w, j)
 		return
 	}
-	e.discard(j)
-	e.discardedN.Add(1)
-	e.pendingDone()
+	e.discardJob(j)
 }
 
 // drainClosed empties the handoff channel and every ring. | drainClosed 清空 handoff
@@ -266,13 +274,22 @@ func (e *engine[J]) removeWorkerLocked(w *workerState) {
 	}
 }
 
+// replaceWorkerLocked restarts one worker after an unexpected exit so a task
+// that kills its goroutine cannot shrink the pool below the target. e.mu must
+// be held. | replaceWorkerLocked 在 worker 意外退出后补充一个 worker，使杀死协程的任务
+// 无法把池缩减到目标之下。调用方必须持有 e.mu。
+func (e *engine[J]) replaceWorkerLocked() {
+	if e.closed.Load() || len(e.workers) >= e.target {
+		return
+	}
+	e.spawnWorkerLocked()
+}
+
 // resize changes the live worker count. Growth is immediate; shrink happens as
 // workers next become idle. | resize 调整存活 worker 数。扩容立即生效，缩容在 worker
 // 下次空闲时生效。
 func (e *engine[J]) resize(n int) error {
-	if n < 1 {
-		n = 1
-	}
+	n = clampWorkers(n)
 	e.mu.Lock()
 	if e.closing.Load() {
 		e.mu.Unlock()
@@ -280,12 +297,7 @@ func (e *engine[J]) resize(n int) error {
 	}
 	e.target = n
 	for len(e.workers) < n {
-		w := &workerState{id: e.nextID}
-		e.nextID++
-		e.workers = append(e.workers, w)
-		e.workerN.Add(1)
-		e.wg.Add(1)
-		go e.work(w, uint64(w.id)&e.shardMask)
+		e.spawnWorkerLocked()
 	}
 	needWake := len(e.workers) > n
 	e.mu.Unlock()
@@ -362,9 +374,7 @@ func (e *engine[J]) drainDiscard() {
 	for {
 		select {
 		case j := <-e.handoff:
-			e.discard(j)
-			e.discardedN.Add(1)
-			e.pendingDone()
+			e.discardJob(j)
 			continue
 		default:
 		}
@@ -372,8 +382,6 @@ func (e *engine[J]) drainDiscard() {
 		if !ok {
 			return
 		}
-		e.discard(j)
-		e.discardedN.Add(1)
-		e.pendingDone()
+		e.discardJob(j)
 	}
 }

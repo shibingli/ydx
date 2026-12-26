@@ -11,7 +11,8 @@
 - **参数传递**：`ParamPool[T, R]` 固定处理器、逐任务传参，不为每个任务分配闭包；
   `CallBatch` / `GoBatch` 批量提交，把入队与调度成本摊销到整批。
 - **安全**：panic 恢复并携带栈与 worker 编号、context 取消、关闭后拒绝提交、
-  立即/优雅关闭、`Wait`、无协程泄漏。
+  立即/优雅关闭、`Wait`、无协程泄漏；任务通过 `runtime.Goexit` 终止协程时以
+  `ErrTaskAborted` 结算并自动补充 worker。
 - **高性能**：分片 MPMC 环、工作窃取、缓存行填充、受限自旋、无锁唤醒通道、
   批量完成计数；高并发下 `RunParallel` 可达千万级 ops/s。
 - **可观测**：`Stats` 提供提交/完成/失败/panic/排队/运行/拒绝/fallback/丢弃，
@@ -128,8 +129,8 @@ p.Wait()
 
 | 选项 | 默认值 | 说明 |
 |---|---|---|
-| `WithWorkers(n)` | `GOMAXPROCS` | worker 数 |
-| `WithShards(n)` | 不小于 worker 数的下一个 2 的幂 | 队列分片数 |
+| `WithWorkers(n)` | `GOMAXPROCS` | worker 数，上限 65536 |
+| `WithShards(n)` | 不小于 worker 数的下一个 2 的幂 | 队列分片数，向上取整到 2 的幂，上限 4096 |
 | `WithQueueSize(n)` | 每分片 256 槽 | 请求的各分片合计容量，按分片向上取整到 2 的幂 |
 | `WithFallbackQueueSize(n)` | 1024 | 共享溢出环容量，向上取整到 2 的幂 |
 | `WithNonblocking()` | 关闭 | 队列满返回 `ErrQueueFull` 而非阻塞 |
@@ -138,8 +139,9 @@ p.Wait()
 | `WithErrorHandler(h)` | nil | 无等待者任务错误回调 |
 | `WithoutMetrics()` | 开启 | 关闭完成/失败/panic 计数 |
 
-哨兵错误：`ErrPoolClosed`、`ErrQueueFull`、`ErrTaskPanicked`、`ErrNilTask`。
-panic 以 `*PanicError` 交付，可用 `errors.Is(err, pool.ErrTaskPanicked)` 判定。
+哨兵错误：`ErrPoolClosed`、`ErrQueueFull`、`ErrTaskPanicked`、`ErrNilTask`、
+`ErrTaskAborted`。panic 以 `*PanicError` 交付，可用 `errors.Is(err, pool.ErrTaskPanicked)`
+判定；任务通过 `runtime.Goexit` 终止协程时以 `ErrTaskAborted` 交付。
 
 ## 设计
 
@@ -172,8 +174,9 @@ panic 以 `*PanicError` 交付，可用 `errors.Is(err, pool.ErrTaskPanicked)` �
   复用调用方结果缓冲，去掉每批结果切片分配。
 - **统计**：提交数由各分片环 `tail`、fallback `tail`、直接握手计数与批量附加计数合成；
   完成/失败/panic 为 worker 独占原子计数（`WithoutMetrics` 时关闭）；共享 pending 计数
-  按 64 个任务批量递减。`Wait` 返回后 `Submitted` 精确，启用指标时
-  `Completed/Failed/Panicked` 也精确，`Queued/Running` 为并发下的近似快照。
+  按 64 个任务批量递减。`Fallback` 与 `Discarded` 对批次按元素计数，与 `Submitted`
+  口径一致；`Wait` 返回后 `Submitted` 精确，启用指标时 `Completed/Failed/Panicked`
+  也精确，`Queued/Running` 为并发下的近似快照。
 
 ## 性能
 
@@ -222,15 +225,24 @@ panic 以 `*PanicError` 交付，可用 `errors.Is(err, pool.ErrTaskPanicked)` �
   `ErrorHandler`，panic 同时交给 `PanicHandler`。
 - **`Call` / `CallBatch`**：返回任务错误；context 到期时返回 `ctx.Err()`，任务可能仍在
   执行，池不会强制终止。
+- **`runtime.Goexit`**：任务或处理器通过 `runtime.Goexit` 终止协程（例如
+  `testing.T.FailNow`）时无法被 recover；池以 `ErrTaskAborted` 完成对应 Task/Future、
+  保持 pending 与完成统计一致，并自动补充 worker，`Wait`/`Close` 不会因此挂起。
+- **重入限制**：任务与 panic/error 处理器不得调用 `Close`、`Shutdown` 或 `Wait`，也不得
+  在队列可能已满时同步提交并等待；这些调用会等待调用方所在的 worker 而死锁。只应向池
+  提交可独立完成、不反向依赖池容量的任务。
 - **批量**：`CallBatch` 按输入顺序返回结果，遇到错误继续执行其余元素并返回首个错误；
   context 取消后停止剩余元素；若 context 在批次完成前到期，结果切片为 nil（worker 可能
   仍在写入并读取 `args`）。`CallBatchTo` 无 context、阻塞到批次结束，返回后可复用 dst。
   `SubmitBatch` 返回 `Future[[]R]`。`GoBatch` 取得 `args` 的所有权。`CallBatch` 因
-  context 到期返回时，调用方须先 `Wait` 再复用 `args`。
+  context 到期返回时，调用方须先 `Wait` 再复用 `args`。批次因 `runtime.Goexit` 中止时，
+  返回已写入的部分结果与 `ErrTaskAborted`。
 - **关闭**：`Close` 立即停止并丢弃排队任务（future 以 `ErrPoolClosed` 完成），
   等待运行中任务结束；`Shutdown(ctx)` 优雅排空。调用方应先停止提交再关闭；
   与关闭并发的提交可能被接受后丢弃。
-- **`Resize`**：扩容立即生效；缩容在 worker 下次空闲时生效，不中断运行中任务。
+- **`Resize`**：扩容立即生效；缩容在 worker 下次空闲时生效，不中断运行中任务。非正数
+  按 1 个 worker 处理；大于 65536 的值被限幅。与 `Close` 并发的 `Resize` 可能已通过检查
+  后才观察到关闭，此时新增 worker 会立即退出，`Close` 仍会等待它们结束。
 - **空闲回收**：不自动回收空闲 worker。park 后不消耗 CPU，默认 worker 数等于
   `GOMAXPROCS`，常驻内存仅为协程栈；需要缩容时调用 `Resize`。
 - **指标**：`WithoutMetrics` 关闭 `Completed/Failed/Panicked` 计数；

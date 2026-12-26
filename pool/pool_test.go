@@ -3,6 +3,7 @@ package pool_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -733,6 +734,113 @@ func TestShutdownPrefersCompletedDrain(t *testing.T) {
 	}
 	if err := p.Shutdown(nil); err != nil {
 		t.Fatalf("Shutdown(nil) = %v, want nil | nil context 错误", err)
+	}
+}
+
+// TestGoexitSettlesTaskAndReplacesWorker verifies that a task terminating its
+// goroutine with runtime.Goexit cannot hang waiters or shrink the pool. |
+// TestGoexitSettlesTaskAndReplacesWorker 验证任务用 runtime.Goexit 终止协程时不会挂起
+// 等待者或缩减池容量。
+func TestGoexitSettlesTaskAndReplacesWorker(t *testing.T) {
+	errCh := make(chan error, 2)
+	p := pool.New(append(testOptions(),
+		pool.WithWorkers(1),
+		pool.WithShards(1),
+		pool.WithQueueSize(4),
+		pool.WithFallbackQueueSize(4),
+		pool.WithSpinCount(0),
+		pool.WithErrorHandler(func(err error) {
+			select {
+			case errCh <- err:
+			default:
+			}
+		}),
+	)...)
+	defer p.Close()
+
+	task := p.Submit(context.Background(), func(context.Context) error {
+		runtime.Goexit()
+		return nil
+	})
+	waited := make(chan error, 1)
+	go func() { waited <- task.Wait(context.Background()) }()
+	select {
+	case err := <-waited:
+		if !errors.Is(err, pool.ErrTaskAborted) {
+			t.Fatalf("task error = %v, want ErrTaskAborted | 任务错误不符", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Task.Wait hung after runtime.Goexit | runtime.Goexit 后 Task.Wait 挂起")
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		p.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait hung after runtime.Goexit | runtime.Goexit 后 Wait 挂起")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.Call(ctx, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("Call after Goexit: %v | Goexit 后调用失败", err)
+	}
+
+	// A fire-and-forget Goexit must reach the error handler as ErrTaskAborted. |
+	// fire-and-forget 任务触发 Goexit 时，错误处理器必须收到 ErrTaskAborted。
+	if err := p.Go(func(context.Context) error {
+		runtime.Goexit()
+		return nil
+	}); err != nil {
+		t.Fatalf("Go: %v | 提交失败", err)
+	}
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, pool.ErrTaskAborted) {
+			t.Fatalf("handler error = %v, want ErrTaskAborted | 错误处理器错误不符", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("error handler not called after Goexit | Goexit 后错误处理器未调用")
+	}
+}
+
+// TestPanicHandlerGoexitSettlesWaiter verifies that a panic handler terminating
+// its goroutine cannot strand the waiting Task; the pool replaces the worker. |
+// TestPanicHandlerGoexitSettlesWaiter 验证终止协程的 panic 处理器不会挂起等待中的
+// Task；池会替换该 worker。
+func TestPanicHandlerGoexitSettlesWaiter(t *testing.T) {
+	p := pool.New(append(testOptions(),
+		pool.WithWorkers(1),
+		pool.WithShards(1),
+		pool.WithQueueSize(4),
+		pool.WithFallbackQueueSize(4),
+		pool.WithSpinCount(0),
+		pool.WithPanicHandler(func(pool.PanicInfo) { runtime.Goexit() }),
+	)...)
+	defer p.Close()
+
+	task := p.Submit(context.Background(), func(context.Context) error {
+		panic("boom")
+	})
+	waited := make(chan error, 1)
+	go func() { waited <- task.Wait(context.Background()) }()
+	select {
+	case err := <-waited:
+		if !errors.Is(err, pool.ErrTaskPanicked) {
+			t.Fatalf("task error = %v, want ErrTaskPanicked | 任务错误不符", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Task.Wait hung after PanicHandler Goexit | PanicHandler 触发 Goexit 后等待挂起")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.Call(ctx, func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("Call after handler Goexit: %v | 处理器 Goexit 后调用失败", err)
 	}
 }
 

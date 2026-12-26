@@ -41,17 +41,21 @@ func NewResultPool[R any](opts ...Option) *ResultPool[R] {
 	return p
 }
 
-// discardResultJob completes a discarded typed job with ErrPoolClosed. | discardResultJob
-// 用 ErrPoolClosed 完成被丢弃的类型化作业。
-func discardResultJob[R any](j jobResult[R]) {
-	if j.fut == nil {
-		return
+// discardResultJob completes a discarded typed job with ErrPoolClosed and
+// reports one dropped task. | discardResultJob 用 ErrPoolClosed 完成被丢弃的类型化
+// 作业并报告一个被丢弃的任务。
+func discardResultJob[R any](j jobResult[R]) uint64 {
+	if j.fut != nil {
+		var zero R
+		j.fut.finish(zero, ErrPoolClosed)
 	}
-	var zero R
-	j.fut.finish(zero, ErrPoolClosed)
+	return 1
 }
 
-// run executes one typed job. | run 执行一个类型化作业。
+// run executes one typed job. The deferred settle catches runtime.Goexit so the
+// Future is always finished and the engine can replace the dead worker. |
+// run 执行一个类型化作业。延迟结算捕获 runtime.Goexit，使 Future 总能完成且引擎可以
+// 替换死亡的 worker。
 func (p *ResultPool[R]) run(w *workerState, j jobResult[R]) {
 	ctx := j.ctx
 	if ctx == nil {
@@ -61,12 +65,19 @@ func (p *ResultPool[R]) run(w *workerState, j jobResult[R]) {
 		p.complete(w, j, zero, err)
 		return
 	}
+	settled := false
 	defer func() {
 		if r := recover(); r != nil {
 			p.completePanic(w, j, r)
+			return
+		}
+		if !settled {
+			var zero R
+			p.complete(w, j, zero, ErrTaskAborted)
 		}
 	}()
 	value, err := j.fn(ctx)
+	settled = true
 	p.complete(w, j, value, err)
 }
 
@@ -87,21 +98,24 @@ func (p *ResultPool[R]) complete(w *workerState, j jobResult[R], value R, err er
 	}
 }
 
-// completePanic publishes a typed recovered panic. | completePanic 发布类型化被恢复的
-// panic。
+// completePanic publishes a typed recovered panic. The Future is settled first
+// so a handler that terminates its goroutine cannot strand a waiter. |
+// completePanic 发布类型化被恢复的 panic。Future 先结算，避免终止协程的处理器让等待者
+// 永久挂起。
 func (p *ResultPool[R]) completePanic(w *workerState, j jobResult[R], value any) {
 	stack := debug.Stack()
-	p.reportPanic(PanicInfo{Value: value, Stack: stack})
 	if p.metrics {
 		w.count(1, 0, 1)
 	}
 	err := &PanicError{Value: value, Stack: stack, Worker: w.id}
+	if j.fut != nil {
+		var zero R
+		j.fut.finish(zero, err)
+	}
+	p.reportPanic(PanicInfo{Value: value, Stack: stack})
 	if j.fut == nil {
 		p.reportError(err)
-		return
 	}
-	var zero R
-	j.fut.finish(zero, err)
 }
 
 // reportError invokes the error handler without letting its panic escape. | reportError
@@ -202,7 +216,9 @@ func (p *ResultPool[R]) Close() { p.eng.close(false) }
 // Shutdown stops accepting tasks and drains the queues. | Shutdown 停止接受任务并排空队列。
 func (p *ResultPool[R]) Shutdown(ctx context.Context) error { return p.eng.shutdown(ctx) }
 
-// Resize changes the worker count. | Resize 调整 worker 数。
+// Resize changes the worker count. A non-positive value selects one worker and
+// values above 65536 are clamped. | Resize 调整 worker 数。非正数选择 1 个 worker，
+// 大于 65536 的值被限幅。
 func (p *ResultPool[R]) Resize(workers int) error { return p.eng.resize(workers) }
 
 // Stats returns a point-in-time snapshot. | Stats 返回瞬时快照。

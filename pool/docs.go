@@ -85,6 +85,17 @@
 // PanicHandler 会收到 panic 值与栈（PanicInfo 不含 worker 编号）；处理器自身的 panic
 // 会被吞掉。
 //
+// A task must return or panic. If it terminates its goroutine through
+// runtime.Goexit (for example testing.T.FailNow, or a handler that calls it), the
+// pool completes the Task or Future with ErrTaskAborted, keeps pending and
+// completion statistics consistent, and replaces the dead worker, so Wait and
+// Close never hang. Tasks and handlers must not call Close, Shutdown or Wait:
+// those calls wait for the calling worker and deadlock. | 任务必须返回或 panic。若
+// 任务通过 runtime.Goexit 终止协程（例如 testing.T.FailNow，或调用它的处理器），池会以
+// ErrTaskAborted 完成 Task 或 Future、保持 pending 与完成统计一致，并替换死亡的
+// worker，因此 Wait 与 Close 不会挂起。任务与处理器不得调用 Close、Shutdown 或 Wait：
+// 这些调用会等待调用方所在的 worker 并死锁。
+//
 // Submit and Call check ctx before execution. A task canceled while queued is
 // completed with the context error without running. | Submit 与 Call 在执行前检查
 // ctx。排队期间被取消的任务不会执行，直接以 context 错误完成。
@@ -104,24 +115,27 @@
 //
 // # Tuning | 调优
 //
-// WithWorkers sets the worker count (default runtime.GOMAXPROCS(0)). WithShards
-// sets the ring count (default the next power of two at or above the worker
-// count). WithQueueSize sets the requested total ring capacity, rounded up per
-// shard (default 256 slots per shard); WithFallbackQueueSize sets the shared
-// overflow capacity, rounded up to a power of two (default 1024). | WithWorkers
-// 设置 worker 数（默认 runtime.GOMAXPROCS(0)）。WithShards 设置环数（默认不小于 worker
-// 数的下一个 2 的幂）。WithQueueSize 设置请求的环总容量，按分片向上取整（默认每分片
-// 256 槽）；WithFallbackQueueSize 设置共享溢出容量，向上取整为 2 的幂（默认 1024）。
+// WithWorkers sets the worker count (default runtime.GOMAXPROCS(0); values above
+// 65536 are clamped). WithShards sets the ring count (default the next power of
+// two at or above the worker count; clamped to 4096). WithQueueSize sets the
+// requested total ring capacity, rounded up per shard (default 256 slots per
+// shard); WithFallbackQueueSize sets the shared overflow capacity, rounded up to
+// a power of two (default 1024). | WithWorkers 设置 worker 数（默认
+// runtime.GOMAXPROCS(0)；大于 65536 的值被限幅）。WithShards 设置环数（默认不小于
+// worker 数的下一个 2 的幂；限幅为 4096）。WithQueueSize 设置请求的环总容量，按分片向上
+// 取整（默认每分片 256 槽）；WithFallbackQueueSize 设置共享溢出容量，向上取整为 2 的幂
+// （默认 1024）。
 //
 // WithNonblocking rejects a full queue with ErrQueueFull instead of blocking.
 // WithSpinCount controls how long an idle worker polls before parking; 0
 // minimizes idle CPU, larger values reduce wake latency, and the default 32 is a
 // balance. WithoutMetrics removes the per-task completion counters. Resize
-// changes the worker count at runtime; shrinkage takes effect as workers next
-// become idle. | WithNonblocking 在队列满时以 ErrQueueFull 拒绝而不是阻塞。
-// WithSpinCount 控制空闲 worker 休眠前的轮询次数；0 最小化空闲 CPU，较大值降低唤醒延迟，
-// 默认 32 为折中。WithoutMetrics 关闭每任务完成计数。Resize 在运行时调整 worker 数；
-// 缩容在 worker 下次空闲时生效。
+// changes the worker count at runtime (a non-positive value selects one worker;
+// values above 65536 are clamped); shrinkage takes effect as workers next become
+// idle. | WithNonblocking 在队列满时以 ErrQueueFull 拒绝而不是阻塞。WithSpinCount
+// 控制空闲 worker 休眠前的轮询次数；0 最小化空闲 CPU，较大值降低唤醒延迟，默认 32 为
+// 折中。WithoutMetrics 关闭每任务完成计数。Resize 在运行时调整 worker 数（非正数选择
+// 1 个 worker；大于 65536 的值被限幅）；缩容在 worker 下次空闲时生效。
 //
 // # YD integration | YD 集成
 //

@@ -18,6 +18,37 @@ const defaultQueuePerShard = 256
 // defaultFallbackSize 是共享溢出队列的默认容量。
 const defaultFallbackSize = 1024
 
+// maxWorkers bounds the worker count so a hostile or accidental option cannot
+// exhaust memory or scheduler resources before any capacity check runs. |
+// maxWorkers 限制 worker 数，避免恶意或误用的选项在任何容量检查之前耗尽内存或调度器资源。
+const maxWorkers = 1 << 16
+
+// maxShards bounds the shard count so a hostile or accidental option cannot
+// allocate millions of rings. | maxShards 限制分片数，避免恶意或误用的选项分配数百万个环。
+const maxShards = 1 << 12
+
+// clampWorkers normalizes a requested worker count to [1, maxWorkers]. |
+// clampWorkers 把请求的 worker 数归一化到 [1, maxWorkers]。
+func clampWorkers(n int) int {
+	if n < 1 {
+		return 1
+	}
+	if n > maxWorkers {
+		return maxWorkers
+	}
+	return n
+}
+
+// clampShards normalizes a requested shard count to a power of two at most
+// maxShards. | clampShards 把请求的分片数归一化为不大于 maxShards 的 2 的幂。
+func clampShards(n int) int {
+	shards := nextPowerOfTwo(n)
+	if shards > maxShards {
+		shards = maxShards
+	}
+	return shards
+}
+
 // jobFunc is the internal task stored by Pool. | jobFunc 是 Pool 存储的内部任务。
 type jobFunc struct {
 	fn  func(context.Context) error
@@ -53,16 +84,17 @@ func defaultOptions() options {
 }
 
 // WithWorkers sets the initial and target worker count. A non-positive value
-// selects runtime.GOMAXPROCS(0). | WithWorkers 设置初始与目标 worker 数。非正数选择
-// runtime.GOMAXPROCS(0)。
+// selects runtime.GOMAXPROCS(0); values above 65536 are clamped. | WithWorkers
+// 设置初始与目标 worker 数。非正数选择 runtime.GOMAXPROCS(0)；大于 65536 的值会被限幅。
 func WithWorkers(n int) Option {
 	return func(o *options) { o.workers = n }
 }
 
 // WithShards sets the number of queue shards. The value is rounded up to a power
-// of two; a non-positive value defaults to the next power of two at or above the
-// worker count. | WithShards 设置队列分片数。取值向上取整为 2 的幂；非正数默认为不小于
-// worker 数的下一个 2 的幂。
+// of two and clamped to 4096; a non-positive value defaults to the next power of
+// two at or above the worker count (also clamped). | WithShards 设置队列分片数。取值
+// 向上取整为 2 的幂并限幅为 4096；非正数默认为不小于 worker 数的下一个 2 的幂（同样
+// 限幅）。
 func WithShards(n int) Option {
 	return func(o *options) { o.shards = n }
 }
@@ -130,14 +162,12 @@ func (o options) config() engineConfig {
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
-	if workers < 1 {
-		workers = 1
-	}
+	workers = clampWorkers(workers)
 	shards := o.shards
 	if shards <= 0 {
 		shards = nextPowerOfTwo(workers)
 	}
-	shards = nextPowerOfTwo(shards)
+	shards = clampShards(shards)
 	queueSize := o.queueSize
 	if queueSize <= 0 {
 		queueSize = shards * defaultQueuePerShard
@@ -148,6 +178,9 @@ func (o options) config() engineConfig {
 	fallbackSize := o.fallbackSize
 	if fallbackSize <= 0 {
 		fallbackSize = defaultFallbackSize
+	}
+	if fallbackSize > maxRingCapacity {
+		fallbackSize = maxRingCapacity
 	}
 	return engineConfig{
 		workers:      workers,
@@ -164,9 +197,11 @@ func (o options) config() engineConfig {
 // 低延迟任务池。
 //
 // Use Go for fire-and-forget work, Submit for an awaitable Task, and Call for a
-// synchronous round trip. A Pool must not be copied after first use. | 使用 Go 提交
-// fire-and-forget 工作，使用 Submit 获得可等待的 Task，使用 Call 做同步往返。Pool 首次
-// 使用后不得复制。
+// synchronous round trip. A Pool must not be copied after first use. Tasks and
+// handlers must not call Close, Shutdown or Wait: those calls wait for the
+// calling worker and deadlock. | 使用 Go 提交 fire-and-forget 工作，使用 Submit 获得
+// 可等待的 Task，使用 Call 做同步往返。Pool 首次使用后不得复制。任务与处理器不得调用
+// Close、Shutdown 或 Wait：这些调用会等待调用方所在的 worker，从而死锁。
 type Pool struct {
 	eng          *engine[jobFunc]
 	panicHandler func(PanicInfo)
@@ -191,15 +226,21 @@ func New(opts ...Option) *Pool {
 	return p
 }
 
-// discardJobFunc completes a discarded job with ErrPoolClosed. | discardJobFunc 用
-// ErrPoolClosed 完成被丢弃的作业。
-func discardJobFunc(j jobFunc) {
+// discardJobFunc completes a discarded job with ErrPoolClosed and reports one
+// dropped task. | discardJobFunc 用 ErrPoolClosed 完成被丢弃的作业并报告一个被丢弃
+// 的任务。
+func discardJobFunc(j jobFunc) uint64 {
 	if j.fut != nil {
 		j.fut.finish(struct{}{}, ErrPoolClosed)
 	}
+	return 1
 }
 
-// run executes one job and publishes its result. | run 执行一个作业并发布结果。
+// run executes one job and publishes its result. The deferred settle catches
+// runtime.Goexit: a task that terminates its goroutine never returns, so without
+// it the Task would never finish and pending would never drain. |
+// run 执行一个作业并发布结果。延迟结算捕获 runtime.Goexit：终止协程的任务不会返回，
+// 若不处理，Task 永不结束且 pending 永不归零。
 func (p *Pool) run(w *workerState, j jobFunc) {
 	ctx := j.ctx
 	if ctx == nil {
@@ -208,12 +249,19 @@ func (p *Pool) run(w *workerState, j jobFunc) {
 		p.complete(w, j, err)
 		return
 	}
+	settled := false
 	defer func() {
 		if r := recover(); r != nil {
 			p.completePanic(w, j, r)
+			return
+		}
+		if !settled {
+			p.complete(w, j, ErrTaskAborted)
 		}
 	}()
-	p.complete(w, j, j.fn(ctx))
+	err := j.fn(ctx)
+	settled = true
+	p.complete(w, j, err)
 }
 
 // complete publishes a normal result. | complete 发布普通结果。
@@ -233,18 +281,23 @@ func (p *Pool) complete(w *workerState, j jobFunc, err error) {
 	}
 }
 
-// completePanic publishes a recovered panic. | completePanic 发布被恢复的 panic。
+// completePanic publishes a recovered panic. The future is settled before user
+// handlers run, so a handler that calls runtime.Goexit cannot strand a waiter;
+// the worker is replaced afterwards by the engine. | completePanic 发布被恢复的
+// panic。Future 在用户处理器运行前结算，因此调用 runtime.Goexit 的处理器不会让等待者
+// 永久挂起；引擎随后会替换该 worker。
 func (p *Pool) completePanic(w *workerState, j jobFunc, value any) {
 	stack := debug.Stack()
-	p.reportPanic(PanicInfo{Value: value, Stack: stack})
 	if p.metrics {
 		w.count(1, 0, 1)
 	}
 	err := &PanicError{Value: value, Stack: stack, Worker: w.id}
+	if j.fut != nil {
+		j.fut.finish(struct{}{}, err)
+	}
+	p.reportPanic(PanicInfo{Value: value, Stack: stack})
 	if j.fut == nil {
 		p.reportError(err)
-	} else {
-		j.fut.finish(struct{}{}, err)
 	}
 }
 
@@ -360,9 +413,10 @@ func (p *Pool) Close() { p.eng.close(false) }
 // 任务并排空队列。期限到时返回 ctx.Err；worker 在后台继续排空。
 func (p *Pool) Shutdown(ctx context.Context) error { return p.eng.shutdown(ctx) }
 
-// Resize changes the worker count. Growth is immediate; shrink happens when
-// workers next become idle. | Resize 调整 worker 数。扩容立即生效；缩容在 worker 下次
-// 空闲时生效。
+// Resize changes the worker count. A non-positive value selects one worker and
+// values above 65536 are clamped. Growth is immediate; shrink happens when
+// workers next become idle. | Resize 调整 worker 数。非正数选择 1 个 worker，大于
+// 65536 的值被限幅。扩容立即生效；缩容在 worker 下次空闲时生效。
 func (p *Pool) Resize(workers int) error { return p.eng.resize(workers) }
 
 // Stats returns a point-in-time snapshot. | Stats 返回瞬时快照。

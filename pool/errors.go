@@ -22,6 +22,12 @@ var ErrTaskPanicked = errs.New("task panicked | 任务发生 panic")
 // 由提交空函数、空处理器或空任务时返回。
 var ErrNilTask = errs.New("nil task | 任务为空")
 
+// ErrTaskAborted is delivered when a task terminates its goroutine through
+// runtime.Goexit instead of returning. The pool settles the task with this
+// error and replaces the worker. | ErrTaskAborted 在任务通过 runtime.Goexit 终止
+// 协程而非正常返回时交付。池以该错误结算任务并替换 worker。
+var ErrTaskAborted = errs.New("task aborted | 任务被中止")
+
 // PanicInfo describes a recovered panic to a panic handler. | PanicInfo 向 panic 处理器
 // 描述一次被恢复的 panic。
 type PanicInfo struct {
