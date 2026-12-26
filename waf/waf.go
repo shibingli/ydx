@@ -3,7 +3,6 @@ package waf
 import (
 	"context"
 	"errors"
-	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -79,19 +78,6 @@ func New(o Options) (*WAF, error) {
 		w.startWatcher()
 	}
 	return w, nil
-}
-
-// HTTPMiddleware returns the native net/http entry point. A nil next behaves as http.NotFound.
-// | HTTPMiddleware 返回原生 net/http 入口；next 为 nil 时按 http.NotFound 处理。
-func (w *WAF) HTTPMiddleware(next http.Handler) http.Handler {
-	if next == nil {
-		next = http.NotFoundHandler()
-	}
-	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		w.serve(rw, r, func(writer http.ResponseWriter) {
-			next.ServeHTTP(writer, r)
-		})
-	})
 }
 
 // initialBundle resolves the first bundle, trying the source, the last-known-good cache and

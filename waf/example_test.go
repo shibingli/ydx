@@ -26,7 +26,7 @@ func ExampleNew() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	_ = http.ListenAndServe(":8080", engine.HTTPMiddleware(mux))
+	_ = http.ListenAndServe(":8080", wafrouter.HTTPMiddleware(engine, mux))
 }
 
 // Example_wafRouterMiddleware shows the YD router entry point.
@@ -109,9 +109,9 @@ func ExampleWASMPluginConfig() {
 	_ = config
 }
 
-// ExampleWAF_HTTPMiddleware shows request filtering around any handler.
-// | ExampleWAF_HTTPMiddleware 展示围绕任意处理器的请求过滤。
-func ExampleWAF_HTTPMiddleware() {
+// Example_wafRouterHTTPMiddleware shows request filtering around any handler.
+// Example_wafRouterHTTPMiddleware 展示围绕任意处理器的请求过滤。
+func Example_wafRouterHTTPMiddleware() {
 	engine, err := waf.New(waf.Options{
 		Directives: []string{
 			`SecRule REQUEST_METHOD "@rx ^(TRACE|TRACK)$" "id:9040,phase:1,deny,status:405"`,
@@ -122,7 +122,7 @@ func ExampleWAF_HTTPMiddleware() {
 	}
 	defer func() { _ = engine.Close() }()
 
-	handler := engine.HTTPMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := wafrouter.HTTPMiddleware(engine, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	_ = handler

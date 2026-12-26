@@ -52,5 +52,12 @@ func HTTPMiddleware(engine *waf.WAF, next http.Handler) http.Handler {
 			http.Error(rw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		})
 	}
-	return engine.HTTPMiddleware(next)
+	if next == nil {
+		next = http.NotFoundHandler()
+	}
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		engine.Guard(rw, r, func(writer http.ResponseWriter) {
+			next.ServeHTTP(writer, r)
+		})
+	})
 }

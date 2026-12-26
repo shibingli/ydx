@@ -115,7 +115,7 @@
 //
 // # Native net/http | 原生 net/http
 //
-//	handler := engine.HTTPMiddleware(mux)
+//	handler := wafrouter.HTTPMiddleware(engine, mux)
 //	_ = http.ListenAndServe(":8080", handler)
 //
 // # Hot reload and distribution | 热更新与分发
