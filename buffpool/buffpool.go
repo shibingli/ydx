@@ -48,7 +48,8 @@ var pools [len(tierSizes)]sync.Pool
 // The smallest size class that fits n is used; n <= 0 selects the smallest class
 // and n > MaxSize allocates an exactly sized buffer outside the pool. | 选用能容纳 n
 // 的最小分级；n <= 0 选择最小分级，n > MaxSize 则在池外分配恰好大小的缓冲。
-// The contents are not guaranteed to be zero. | 内容不保证为零值。
+// The contents are not guaranteed to be zero, and Get panics like make when the
+// buffer cannot be allocated. | 内容不保证为零值；缓冲无法分配时 Get 与 make 一样 panic。
 func Get(n int) []byte {
 	if i := classForSize(n); i >= 0 {
 		if v := pools[i].Get(); v != nil {
@@ -61,10 +62,15 @@ func Get(n int) []byte {
 
 // Put returns a buffer to the pool. | Put 把缓冲归还到池中。
 //
-// The buffer is pooled only when its capacity is exactly one of the size classes;
-// oversized or oddly sized buffers are dropped. The caller must not use p after
-// Put. | 仅当容量恰好等于某一分级时才会归还；超大或非分级容量的缓冲一律丢弃。
-// 调用方在 Put 之后不得继续使用 p。
+// The buffer is pooled only when its capacity is exactly one of the size classes
+// and does not exceed MaxSize; oversized or oddly sized buffers are dropped. A
+// class-sized window inside a larger allocation is accepted and keeps the whole
+// allocation alive while pooled, so prefer buffers that own their backing array
+// end to end. The caller must not use p after Put and must not Put the same
+// buffer twice. | 仅当容量恰好等于某一分级且不超过 MaxSize 时才归还；超大或非分级容量
+// 的缓冲一律丢弃。大分配区中容量等于分级的窗口会被接纳，并在入池期间让整个分配区保持
+// 存活，因此应优先传入完整拥有底层数组的缓冲。调用方在 Put 之后不得继续使用 p，也不得
+// 对同一缓冲重复 Put。
 func Put(p []byte) {
 	i := classForCapacity(cap(p))
 	if i < 0 {
