@@ -6,6 +6,7 @@ import (
 
 	"github.com/shibingli/ydx/router"
 	"github.com/shibingli/ydx/waf"
+	wafrouter "github.com/shibingli/ydx/waf/router"
 )
 
 // ExampleNew shows the native net/http entry point. | ExampleNew 展示原生 net/http 入口。
@@ -28,8 +29,9 @@ func ExampleNew() {
 	_ = http.ListenAndServe(":8080", engine.HTTPMiddleware(mux))
 }
 
-// ExampleWAF_Middleware shows the YD router entry point. | ExampleWAF_Middleware 展示 YD 路由入口。
-func ExampleWAF_Middleware() {
+// Example_wafRouterMiddleware shows the YD router entry point.
+// Example_wafRouterMiddleware 展示 YD 路由入口。
+func Example_wafRouterMiddleware() {
 	engine, err := waf.New(waf.Options{
 		Directives: []string{
 			`SecRule REQUEST_URI "@contains /admin" "id:9010,phase:1,deny,status:403"`,
@@ -41,7 +43,7 @@ func ExampleWAF_Middleware() {
 	defer func() { _ = engine.Close() }()
 
 	r := router.New()
-	r.Use(engine.Middleware())
+	r.Use(wafrouter.Middleware(engine))
 	r.GET("/admin", func(c *router.Ctx) {
 		c.String(http.StatusOK, "admin")
 	})

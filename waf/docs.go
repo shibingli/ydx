@@ -96,6 +96,13 @@
 //
 // # YD router | YD 路由
 //
+// Router integration lives in the independent subpackage
+// github.com/shibingli/ydx/waf/router so the core waf package does not depend on
+// a router. | 路由集成位于独立子包 github.com/shibingli/ydx/waf/router，使 waf
+// 核心包不依赖路由层。
+//
+//	import wafrouter "github.com/shibingli/ydx/waf/router"
+//
 //	engine, err := waf.New(waf.Options{
 //		RuleFiles: []string{"rules/*.conf"},
 //		Directives: []string{`SecRuleEngine On`},
@@ -104,7 +111,7 @@
 //		return err
 //	}
 //	defer engine.Close()
-//	r.Use(engine.Middleware())
+//	r.Use(wafrouter.Middleware(engine))
 //
 // # Native net/http | 原生 net/http
 //

@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/shibingli/ydx/log"
-	"github.com/shibingli/ydx/router"
 )
 
 // newTestWAF builds an instance or fails the test. | newTestWAF 构建实例，失败则终止测试。
@@ -201,30 +200,6 @@ func TestRequestBodyReplayedToHandler(t *testing.T) {
 	handler.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d", recorder.Code)
-	}
-}
-
-func TestRouterIntegration(t *testing.T) {
-	instance := newTestWAF(t, []string{
-		`SecRule REQUEST_URI "@contains /forbidden" "id:9070,phase:1,deny,status:403"`,
-	}, nil)
-	engine := router.New()
-	engine.Use(instance.Middleware())
-	engine.GET("/forbidden", func(c *router.Ctx) {
-		c.String(http.StatusOK, "unreachable")
-	})
-	engine.GET("/allowed", func(c *router.Ctx) {
-		c.String(http.StatusOK, "allowed")
-	})
-	blocked := httptest.NewRecorder()
-	engine.ServeHTTP(blocked, httptest.NewRequest(http.MethodGet, "/forbidden", nil))
-	if blocked.Code != http.StatusForbidden {
-		t.Fatalf("blocked status = %d", blocked.Code)
-	}
-	allowed := httptest.NewRecorder()
-	engine.ServeHTTP(allowed, httptest.NewRequest(http.MethodGet, "/allowed", nil))
-	if allowed.Code != http.StatusOK || allowed.Body.String() != "allowed" {
-		t.Fatalf("allowed = %d %q", allowed.Code, allowed.Body.String())
 	}
 }
 

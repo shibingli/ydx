@@ -10,7 +10,6 @@ import (
 
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/log"
-	"github.com/shibingli/ydx/router"
 )
 
 // WAF is a rule-driven web application firewall with atomic hot reload. One instance is safe for
@@ -80,21 +79,6 @@ func New(o Options) (*WAF, error) {
 		w.startWatcher()
 	}
 	return w, nil
-}
-
-// Middleware returns the YD router entry point. Register it before middleware whose output must
-// also be inspected. | Middleware 返回 YD 路由入口。请把需要检测其输出的中间件注册在它之后。
-func (w *WAF) Middleware() router.Middleware {
-	return func(c *router.Ctx) {
-		if !w.serve(c.Writer, c.Request, func(writer http.ResponseWriter) {
-			original := c.Writer
-			c.Writer = writer
-			defer func() { c.Writer = original }()
-			c.Next()
-		}) {
-			c.Abort()
-		}
-	}
 }
 
 // HTTPMiddleware returns the native net/http entry point. A nil next behaves as http.NotFound.

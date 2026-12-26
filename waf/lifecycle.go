@@ -9,6 +9,15 @@ import (
 	"github.com/shibingli/ydx/log"
 )
 
+// Guard runs the complete WAF lifecycle for one request and reports whether
+// run was invoked. It is the stable adapter seam for router and framework
+// integration packages; false means the WAF already answered the request.
+// Guard 为一个请求运行完整 WAF 生命周期，并报告 run 是否被调用。它是路由与框架集成
+// 子包的稳定适配接缝；false 表示 WAF 已应答请求。
+func (w *WAF) Guard(rw http.ResponseWriter, r *http.Request, run func(http.ResponseWriter)) bool {
+	return w.serve(rw, r, run)
+}
+
 // serve runs the complete WAF lifecycle for one request. It reports whether the caller's handler
 // was invoked; false means the WAF answered the request. | serve 为一个请求运行完整 WAF 生命周期。
 // 它报告调用方处理器是否被调用；false 表示 WAF 已应答请求。
