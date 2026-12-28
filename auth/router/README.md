@@ -84,6 +84,12 @@ handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{R
 | `auth/router/token/jwt` | `auth/token/jwt` | JWT 校验中间件与 `FromContext` / `FromRequest` |
 | `auth/router/protocol/cas` | `auth/protocol/cas` | CAS 端点注册与 TGC 会话中间件 |
 | `auth/router/protocol/wsfed` | `auth/protocol/wsfed` | WS-Federation RP/STS 端点注册 |
+| `auth/router/protocol/oauth2` | `auth/protocol/oauth2` | OAuth 2.1 全部端点注册 |
+| `auth/router/protocol/oidc` | `auth/protocol/oidc` | OIDC 发现、JWKS、UserInfo、登出、注册端点 |
+| `auth/router/protocol/saml` | `auth/protocol/saml` | SAML IdP/SP 端点注册 |
+| `auth/router/protocol/federation` | `auth/protocol/federation` | 联邦登录代理路由 |
+| `auth/router/directory/scim` | `auth/directory/scim` | SCIM 2.0 端点注册 |
+| `auth/router/keymgmt/kms` | `auth/keymgmt/kms` | KMS REST 路由与 OPTIONS 预检 |
 
 后续协议适配沿用同一规则：`auth/protocol/oauth2` → `auth/router/protocol/oauth2`，
 `auth/protocol/saml` → `auth/router/protocol/saml`，其余以此类推。
@@ -113,12 +119,12 @@ handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{R
 |---|---|---|
 | 1 | 核心会话、访问控制、主体/会话上下文、承载令牌；`auth/authz/rbac` 与 `auth/token/jwt` 适配 | 已完成 |
 | 2 | CAS、WS-Federation 的 YD 路由适配 | 已完成（net/http 处理器仍在核心包） |
-| 3 | OAuth2、OIDC 的 HTTP 端点（授权、令牌、自省、撤销、元数据、UserInfo、注册、登出） | 待迁移 |
-| 4 | SAML 2.0 的 SSO/SLO/元数据/绑定、SCIM、KMS、联邦登录、实名/短信与 JOSE 抓取 | 待迁移 |
+| 3 | OAuth2、OIDC 的 YD 路由适配 | 已完成（net/http 处理器仍在核心包） |
+| 4 | SAML、SCIM、KMS、联邦登录的 YD 路由适配 | 已完成（net/http 处理器仍在核心包） |
+| 5 | 各协议 net/http 服务器与实名/短信、JOSE 抓取的传输分离 | 待迁移 |
 
-阶段 2–4 迁移时把各协议包中的处理器、`Register` 注册器与 HTTP 中间件移入本模块对应子包，
-协议包只保留票据、令牌、断言、签名与存储逻辑；迁移完成前，这些包仍暂时包含自身的 HTTP
-处理器。
+阶段 2–4 已把各协议包的 `Register` 注册器、路由中间件与路由处理器包装移入本模块；
+阶段 5 将继续把 net/http 服务器本身迁出，协议包只保留票据、令牌、断言、签名与存储逻辑。
 
 ## 发布顺序
 
