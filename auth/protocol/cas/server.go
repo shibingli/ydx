@@ -11,7 +11,6 @@ import (
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/log"
-	"github.com/shibingli/ydx/router"
 )
 
 // CookieConfig configures the TGC cookie that carries the Ticket Granting Ticket identifier. |
@@ -348,29 +347,6 @@ func (s *Server) EndpointURL(prefix, path string) string {
 		return relative
 	}
 	return base + relative
-}
-
-// Register mounts every protocol endpoint on r under prefix. | Register 在 prefix 下把全部协议端点挂载到 r。
-//
-// The prefix may be empty, "cas" or "/cas"; it is normalized to "" or "/cas". | prefix 可以为空、
-// "cas" 或 "/cas"，会被规范化为 "" 或 "/cas"。
-func (s *Server) Register(r *router.Router, prefix string) {
-	if r == nil {
-		return
-	}
-	p := normalizePrefix(prefix)
-	r.HandleRaw(http.MethodGet, p+"/login", s.Login)
-	r.HandleRaw(http.MethodPost, p+"/login", s.Login)
-	r.HandleRaw(http.MethodGet, p+"/logout", s.Logout)
-	r.HandleRaw(http.MethodPost, p+"/logout", s.Logout)
-	r.HandleRaw(http.MethodGet, p+"/serviceValidate", s.ServiceValidate)
-	r.HandleRaw(http.MethodGet, p+"/p3/serviceValidate", s.P3ServiceValidate)
-	r.HandleRaw(http.MethodGet, p+"/proxyValidate", s.ProxyValidate)
-	r.HandleRaw(http.MethodGet, p+"/p3/proxyValidate", s.P3ProxyValidate)
-	r.HandleRaw(http.MethodGet, p+"/proxy", s.Proxy)
-	r.HandleRaw(http.MethodGet, p+"/validate", s.Validate)
-	r.HandleRaw(http.MethodGet, p+"/samlValidate", s.SAMLValidate)
-	r.HandleRaw(http.MethodPost, p+"/samlValidate", s.SAMLValidate)
 }
 
 // HTTPHandler returns a net/http multiplexer with every protocol endpoint mounted under prefix. |

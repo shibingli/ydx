@@ -11,7 +11,6 @@ import (
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/auth/protocol/saml"
 	"github.com/shibingli/ydx/errs"
-	"github.com/shibingli/ydx/router"
 	"github.com/shibingli/ydx/xml"
 )
 
@@ -777,22 +776,6 @@ func faultString(code string) string {
 	default:
 		return "The token service failed. | 令牌服务失败。"
 	}
-}
-
-// Register mounts sign-in, sign-out and metadata on a YD router. | Register 在 YD 路由上挂载登录、
-// 登出与元数据端点。
-func (sts *SecurityTokenService) Register(r *router.Router, prefix string) {
-	if r == nil {
-		return
-	}
-	signIn := joinPath(prefix, sts.config.SignInPath)
-	signOut := joinPath(prefix, sts.config.SignOutPath)
-	metadata := joinPath(prefix, sts.config.MetadataPath)
-	r.HandleRaw(http.MethodGet, signIn, sts.HandleSignIn)
-	r.HandleRaw(http.MethodPost, signIn, sts.HandleSignIn)
-	r.HandleRaw(http.MethodGet, signOut, sts.HandleSignOut)
-	r.HandleRaw(http.MethodPost, signOut, sts.HandleSignOut)
-	r.HandleRaw(http.MethodGet, metadata, sts.MetadataHandler)
 }
 
 // HTTPHandler returns a net/http handler for the STS endpoints. | HTTPHandler 返回 STS 端点的

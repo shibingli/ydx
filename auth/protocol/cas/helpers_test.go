@@ -91,7 +91,19 @@ func newTestServer(t *testing.T, options ...func(*ServerConfig)) (*Server, *Memo
 func newTestRouter(t *testing.T, server *Server) *router.Router {
 	t.Helper()
 	r := router.New()
-	server.Register(r, "/cas")
+	const p = "/cas"
+	r.HandleRaw(http.MethodGet, p+"/login", server.Login)
+	r.HandleRaw(http.MethodPost, p+"/login", server.Login)
+	r.HandleRaw(http.MethodGet, p+"/logout", server.Logout)
+	r.HandleRaw(http.MethodPost, p+"/logout", server.Logout)
+	r.HandleRaw(http.MethodGet, p+"/serviceValidate", server.ServiceValidate)
+	r.HandleRaw(http.MethodGet, p+"/p3/serviceValidate", server.P3ServiceValidate)
+	r.HandleRaw(http.MethodGet, p+"/proxyValidate", server.ProxyValidate)
+	r.HandleRaw(http.MethodGet, p+"/p3/proxyValidate", server.P3ProxyValidate)
+	r.HandleRaw(http.MethodGet, p+"/proxy", server.Proxy)
+	r.HandleRaw(http.MethodGet, p+"/validate", server.Validate)
+	r.HandleRaw(http.MethodGet, p+"/samlValidate", server.SAMLValidate)
+	r.HandleRaw(http.MethodPost, p+"/samlValidate", server.SAMLValidate)
 	return r
 }
 

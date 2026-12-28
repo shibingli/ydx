@@ -9,8 +9,10 @@ require (
 )
 
 require (
+	github.com/emmansun/gmsm v0.45.2 // indirect
 	github.com/shibingli/ydx/afs v0.1.10 // indirect
 	github.com/shibingli/ydx/base64 v0.3.0 // indirect
+	github.com/shibingli/ydx/guomi v0.1.7 // indirect
 	github.com/shibingli/ydx/json v0.3.1 // indirect
 	github.com/shibingli/ydx/log v0.1.17 // indirect
 	github.com/shibingli/ydx/protocol v0.1.8 // indirect

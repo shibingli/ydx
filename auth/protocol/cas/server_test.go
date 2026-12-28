@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/shibingli/ydx/auth"
-	"github.com/shibingli/ydx/router"
 )
 
 // rejectingCSRF fails every verification. | rejectingCSRF 拒绝所有校验。
@@ -396,58 +395,6 @@ func TestLogoutIgnoresUnregisteredRedirect(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), "Signed out") {
 		t.Fatalf("body = %q, want the sign-out page", recorder.Body.String())
-	}
-}
-
-func TestRouterMiddleware(t *testing.T) {
-	server, _, _ := newTestServer(t)
-	tgt, _ := issueTestTickets(t, server, testAppService)
-	middleware := server.Middleware(MiddlewareOptions{RequireTGT: true, LoginPath: "/cas/login"})
-
-	protected := router.New()
-	protected.Use(middleware)
-	protected.GET("/private", func(c *router.Ctx) {
-		principal, ok := auth.PrincipalFromContext(c.Request.Context())
-		if !ok {
-			_, _ = c.Writer.Write([]byte("anonymous"))
-			return
-		}
-		_, _ = c.Writer.Write([]byte(principal.Username))
-	})
-	recorder := serve(t, protected, http.MethodGet, "/private", nil)
-	if recorder.Code != http.StatusFound {
-		t.Fatalf("unauthenticated status = %d, want 302", recorder.Code)
-	}
-	location := recorder.Header().Get("Location")
-	if !strings.HasPrefix(location, "/cas/login?") || !strings.Contains(location, url.QueryEscape("http://example.com/private")) {
-		t.Fatalf("redirect Location = %q", location)
-	}
-	cookie := &http.Cookie{Name: CookieNameTGC, Value: tgt.ID}
-	recorder = serve(t, protected, http.MethodGet, "/private", nil, cookie)
-	if recorder.Code != http.StatusOK || recorder.Body.String() != "alice" {
-		t.Fatalf("authenticated response = %d %q, want alice", recorder.Code, recorder.Body.String())
-	}
-
-	optional := router.New()
-	optional.Use(server.Middleware(MiddlewareOptions{}))
-	optional.GET("/public", func(c *router.Ctx) {
-		if _, ok := auth.PrincipalFromContext(c.Request.Context()); ok {
-			_, _ = c.Writer.Write([]byte("principal"))
-			return
-		}
-		_, _ = c.Writer.Write([]byte("anonymous"))
-	})
-	recorder = serve(t, optional, http.MethodGet, "/public", nil)
-	if recorder.Code != http.StatusOK || recorder.Body.String() != "anonymous" {
-		t.Fatalf("optional middleware response = %d %q", recorder.Code, recorder.Body.String())
-	}
-
-	api := router.New()
-	api.Use(server.Middleware(MiddlewareOptions{RequireTGT: true}))
-	api.GET("/api", func(c *router.Ctx) {})
-	recorder = serve(t, api, http.MethodGet, "/api", nil)
-	if recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("API middleware status = %d, want 401", recorder.Code)
 	}
 }
 

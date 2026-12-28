@@ -19,7 +19,7 @@
 //		AllowedRealms: []string{"https://app.example.com/"},
 //	})
 //	r := router.New()
-//	sts.Register(r, "/adfs")
+//	wsfedrouter.RegisterSTS(r, sts, "/adfs")
 //
 // # Native net/http usage | 原生 net/http 用法
 //
@@ -27,8 +27,9 @@
 //	mux.Handle("/adfs/", sts.HTTPHandler("/adfs"))
 //	http.ListenAndServe(":8080", mux)
 //
-// Relying parties follow the same shape with RelyingParty.Register and RelyingParty.HTTPHandler. |
-// 依赖方使用相同形式，通过 RelyingParty.Register 与 RelyingParty.HTTPHandler 挂载。
+// Relying parties follow the same shape with wsfedrouter.RegisterRP and
+// RelyingParty.HTTPHandler. | 依赖方使用相同形式，通过 wsfedrouter.RegisterRP 与
+// RelyingParty.HTTPHandler 挂载。
 package wsfed
 
 import (

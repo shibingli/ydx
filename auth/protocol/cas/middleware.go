@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/shibingli/ydx/auth"
-	"github.com/shibingli/ydx/router"
 )
 
 // MiddlewareOptions configures the CAS session middleware. | MiddlewareOptions 配置 CAS 会话中间件。
@@ -18,33 +17,6 @@ type MiddlewareOptions struct {
 	// RequireTGT rejects requests without a valid TGT instead of passing them through. | RequireTGT
 	// 在没有有效 TGT 时拒绝请求，而不是放行。
 	RequireTGT bool
-}
-
-// Middleware returns a ydx/router middleware that reads the TGC cookie and exposes the principal
-// through the request context. | Middleware 返回读取 TGC Cookie 并经请求上下文暴露主体的 ydx/router
-// 中间件。
-//
-// The principal is injected into the request context, so handlers can also use
-// auth.PrincipalFromContext. The TGT itself is never handed to downstream handlers. | 主体被注入请求
-// 上下文，处理器可使用 auth.PrincipalFromContext(r.Context())。TGT 本身绝不会交给下游处理器。
-func (s *Server) Middleware(options MiddlewareOptions) router.Middleware {
-	return func(c *router.Ctx) {
-		if c == nil || c.Request == nil {
-			return
-		}
-		tgt, ok := s.ticketFromRequest(c.Request)
-		if ok {
-			principal := tgt.Principal.Clone()
-			c.Request = c.Request.WithContext(auth.ContextWithPrincipal(c.Request.Context(), principal))
-			c.Next()
-			return
-		}
-		if !options.RequireTGT {
-			c.Next()
-			return
-		}
-		s.rejectUnauthenticated(c.Writer, c.Request, options)
-	}
 }
 
 // HTTPMiddleware returns the net/http equivalent of Middleware. | HTTPMiddleware 返回 Middleware 的

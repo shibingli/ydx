@@ -12,7 +12,6 @@ import (
 	"github.com/shibingli/ydx/auth/protocol/saml"
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/json"
-	"github.com/shibingli/ydx/router"
 )
 
 // Defaults used by relying parties and token services. | 依赖方与令牌服务使用的默认值。
@@ -664,16 +663,6 @@ func (rp *RelyingParty) ReplyHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
-}
-
-// Register mounts the reply endpoint on a YD router. | Register 在 YD 路由上挂载回复端点。
-func (rp *RelyingParty) Register(r *router.Router, prefix string) {
-	if r == nil {
-		return
-	}
-	path := joinPath(prefix, rp.config.ReplyPath)
-	r.HandleRaw(http.MethodGet, path, rp.ReplyHandler)
-	r.HandleRaw(http.MethodPost, path, rp.ReplyHandler)
 }
 
 // HTTPHandler returns a net/http handler for the reply endpoint. | HTTPHandler 返回回复端点的

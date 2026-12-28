@@ -446,7 +446,8 @@ func TestRPRouterMount(t *testing.T) {
 	wresult := marshalCollection(t, collection)
 	rp := newTestRP(t, nil)
 	r := router.New()
-	rp.Register(r, "/rp")
+	r.HandleRaw(http.MethodGet, "/rp/wsfed/reply", rp.ReplyHandler)
+	r.HandleRaw(http.MethodPost, "/rp/wsfed/reply", rp.ReplyHandler)
 	recorder := httptest.NewRecorder()
 	r.ServeHTTP(recorder, postWResult(t, "/rp/wsfed/reply", wresult, "ctx"))
 	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"subject":"user-1"`) {

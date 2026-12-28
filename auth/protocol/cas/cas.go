@@ -4,11 +4,11 @@
 //
 // The server side issues Ticket Granting Tickets (TGT), Service Tickets (ST), Proxy Granting
 // Tickets (PGT) and Proxy Tickets (PT), and serves the login, logout, validate, serviceValidate,
-// proxyValidate, proxy and samlValidate endpoints. Every handler has the router.HandlerFuncRaw
-// signature, so it mounts directly on ydx/router: | 服务端签发票据授予票据（TGT）、服务票据（ST）、
-// 代理授予票据（PGT）与代理票据（PT），并提供 login、logout、validate、serviceValidate、
-// proxyValidate、proxy 与 samlValidate 端点。每个处理器都具有 router.HandlerFuncRaw 签名，因此
-// 可直接挂载到 ydx/router：
+// proxyValidate, proxy and samlValidate endpoints. Every handler is an http.HandlerFunc, so it
+// mounts on net/http directly or on ydx/router through the auth/router/protocol/cas adapter. |
+// 服务端签发票据授予票据（TGT）、服务票据（ST）、代理授予票据（PGT）与代理票据（PT），并提供
+// login、logout、validate、serviceValidate、proxyValidate、proxy 与 samlValidate 端点。每个处理器
+// 都是 http.HandlerFunc，因此可直接用于 net/http，或经 auth/router/protocol/cas 适配到 ydx/router：
 //
 //	srv, err := cas.NewServer(cas.ServerConfig{
 //		Issuer:          "https://cas.example.com",
@@ -16,7 +16,7 @@
 //		ServiceRegistry: cas.NewStaticServiceRegistry("https://app.example.com/*"),
 //	})
 //	if err != nil { ... }
-//	srv.Register(r, "/cas")
+//	casrouter.Register(r, srv, "/cas")
 //
 // The same methods are valid net/http handlers, and HTTPHandler returns a complete multiplexer. |
 // 同样的方法也是合法的 net/http 处理器，HTTPHandler 返回完整的多路复用器。

@@ -1,3 +1,5 @@
+github.com/emmansun/gmsm v0.45.2 h1:GUqMkdHDrEvxqcRtIfhkyqMzgwtiQsnCVYtioOdYlQc=
+github.com/emmansun/gmsm v0.45.2/go.mod h1:RfnfrzyB9XbDi73nF1NHbJeqJj+a6pg/pXr5lrZKMok=
 github.com/golang-jwt/jwt/v5 v5.3.1 h1:kYf81DTWFe7t+1VvL7eS+jKFVWaUnK9cB1qbwn63YCY=
 github.com/golang-jwt/jwt/v5 v5.3.1/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/shibingli/ydx/afs v0.1.10 h1:42lxRfXfaOBOm6F9YXKU7XD7CDfR7qylaFpAlcIZDGk=
@@ -8,6 +10,8 @@ github.com/shibingli/ydx/base64 v0.3.0 h1:LSSxBMTnNbIFIAohKo+VcTwYWQyEqSJUdwAhjM
 github.com/shibingli/ydx/base64 v0.3.0/go.mod h1:Rg47G8shCfBMKAlSRaxM6xib6hDwQn0gujeGYtYDTxY=
 github.com/shibingli/ydx/errs v0.1.7 h1:6pN6UsTnKSWVp/ga/1dt+nl5aojrR6tC4+EnnHda3/M=
 github.com/shibingli/ydx/errs v0.1.7/go.mod h1:GmML1RMFTs9DMNAkFt/PW7KUVkPKT9uiIBQgbuZpX2g=
+github.com/shibingli/ydx/guomi v0.1.7 h1:oMJECMWt7SxS11HWCixVrUe4Vu0dyGxQfxq69PxGhhg=
+github.com/shibingli/ydx/guomi v0.1.7/go.mod h1:oJlu5GAY6LtNQXJ/fXDtyswCAD300L7O7t/wcAXrJGw=
 github.com/shibingli/ydx/json v0.3.1 h1:xV9PzpvliK1MNcCVkspbN+VLmExzutiC9ZHIbbjSozY=
 github.com/shibingli/ydx/json v0.3.1/go.mod h1:v1Js6cJeFqDxcnakT9cV5ibd88q7VVudqs+17WZcZ54=
 github.com/shibingli/ydx/log v0.1.17 h1:CJ8OSP7TP7sH3johmFURZmrptBUUW+C41LAgyQbmUP4=

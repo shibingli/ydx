@@ -82,6 +82,8 @@ handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{R
 | `auth/router` | `auth` | 会话中间件、访问控制、主体/会话上下文、承载令牌 |
 | `auth/router/authz/rbac` | `auth/authz/rbac` | 策略引擎的 YD 路由与 net/http 中间件 |
 | `auth/router/token/jwt` | `auth/token/jwt` | JWT 校验中间件与 `FromContext` / `FromRequest` |
+| `auth/router/protocol/cas` | `auth/protocol/cas` | CAS 端点注册与 TGC 会话中间件 |
+| `auth/router/protocol/wsfed` | `auth/protocol/wsfed` | WS-Federation RP/STS 端点注册 |
 
 后续协议适配沿用同一规则：`auth/protocol/oauth2` → `auth/router/protocol/oauth2`，
 `auth/protocol/saml` → `auth/router/protocol/saml`，其余以此类推。
@@ -110,7 +112,7 @@ handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{R
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 1 | 核心会话、访问控制、主体/会话上下文、承载令牌；`auth/authz/rbac` 与 `auth/token/jwt` 适配 | 已完成 |
-| 2 | CAS、WS-Federation 的中间件与 HTTP 服务器 | 待迁移 |
+| 2 | CAS、WS-Federation 的 YD 路由适配 | 已完成（net/http 处理器仍在核心包） |
 | 3 | OAuth2、OIDC 的 HTTP 端点（授权、令牌、自省、撤销、元数据、UserInfo、注册、登出） | 待迁移 |
 | 4 | SAML 2.0 的 SSO/SLO/元数据/绑定、SCIM、KMS、联邦登录、实名/短信与 JOSE 抓取 | 待迁移 |
 

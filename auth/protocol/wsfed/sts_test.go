@@ -460,7 +460,11 @@ func TestMetadataDocument(t *testing.T) {
 func TestSTSRouterMount(t *testing.T) {
 	sts := newTestSTS(t, &stubAuthenticator{principal: testPrincipal()}, nil)
 	r := router.New()
-	sts.Register(r, "/idp")
+	r.HandleRaw(http.MethodGet, "/idp/wsfed/signin", sts.HandleSignIn)
+	r.HandleRaw(http.MethodPost, "/idp/wsfed/signin", sts.HandleSignIn)
+	r.HandleRaw(http.MethodGet, "/idp/wsfed/signout", sts.HandleSignOut)
+	r.HandleRaw(http.MethodPost, "/idp/wsfed/signout", sts.HandleSignOut)
+	r.HandleRaw(http.MethodGet, "/idp/wsfed/metadata", sts.MetadataHandler)
 	for _, path := range []string{"/idp/wsfed/metadata", signInTargetForPrefix("/idp")} {
 		recorder := httptest.NewRecorder()
 		r.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
