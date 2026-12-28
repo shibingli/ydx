@@ -54,6 +54,7 @@
 | `github.com/shibingli/ydx/openapi` | `openapi` | OpenAPI 3.0/3.1 文档构建、注解解析与自包含查看器（标准 `net/http`，不依赖路由） |
 | `github.com/shibingli/ydx/openapi/ydrouter` | `ydrouter` | `ydx/router` 适配：路由树转 OpenAPI 文档与路由处理器 |
 | `github.com/shibingli/ydx/auth` | `auth` | 认证与权限工具集总模块（身份、会话、密码、OAuth2/OIDC/SAML 2.0/Kerberos/LDAP/AD/SCIM/WebAuthn/OTP/RBAC/CAS/WS-Fed/联邦登录/RADIUS/KMS/KMIP/XML 安全/TPM EK activation/国密与中国实名校验，含 `auth/token/jwt`） |
+| `github.com/shibingli/ydx/auth/router` | `router` | auth 的 YD 路由与原生 `net/http` 适配模块（会话、访问控制、主体/会话上下文、承载令牌）；auth 核心保持传输无关，其它路由可自行绑定同一组接缝 |
 | `github.com/shibingli/ydx/authstore` | `authstore` | auth 多实例共享存储：`authstore/redis` 及 `authstore/{oauth2,oidc,saml,cas,scim,rbac,kms,kmip,wsfed,otp,webauthn}` 的 Redis 实现（独立模块，不反压 auth 核心依赖） |
 | `github.com/shibingli/ydx/captcha` | `captcha` | 多类型验证码、风险控制、防录屏/截屏、行为审计、短信/邮件插件与浏览器/Node SDK；内置 8 语言 i18n、明暗主题、内存与 Redis 多机状态 |
 | `github.com/shibingli/ydx/workflow` | `workflow` | BPMN 2.0 可执行子集、中国式审批（或签/会签/票签/加签/转办/委派/退回/撤回）、多版本、自动审批、通知 outbox、AI 决策（OpenAI / Anthropic）与 [GORM 存储](workflow/gormstore) |
@@ -75,8 +76,10 @@
 > `auth/directory/`（`ldap`、`scim`、`ntlm`）、`auth/mfa/`（`otp`、`webauthn`）、`auth/authz/rbac`、
 > `auth/keymgmt/`（`kms`、`kmip`）、`auth/crypto/xmlsig` 与 `auth/identity/cn`。原根目录 `jwt`
 > 模块的实现已迁入 `auth/token/jwt`；新代码请使用 `github.com/shibingli/ydx/auth/token/jwt`。
-> 新包必须放入上述领域目录之一，不得新增平铺子包。多实例共享存储位于独立模块
-> `github.com/shibingli/ydx/authstore`，依赖方向为 authstore → auth。
+> 新包必须放入上述领域目录之一，不得新增平铺子包。HTTP 适配位于独立模块
+> `github.com/shibingli/ydx/auth/router`：核心 auth 包不 import `ydx/router` 或 `net/http`，
+> 路由与 HTTP 中间件、处理器、Cookie 转换集中在适配模块，其它路由框架可绑定核心接缝自行集成。
+> 多实例共享存储位于独立模块 `github.com/shibingli/ydx/authstore`，依赖方向为 authstore → auth。
 
 > WAF 使用自研 SecLang 引擎，不依赖 Coraza；仅引入 libinjection-go 与 wazero（纯 Go、无 cgo）。
 > 它**不并入** `middleware` 聚合门面；需要 WAF 的服务直接依赖 `ydx/waf`，不需要的服务不付出
@@ -200,7 +203,7 @@ _ = http.ListenAndServe(":8080", handler)
 handler := cors.Middleware(cors.CORSOptions{})(mux)
 ```
 
-`auth/token/jwt` 使用 `HTTPMiddleware` / `FromRequest`，`sse` 使用 `HTTPHandler`，`websocket` 使用 `HtmxHTTPHandler`。
+`auth/router/token/jwt` 使用 `HTTPMiddleware` / `FromRequest`，`sse` 使用 `HTTPHandler`，`websocket` 使用 `HtmxHTTPHandler`。
 
 `openapi` 的前端资源与 Go 代码完全隔离：页面模板在 `openapi/pages/page/index.html`，样式表、
 图标 sprite 与查看器脚本在 `openapi/pages/assets/`，全部经 `go:embed` 随模块发布

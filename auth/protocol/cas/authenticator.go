@@ -91,7 +91,7 @@ func (a *ServiceAuthenticator) Authenticate(ctx context.Context, req *LoginReque
 		Login:    req.Username,
 		Password: req.Password,
 		ClientID: a.clientID,
-		Request:  req.Request,
+		Client:   clientInfo(req.Request),
 	})
 	if err != nil {
 		return nil, err
@@ -154,4 +154,12 @@ func (p *ServicePrincipalProvider) Principal(ctx context.Context, userID string)
 		principal.Attributes = cloneStrings(user.Metadata)
 	}
 	return principal, nil
+}
+
+// clientInfo projects the transport metadata of r. | clientInfo 投影 r 的传输元数据。
+func clientInfo(r *http.Request) *auth.ClientInfo {
+	if r == nil {
+		return nil
+	}
+	return &auth.ClientInfo{IP: r.RemoteAddr, UserAgent: r.UserAgent(), DeviceID: r.Header.Get("X-Device-ID")}
 }

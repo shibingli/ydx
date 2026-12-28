@@ -311,7 +311,7 @@ func (s *Server) serveLifecycle(w http.ResponseWriter, r *http.Request, id, acti
 // 已认证触发者的操作上下文。
 func (s *Server) requestContext(r *http.Request) context.Context {
 	ctx := r.Context()
-	if principal, ok := kmsauth.PrincipalFromRequest(r); ok {
+	if principal, ok := kmsauth.PrincipalFromContext(r.Context()); ok {
 		actor := principal.Subject
 		if actor == "" {
 			actor = principal.ClientID

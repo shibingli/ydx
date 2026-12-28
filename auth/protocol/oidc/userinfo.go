@@ -16,7 +16,7 @@ func (p *Provider) UserInfo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
 		return
 	}
-	raw, err := auth.BearerToken(r)
+	raw, err := bearerToken(r)
 	if err != nil {
 		unauthorized(w, "bearer token is missing | 缺少承载令牌")
 		return

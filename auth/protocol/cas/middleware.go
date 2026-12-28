@@ -21,12 +21,12 @@ type MiddlewareOptions struct {
 }
 
 // Middleware returns a ydx/router middleware that reads the TGC cookie and exposes the principal
-// through auth.PrincipalFromCtx. | Middleware 返回读取 TGC Cookie 并经 auth.PrincipalFromCtx 暴露
-// 主体的 ydx/router 中间件。
+// through the request context. | Middleware 返回读取 TGC Cookie 并经请求上下文暴露主体的 ydx/router
+// 中间件。
 //
 // The principal is injected into the request context, so handlers can also use
-// auth.PrincipalFromRequest. The TGT itself is never handed to downstream handlers. | 主体被注入请求
-// 上下文，处理器也可使用 auth.PrincipalFromRequest。TGT 本身绝不会交给下游处理器。
+// auth.PrincipalFromContext. The TGT itself is never handed to downstream handlers. | 主体被注入请求
+// 上下文，处理器可使用 auth.PrincipalFromContext(r.Context())。TGT 本身绝不会交给下游处理器。
 func (s *Server) Middleware(options MiddlewareOptions) router.Middleware {
 	return func(c *router.Ctx) {
 		if c == nil || c.Request == nil {
@@ -36,7 +36,6 @@ func (s *Server) Middleware(options MiddlewareOptions) router.Middleware {
 		if ok {
 			principal := tgt.Principal.Clone()
 			c.Request = c.Request.WithContext(auth.ContextWithPrincipal(c.Request.Context(), principal))
-			c.Set(principalContextKey, principal)
 			c.Next()
 			return
 		}
@@ -68,11 +67,6 @@ func (s *Server) HTTPMiddleware(options MiddlewareOptions) func(http.Handler) ht
 		})
 	}
 }
-
-// principalContextKey mirrors the private auth router context key so that auth.PrincipalFromCtx
-// finds the principal directly. | principalContextKey 镜像 auth 的私有路由上下文键，使
-// auth.PrincipalFromCtx 可以直接找到主体。
-const principalContextKey = "auth.principal"
 
 // rejectUnauthenticated redirects to the login endpoint or answers 401. | rejectUnauthenticated
 // 重定向到登录端点或返回 401。

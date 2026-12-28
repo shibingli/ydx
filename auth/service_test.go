@@ -3,8 +3,6 @@ package auth
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -331,11 +329,8 @@ func TestServiceAuthenticate(t *testing.T) {
 		t.Fatalf("failed attempts = %d", stored.FailedLoginAttempts)
 	}
 
-	request := httptest.NewRequest(http.MethodPost, "/login", nil)
-	request.RemoteAddr = "192.0.2.10:1234"
-	request.Header.Set("User-Agent", "test-agent")
 	result, err := harness.service.Authenticate(ctx, AuthenticateInput{
-		Login: "ALICE", Password: testServicePassword, ClientID: "web", Request: request, ACR: "urn:acr:1",
+		Login: "ALICE", Password: testServicePassword, ClientID: "web", Client: &ClientInfo{IP: "192.0.2.10", UserAgent: "test-agent"}, ACR: "urn:acr:1",
 	})
 	if err != nil {
 		t.Fatalf("Authenticate: %v", err)

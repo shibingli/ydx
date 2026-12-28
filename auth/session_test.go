@@ -3,15 +3,9 @@ package auth
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/shibingli/ydx/router"
 )
 
 // testClock is a concurrency-safe clock for deterministic tests. | testClock 是用于确定性测试的并发安全时钟。
@@ -64,10 +58,10 @@ func TestNewSessionManagerValidationAndDefaults(t *testing.T) {
 	if _, err := NewSessionManager(NewMemorySessionStore(), nil, SessionConfig{}); err == nil {
 		t.Fatal("nil users accepted")
 	}
-	if _, err := NewSessionManager(NewMemorySessionStore(), users, SessionConfig{SameSite: http.SameSiteNoneMode}); err == nil {
+	if _, err := NewSessionManager(NewMemorySessionStore(), users, SessionConfig{SameSite: SameSiteNone}); err == nil {
 		t.Fatal("SameSite=None without Secure accepted")
 	}
-	manager, err := NewSessionManager(NewMemorySessionStore(), users, SessionConfig{HTTPOnly: false, SameSite: http.SameSiteLaxMode})
+	manager, err := NewSessionManager(NewMemorySessionStore(), users, SessionConfig{HTTPOnly: false, SameSite: SameSiteLax})
 	if err != nil {
 		t.Fatalf("NewSessionManager: %v", err)
 	}
@@ -241,7 +235,7 @@ func TestSessionCookieCSRFAndPrincipal(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)}
 	manager, users := newTestSessionManager(t, clock, SessionConfig{
 		AbsoluteTimeout: time.Hour, CookieName: "sid", Path: "/app", Domain: "example.com", Secure: true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: SameSiteStrict,
 	})
 	user := createTestUser(t, users, "user-cookie")
 	ctx := context.Background()
@@ -278,21 +272,6 @@ func TestSessionCookieCSRFAndPrincipal(t *testing.T) {
 		t.Fatal("nil session CSRF token not empty")
 	}
 
-	headerReq := httptest.NewRequest(http.MethodPost, "/", nil)
-	headerReq.Header.Set(manager.Config().CSRFHeader, "header-token")
-	if got := manager.csrfFromRequest(headerReq); got != "header-token" {
-		t.Fatalf("header csrf = %q", got)
-	}
-	form := url.Values{manager.Config().CSRFParam: {"form-token"}}
-	formReq := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(form.Encode()))
-	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if got := manager.csrfFromRequest(formReq); got != "form-token" {
-		t.Fatalf("form csrf = %q", got)
-	}
-	if got := manager.csrfFromRequest(nil); got != "" {
-		t.Fatalf("nil csrf = %q", got)
-	}
-
 	principal, err := manager.Principal(ctx, session)
 	if err != nil {
 		t.Fatalf("principal: %v", err)
@@ -321,150 +300,7 @@ func TestSessionCookieCSRFAndPrincipal(t *testing.T) {
 	}
 }
 
-func TestSessionMiddlewareCSRFAndAnonymous(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)}
-	manager, users := newTestSessionManager(t, clock, SessionConfig{AbsoluteTimeout: time.Hour})
-	user := createTestUser(t, users, "user-middleware")
-	ctx := context.Background()
-	session, err := manager.Create(ctx, user.ID, "", nil, nil, "")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-
-	var customErr error
-	r := router.New()
-	r.Use(manager.Middleware(SessionMiddlewareOptions{RequireSession: true, EnforceCSRF: true, ErrorHandler: func(c *router.Ctx, err error) {
-		customErr = err
-		_ = c.JSON(http.StatusTeapot, "custom")
-	}}))
-	r.GET("/me", func(c *router.Ctx) {
-		p, ok := PrincipalFromCtx(c)
-		if !ok {
-			_ = c.JSON(http.StatusInternalServerError, "missing")
-			return
-		}
-		s, ok := SessionFromCtx(c)
-		if !ok || s.ID != session.ID {
-			_ = c.JSON(http.StatusInternalServerError, "missing session")
-			return
-		}
-		_ = c.JSON(http.StatusOK, map[string]string{"sub": p.Subject})
-	})
-	r.POST("/change", func(c *router.Ctx) { _ = c.JSON(http.StatusOK, "changed") })
-
-	req := httptest.NewRequest(http.MethodGet, "/me", nil)
-	req.AddCookie(manager.Cookie(session))
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET status = %d body=%s", w.Code, w.Body.String())
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/change", nil)
-	req.AddCookie(manager.Cookie(session))
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusTeapot || !errors.Is(customErr, ErrForbidden) {
-		t.Fatalf("CSRF failure = %d %v", w.Code, customErr)
-	}
-
-	req = httptest.NewRequest(http.MethodPost, "/change", nil)
-	req.AddCookie(manager.Cookie(session))
-	req.Header.Set(manager.Config().CSRFHeader, session.CSRFSecret)
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("POST with CSRF = %d body=%s", w.Code, w.Body.String())
-	}
-
-	req = httptest.NewRequest(http.MethodGet, "/me", nil)
-	w = httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusTeapot || !errors.Is(customErr, ErrSessionNotFound) {
-		t.Fatalf("anonymous status = %d %v", w.Code, customErr)
-	}
-
-	// A disabled account behind an existing session is rejected. | 已有会话背后的禁用账号会被拒绝。
-	user, _ = users.GetUser(ctx, user.ID)
-	user.Status = UserDisabled
-	if err := users.UpdateUser(ctx, user); err != nil {
-		t.Fatalf("disable: %v", err)
-	}
-	r2 := router.New()
-	r2.Use(manager.Middleware(SessionMiddlewareOptions{RequireSession: true}))
-	r2.GET("/me", func(c *router.Ctx) { _ = c.JSON(http.StatusOK, "ok") })
-	req = httptest.NewRequest(http.MethodGet, "/me", nil)
-	req.AddCookie(manager.Cookie(session))
-	w = httptest.NewRecorder()
-	r2.ServeHTTP(w, req)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("disabled status = %d", w.Code)
-	}
-
-	// Anonymous requests pass through when RequireSession is off. | RequireSession 关闭时匿名请求放行。
-	r3 := router.New()
-	r3.Use(manager.Middleware(SessionMiddlewareOptions{}))
-	r3.GET("/public", func(c *router.Ctx) {
-		_, ok := PrincipalFromCtx(c)
-		_ = c.JSON(http.StatusOK, ok)
-	})
-	req = httptest.NewRequest(http.MethodGet, "/public", nil)
-	w = httptest.NewRecorder()
-	r3.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "true") {
-		t.Fatalf("anonymous public = %d %s", w.Code, w.Body.String())
-	}
-}
-
-func TestSessionHTTPMiddleware(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 7, 1, 0, 0, 0, 0, time.UTC)}
-	manager, users := newTestSessionManager(t, clock, SessionConfig{AbsoluteTimeout: time.Hour})
-	user := createTestUser(t, users, "user-http")
-	ctx := context.Background()
-	session, err := manager.Create(ctx, user.ID, "", nil, nil, "")
-	if err != nil {
-		t.Fatalf("create: %v", err)
-	}
-	handler := manager.HTTPMiddleware(SessionMiddlewareOptions{RequireSession: true, EnforceCSRF: true})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, ok := PrincipalFromRequest(r)
-		if !ok || principal.Subject != user.ID {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}))
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.AddCookie(manager.Cookie(session))
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("GET status = %d", w.Code)
-	}
-
-	req = httptest.NewRequest(http.MethodDelete, "/", nil)
-	req.AddCookie(manager.Cookie(session))
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("DELETE without CSRF = %d", w.Code)
-	}
-
-	req = httptest.NewRequest(http.MethodDelete, "/", nil)
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("anonymous DELETE = %d", w.Code)
-	}
-}
-
 func TestSessionHelpers(t *testing.T) {
-	if !isUnsafeMethod(http.MethodPost) || !isUnsafeMethod("put") || !isUnsafeMethod(http.MethodPatch) || !isUnsafeMethod(http.MethodDelete) {
-		t.Fatal("unsafe method not detected")
-	}
-	if isUnsafeMethod(http.MethodGet) || isUnsafeMethod(http.MethodHead) || isUnsafeMethod(http.MethodOptions) {
-		t.Fatal("safe method flagged unsafe")
-	}
 	if !errorsIsSessionExpired(ErrSessionExpired) || !errorsIsSessionExpired(ErrSessionRevoked) || !errorsIsSessionExpired(ErrSessionNotFound) {
 		t.Fatal("session expiry sentinel not detected")
 	}
@@ -478,75 +314,12 @@ func TestSessionHelpers(t *testing.T) {
 	if got := hexLower([]byte{0x00, 0xab, 0xff}); got != "00abff" {
 		t.Fatalf("hexLower = %q", got)
 	}
-	w := httptest.NewRecorder()
-	writeHTTPError(w, http.StatusTeapot, "oops")
-	if w.Code != http.StatusTeapot || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), "oops") {
-		t.Fatalf("writeHTTPError response = %d %v %s", w.Code, w.Header(), w.Body.String())
+	if _, ok := SessionFromContext(ContextWithSession(context.Background(), nil)); ok {
+		t.Fatal("nil session reported")
 	}
-	if p, ok := PrincipalFromCtx(nil); ok || p != nil {
-		t.Fatal("nil router context reported principal")
-	}
-	if _, ok := SessionFromCtx(nil); ok {
-		t.Fatal("nil router context reported session")
-	}
-	if _, ok := PrincipalFromRequest(nil); ok {
-		t.Fatal("nil request reported principal")
-	}
-}
-
-func TestSessionMiddlewareDenialAbortsRouterChain(t *testing.T) {
-	clock := &testClock{now: time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)}
-	manager, users := newTestSessionManager(t, clock, SessionConfig{AbsoluteTimeout: time.Hour})
-	user := createTestUser(t, users, "user-abort")
-	session, err := manager.Create(context.Background(), user.ID, "", nil, nil, "")
-	if err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-
-	reached := 0
-	newRouter := func(opts SessionMiddlewareOptions) *router.Router {
-		r := router.New()
-		r.Use(manager.Middleware(opts))
-		handler := func(c *router.Ctx) {
-			reached++
-			_ = c.JSON(http.StatusOK, "protected")
-		}
-		r.GET("/protected", handler)
-		r.POST("/protected", handler)
-		return r
-	}
-
-	// A rejected anonymous request must never reach the protected handler. | 被拒绝的匿名请求不得进入受保护处理器。
-	w := httptest.NewRecorder()
-	newRouter(SessionMiddlewareOptions{RequireSession: true}).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/protected", nil))
-	if w.Code != http.StatusUnauthorized || reached != 0 {
-		t.Fatalf("anonymous denial: status=%d reached=%d", w.Code, reached)
-	}
-
-	// CSRF failures, including ones rendered by a custom error handler, must abort the chain. | CSRF
-	// 失败（包括自定义错误处理器渲染的失败）必须终止调用链。
-	options := []SessionMiddlewareOptions{
-		{RequireSession: true, EnforceCSRF: true},
-		{RequireSession: true, EnforceCSRF: true, ErrorHandler: func(c *router.Ctx, _ error) {
-			_ = c.JSON(http.StatusTeapot, "custom")
-		}},
-	}
-	for i, opts := range options {
-		reached = 0
-		r := newRouter(opts)
-		req := httptest.NewRequest(http.MethodPost, "/protected", nil)
-		req.AddCookie(manager.Cookie(session))
-		w = httptest.NewRecorder()
-		r.ServeHTTP(w, req)
-		if reached != 0 {
-			t.Fatalf("CSRF denial %d reached protected handler", i)
-		}
-		if i == 0 && w.Code != http.StatusForbidden {
-			t.Fatalf("CSRF denial %d status = %d", i, w.Code)
-		}
-		if i == 1 && w.Code != http.StatusTeapot {
-			t.Fatalf("custom CSRF denial %d status = %d", i, w.Code)
-		}
+	session := &Session{ID: "context-session"}
+	if got, ok := SessionFromContext(ContextWithSession(context.Background(), session)); !ok || got.ID != session.ID {
+		t.Fatalf("context session = %+v %v", got, ok)
 	}
 }
 
@@ -608,7 +381,7 @@ func TestSessionCookieWithoutAbsoluteDeadline(t *testing.T) {
 	if !cookie.Expires.IsZero() {
 		t.Fatalf("cookie Expires = %v for a session without absolute deadline", cookie.Expires)
 	}
-	if strings.Contains(cookie.String(), "Max-Age") {
-		t.Fatalf("cookie %q carries a deletion Max-Age for a valid session", cookie.String())
+	if cookie.MaxAge != 0 {
+		t.Fatalf("cookie MaxAge = %d for a session without absolute deadline", cookie.MaxAge)
 	}
 }

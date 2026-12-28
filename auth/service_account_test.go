@@ -3,8 +3,6 @@ package auth
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -700,13 +698,11 @@ func TestServiceHelpers(t *testing.T) {
 	if minInt(1, 2) != 1 || minInt(2, 1) != 1 {
 		t.Fatal("minInt")
 	}
-	if userAgent(nil) != "" {
-		t.Fatal("nil request user agent")
+	if clientUserAgent(nil) != "" {
+		t.Fatal("nil client user agent")
 	}
-	request := httptest.NewRequest(http.MethodGet, "/", nil)
-	request.Header.Set("User-Agent", "agent")
-	if userAgent(request) != "agent" {
-		t.Fatal("request user agent")
+	if clientUserAgent(&ClientInfo{UserAgent: "agent"}) != "agent" {
+		t.Fatal("client user agent")
 	}
 
 	if got := sanitizeUsername("abcXYZ09._-!?|"); got != "abcXYZ09._-" {

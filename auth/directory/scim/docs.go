@@ -102,9 +102,8 @@
 //
 // # Authorization | 授权
 //
-// Server calls an optional Authorizer before every operation. PrincipalFromRequest and
-// PrincipalFromContext (from the parent auth package) provide the authenticated subject; the
-// default authorizer allows every request, so the caller can mount its own authentication
-// middleware. | Server 在每次操作前调用可选的 Authorizer。父 auth 包的 PrincipalFromRequest 与
-// PrincipalFromContext 提供已认证主体；默认授权器放行所有请求，因此调用方可以自行挂载认证中间件。
+// Server calls an optional Authorizer before every operation. auth.PrincipalFromContext provides
+// the authenticated subject; the default authorizer allows every request, so the caller can mount
+// its own authentication middleware. | Server 在每次操作前调用可选的 Authorizer。
+// auth.PrincipalFromContext 提供已认证主体；默认授权器放行所有请求，因此调用方可以自行挂载认证中间件。
 package scim

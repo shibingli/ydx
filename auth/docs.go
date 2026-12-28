@@ -12,11 +12,17 @@
 //	auth/crypto/     xmlsig
 //	auth/identity/   cn
 //
+// HTTP adapters are not part of this module: they live in the standalone
+// github.com/shibingli/ydx/auth/router module. This package and the domain packages stay
+// transport-neutral so a service can use the YD router, native net/http or another router
+// framework without dragging router types into the authentication model. | 子包按领域分组，不得在
+// auth/ 下新增平铺子包：token/、protocol/、directory/、mfa/、authz/、keymgmt/、crypto/、identity/。
+// HTTP 适配不属于本模块：它们位于独立的 github.com/shibingli/ydx/auth/router 模块。本包与各领域包
+// 保持传输无关，因此服务可以使用 YD 路由、原生 net/http 或其它路由框架，而不会把路由类型带入认证模型。
+//
 // They all build on the types, stores and session manager declared here, so a deployment can mix
-// them without translating principals, sessions or audit records. | 子包按领域分组，不得在 auth/
-// 下新增平铺子包：token/、protocol/、directory/、mfa/、authz/、keymgmt/、crypto/、identity/。
-// 它们都建立在这里声明的类型、存储与会话管理器之上，因此同一部署可以混用它们而无需转换主体、
-// 会话或审计记录。
+// them without translating principals, sessions or audit records. | 它们都建立在这里声明的类型、
+// 存储与会话管理器之上，因此同一部署可以混用它们而无需转换主体、会话或审计记录。
 //
 // All timestamps are UTC and all identifiers are opaque strings. Stores never mutate the values they
 // receive; they store deep copies so callers can keep using the value they passed in. | 所有时间戳均为
@@ -25,13 +31,15 @@
 //
 // # HTTP entries | HTTP 入口
 //
-// The packages under auth use ydx/router as their native HTTP surface: SessionManager.Middleware
-// returns a router.Middleware and the protocol servers expose Register methods that mount their
-// endpoints on a *router.Router. Every server also offers an http.Handler or a standard middleware
-// adapter, so the same implementation runs on net/http without a second code path. | auth 下的包以
-// ydx/router 作为原生 HTTP 入口：SessionManager.Middleware 返回 router.Middleware，协议服务器的
-// Register 方法把端点挂载到 *router.Router。每个服务器同时提供 http.Handler 或标准中间件适配器，
-// 因此同一实现可以在 net/http 上运行而无需第二条代码路径。
+// HTTP integration lives in github.com/shibingli/ydx/auth/router: SessionMiddleware,
+// RequireAccess, PrincipalFromRequest and their YD router equivalents convert the transport-neutral
+// seams exposed here. A router framework that is not supported by that module can bind
+// SessionManager.Validate, VerifyCSRF, RotateIfDue and Principal directly, and use
+// ContextWithPrincipal or ContextWithSession for request-scoped values. | HTTP 集成位于
+// github.com/shibingli/ydx/auth/router：SessionMiddleware、RequireAccess、PrincipalFromRequest 及
+// 其 YD 路由等价物转换这里暴露的与传输无关的接缝。该模块未支持的路由框架可以直接绑定
+// SessionManager.Validate、VerifyCSRF、RotateIfDue 与 Principal，并使用 ContextWithPrincipal 或
+// ContextWithSession 存取请求作用域取值。
 //
 // # Start here | 从这里开始
 //

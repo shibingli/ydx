@@ -521,11 +521,11 @@ func (b *Broker) callback(w http.ResponseWriter, r *http.Request, providerName s
 	if strings.TrimSpace(clientID) == "" {
 		clientID = "federation"
 	}
-	session, err := b.Service.Sessions().Create(r.Context(), user.ID, clientID, r, []string{"federated", providerName}, "")
+	session, err := b.Service.Sessions().Create(r.Context(), user.ID, clientID, clientInfo(r), []string{"federated", providerName}, "")
 	if err != nil {
 		return err
 	}
-	http.SetCookie(w, b.Service.Sessions().Cookie(session))
+	http.SetCookie(w, httpSessionCookie(b.Service.Sessions().Cookie(session)))
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 	b.Service.Audit(r.Context(), &auth.AuditEvent{
@@ -909,4 +909,39 @@ func safeProviderName(value string) string {
 		value = value[:64]
 	}
 	return sanitizeProviderCode(value)
+}
+
+// clientInfo projects the transport metadata of r. | clientInfo 投影 r 的传输元数据。
+func clientInfo(r *http.Request) *auth.ClientInfo {
+	if r == nil {
+		return nil
+	}
+	return &auth.ClientInfo{IP: r.RemoteAddr, UserAgent: r.UserAgent(), DeviceID: r.Header.Get("X-Device-ID")}
+}
+
+// httpSessionCookie converts the transport-neutral session cookie. | httpSessionCookie 转换与传输无关
+// 的会话 Cookie。
+func httpSessionCookie(cookie *auth.SessionCookie) *http.Cookie {
+	if cookie == nil {
+		return &http.Cookie{MaxAge: -1}
+	}
+	return &http.Cookie{
+		Name: cookie.Name, Value: cookie.Value, Path: cookie.Path, Domain: cookie.Domain,
+		Expires: cookie.Expires, MaxAge: cookie.MaxAge, HttpOnly: cookie.HTTPOnly,
+		Secure: cookie.Secure, SameSite: httpSameSite(cookie.SameSite),
+	}
+}
+
+// httpSameSite maps the transport-neutral SameSite mode. | httpSameSite 映射与传输无关的 SameSite 模式。
+func httpSameSite(mode auth.SameSite) http.SameSite {
+	switch mode {
+	case auth.SameSiteStrict:
+		return http.SameSiteStrictMode
+	case auth.SameSiteNone:
+		return http.SameSiteNoneMode
+	case auth.SameSiteLax:
+		return http.SameSiteLaxMode
+	default:
+		return http.SameSiteDefaultMode
+	}
 }

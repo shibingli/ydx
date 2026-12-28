@@ -34,7 +34,7 @@ func newFrontchannelSessionManager(t *testing.T) *auth.SessionManager {
 // 创建会话。
 func createFrontchannelSession(t *testing.T, manager *auth.SessionManager, userID string) *auth.Session {
 	t.Helper()
-	session, err := manager.Create(context.Background(), userID, "web", httptest.NewRequest(http.MethodGet, "https://rp.example/", nil), []string{"pwd"}, "")
+	session, err := manager.Create(context.Background(), userID, "web", nil, []string{"pwd"}, "")
 	if err != nil {
 		t.Fatalf("create session for %s: %v", userID, err)
 	}

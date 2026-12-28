@@ -50,11 +50,32 @@ SCIM 2.0、WebAuthn、TOTP/HOTP、RBAC/ABAC、CAS、联邦登录与 RADIUS。所
 | `auth/protocol/radius` | RADIUS 客户端/relay-proxy/Access/Accounting 服务端、PAP/CHAP/MS-CHAPv2/EAP-MD5/EAP-MSCHAPv2/EAP-TLS/TTLS/PEAP、Message-Authenticator、RFC 5176 CoA/Disconnect | RFC 2865/2866/2868/2869/3579/3748/5216/5281/5176/6613/6614 |
 | `auth/identity/cn` | 大陆手机号、居民身份证、统一社会信用代码、银行卡校验与脱敏、实名认证/短信 OTP 接口 | GB 11643-1999、GB 32100-2015、工信部号段 |
 
+## 核心包文件布局
+
+根包 `auth` 按职责拆分，避免单文件承担多类逻辑：
+
+| 文件 | 职责 |
+|---|---|
+| `auth.go` | 哨兵错误、时间与配置辅助 |
+| `user.go` / `principal.go` / `identity.go` / `credential.go` / `audit.go` | 领域模型与查询条件 |
+| `session.go` | 会话模型、配置、管理器、创建/校验/撤销 |
+| `session_rotation.go` / `session_cookie.go` / `session_principal.go` | 轮换、Cookie/CSRF、主体投影与上下文 |
+| `store.go` / `store_memory*.go` | 存储接口与按聚合拆分的内存实现 |
+| `password.go` / `password_{pbkdf2,argon2id,bcrypt,scrypt,policy}.go` | 哈希器接口、各算法与口令策略 |
+| `service.go` | 服务配置与装配 |
+| `service_{register,authenticate,mfa,password,email,credential,identity,account,audit}.go` | 按用例拆分的服务方法 |
+| `token.go` / `resource.go` | 随机令牌、资源服务器视图类型 |
+
 ## 快速开始（ydx/router 原生入口）
+
+> HTTP 适配位于独立模块 `github.com/shibingli/ydx/auth/router`；本模块的核心包不 import
+> `ydx/router` 或 `net/http`。其它路由框架可绑定 `SessionManager.Validate`、`VerifyCSRF`、
+> `RotateIfDue`、`Principal` 与 `ContextWithPrincipal`/`ContextWithSession` 自行集成。
 
 ```go
 import (
     "github.com/shibingli/ydx/auth"
+    authrouter "github.com/shibingli/ydx/auth/router"
     "github.com/shibingli/ydx/auth/protocol/oidc"
     "github.com/shibingli/ydx/auth/protocol/oauth2"
     "github.com/shibingli/ydx/router"
@@ -65,7 +86,7 @@ hasher, _ := auth.NewArgon2idHasher(auth.DefaultArgon2idConfig())
 svc, _ := auth.New(auth.Config{Stores: stores, Passwords: hasher})
 
 r := router.New()
-r.Use(svc.Sessions().Middleware(auth.SessionMiddlewareOptions{RequireSession: true}))
+r.Use(authrouter.Middleware(svc.Sessions(), authrouter.SessionOptions{RequireSession: true}))
 
 oauthServer, _ := oauth2.NewServer(oauth2.ServerConfig{
     Issuer:  "https://auth.example.com",
@@ -88,7 +109,7 @@ provider.Register(r)
 ```go
 mux := http.NewServeMux()
 mux.Handle("/", oauthServer.HTTPHandler())
-handler := svc.Sessions().HTTPMiddleware(auth.SessionMiddlewareOptions{RequireSession: false})(mux)
+handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{RequireSession: false})(mux)
 ```
 
 `auth` 下每个协议服务器的处理器同时具有 `router.HandlerFuncRaw` 与 `http.HandlerFunc` 形状，
@@ -113,7 +134,7 @@ wsfedSTS.Register(r, "/wsfed")   // WS-Federation / ADFS
 ```
 
 所有服务器的 `Authenticator` 都从 `svc` 的会话或登录流程取得主体；会话 Cookie 由
-`SessionManager.Middleware` 统一解析。登出时调用 `svc.Sessions().RevokeUser` 即可让所有协议
+`auth/router` 的 `Middleware` / `HTTPMiddleware` 统一解析。登出时调用 `svc.Sessions().RevokeUser` 即可让所有协议
 同时失效（各协议适配器会按需发送 SAML SLO、OIDC Back-Channel Logout 或 CAS 票据清理）。
 
 ## 中国特色能力

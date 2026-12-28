@@ -407,7 +407,7 @@ func TestRouterMiddleware(t *testing.T) {
 	protected := router.New()
 	protected.Use(middleware)
 	protected.GET("/private", func(c *router.Ctx) {
-		principal, ok := auth.PrincipalFromCtx(c)
+		principal, ok := auth.PrincipalFromContext(c.Request.Context())
 		if !ok {
 			_, _ = c.Writer.Write([]byte("anonymous"))
 			return
@@ -431,7 +431,7 @@ func TestRouterMiddleware(t *testing.T) {
 	optional := router.New()
 	optional.Use(server.Middleware(MiddlewareOptions{}))
 	optional.GET("/public", func(c *router.Ctx) {
-		if _, ok := auth.PrincipalFromCtx(c); ok {
+		if _, ok := auth.PrincipalFromContext(c.Request.Context()); ok {
 			_, _ = c.Writer.Write([]byte("principal"))
 			return
 		}
@@ -455,7 +455,7 @@ func TestHTTPMiddleware(t *testing.T) {
 	server, _, _ := newTestServer(t)
 	tgt, _ := issueTestTickets(t, server, testAppService)
 	handler := server.HTTPMiddleware(MiddlewareOptions{RequireTGT: true, LoginPath: "/cas/login"})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, ok := auth.PrincipalFromRequest(r)
+		principal, ok := auth.PrincipalFromContext(r.Context())
 		if !ok {
 			_, _ = w.Write([]byte("anonymous"))
 			return

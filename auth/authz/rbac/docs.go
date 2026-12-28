@@ -43,33 +43,27 @@
 //
 // # HTTP entries | HTTP 入口
 //
-// ydx/router is the primary entry: Require, RequireAny and RequireAll read the principal with
-// auth.PrincipalFromCtx and return router.Middleware. RequireHTTP, RequireAnyHTTP and
-// RequireAllHTTP are the net/http equivalents and read the principal with
-// auth.PrincipalFromRequest. A missing principal yields 401, a denied decision yields 403 and an
-// unexpected engine error yields 500; WithErrorHandler and WithHTTPErrorHandler replace the default
-// renderers. | ydx/router 是主入口：Require、RequireAny 与 RequireAll 使用 auth.PrincipalFromCtx
-// 读取主体并返回 router.Middleware。RequireHTTP、RequireAnyHTTP 与 RequireAllHTTP 是 net/http
-// 等价物，使用 auth.PrincipalFromRequest 读取主体。缺少主体返回 401，拒绝决策返回 403，引擎意外
-// 错误返回 500；WithErrorHandler 与 WithHTTPErrorHandler 可替换默认渲染器。
+// HTTP adapters live in the standalone module github.com/shibingli/ydx/auth/router/authz/rbac. Require,
+// RequireAny and RequireAll return ydx/router middleware, while RequireHTTP, RequireAnyHTTP and
+// RequireAllHTTP return net/http middleware; all of them read the principal from the request
+// context. A missing principal yields 401, a denied decision yields 403 and an unexpected engine
+// error yields 500, and WithErrorHandler / WithHTTPErrorHandler replace the default renderers. This
+// package stays transport-neutral and keeps only the engine, stores, conditions and snapshots. |
+// HTTP 适配器位于独立模块 github.com/shibingli/ydx/auth/router/authz/rbac。Require、RequireAny 与
+// RequireAll 返回 ydx/router 中间件，RequireHTTP、RequireAnyHTTP 与 RequireAllHTTP 返回 net/http
+// 中间件；两者都从请求上下文读取主体。缺少主体返回 401，拒绝决策返回 403，引擎意外错误返回 500，
+// WithErrorHandler / WithHTTPErrorHandler 可替换默认渲染器。本包保持传输无关，只保留引擎、存储、
+// 条件与快照。
 //
 // # Example | 示例
 //
 //	engine := rbac.New()
 //	_ = engine.AddRole(ctx, rbac.Role{Name: "editor", Permissions: []string{"post:read", "post:write"}})
 //	_ = engine.Assign(ctx, rbac.Assignment{Subject: "alice", Role: "editor", Scope: "tenant:1"})
+//	decision, err := engine.Authorize(ctx, rbac.Request{Subject: "alice", Action: "post:read"})
 //
-//	// ydx/router
-//	r := router.New()
-//	r.GET("/posts", func(c *router.Ctx) { _ = c.String(200, "ok") },
-//		rbac.Require(engine, "post:read", func(c *router.Ctx) string { return "/api/posts" }))
-//
-//	// net/http
-//	mux := http.NewServeMux()
-//	mux.HandleFunc("/posts", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
-//	handler := rbac.RequireHTTP(engine, "post:read", nil)(mux)
-//
-// Both adapters require an earlier authentication middleware, such as auth.SessionManager.Middleware
-// or auth.SessionManager.HTTPMiddleware, to attach the principal. | 两种适配器都需要更早的认证中间件
-// （例如 auth.SessionManager.Middleware 或 auth.SessionManager.HTTPMiddleware）附加主体。
+// Mount the HTTP middlewares from github.com/shibingli/ydx/auth/router/authz/rbac after an authentication
+// middleware, such as auth/router's Middleware or HTTPMiddleware, attaches the principal. | 在
+// auth/router 的 Middleware 或 HTTPMiddleware 等认证中间件附加主体之后，从
+// github.com/shibingli/ydx/auth/router/authz/rbac 挂载 HTTP 中间件。
 package rbac

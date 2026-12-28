@@ -137,7 +137,7 @@ func normalizeUserCode(raw string) string {
 
 // DeviceVerification renders and processes the user approval page. | DeviceVerification 渲染并处理用户批准页。
 func (s *Server) DeviceVerification(w http.ResponseWriter, r *http.Request) {
-	principal, ok := auth.PrincipalFromRequest(r)
+	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok || principal == nil {
 		if s.config.LoginURL != "" {
 			location, err := url.Parse(s.config.LoginURL)

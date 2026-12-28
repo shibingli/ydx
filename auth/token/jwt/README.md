@@ -1,6 +1,6 @@
-# jwt — 免反射 JWT 签发、验签与中间件
+# jwt — 免反射 JWT 签发与验签
 
-`github.com/shibingli/ydx/auth/token/jwt` 实现 JWT（RFC 7519）的签发、校验与 HTTP 中间件。校验路径
+`github.com/shibingli/ydx/auth/token/jwt` 实现 JWT（RFC 7519）的签发与校验。校验路径
 既不使用反射，也不构造声明 map：`Parse` 直接扫描被签名覆盖的载荷字节，因此 `exp` /
 `nbf` / `iat` / `iss` / `aud` / `sub` 的判定落在签名所保护的原始字节上。
 
@@ -10,7 +10,7 @@
 | 包名 | `jwt` |
 | Go 版本 | 1.27.5 |
 | 许可证 | Apache-2.0 |
-| 默认 token 来源 | `header:Authorization:Bearer ` |
+| 默认 token 来源 | `header:Authorization:Bearer `（路由适配层） |
 
 ## 功能
 
@@ -18,8 +18,9 @@
 - `SignJSON(payload, key, alg, SignOptions)`：直接对 JSON 载荷签名。
 - `Parse(token, keyFn, ParseOptions)`：验签并校验声明。
 - `Token.Release()`：把令牌归还内部池，实现零分配验签快路径。
-- `Middleware`（YD 路由）与 `HTTPMiddleware`（原生 `net/http`）。
-- `FromContext` / `FromRequest`：读取已验证令牌。
+- HTTP 适配（YD 路由与原生 `net/http`）位于独立模块 `github.com/shibingli/ydx/auth/router/token/jwt`：
+  `Middleware` / `HTTPMiddleware` 与 `FromContext` / `FromRequest`。核心包不依赖 `ydx/router` 或
+  `net/http`。
 - `KeyFunc`：按 JOSE 头部选择密钥（支持 `kid` 轮换）。
 - `ParseOptions`：`Issuer`/`Issuers`、`Audience`/`Audiences`、`ValidAlgs`、`Leeway`、
   `RequireExp`、`ValidateIssuedAt`/`RequireIssuedAt`、`RequireLowS`、`Now`。
@@ -92,22 +93,33 @@ func main() {
 }
 ```
 
-### YD 路由中间件
+### YD 路由中间件（`auth/router/token/jwt`）
 
 ```go
-r.Use(jwt.Middleware(jwt.MiddlewareOptions{
+import (
+	authjwt "github.com/shibingli/ydx/auth/router/token/jwt"
+	"github.com/shibingli/ydx/auth/token/jwt"
+)
+
+r.Use(authjwt.Middleware(authjwt.MiddlewareOptions{
 	KeyFunc:      keyFn,
 	ParseOptions: jwt.ParseOptions{ValidAlgs: []jwt.Alg{jwt.HS256}, RequireExp: true},
 }))
+
+// 在处理器中读取已验证令牌 | Read the verified token in the handler
+tok, ok := authjwt.FromContext(c)
 ```
 
-### 原生 net/http
+### 原生 net/http（`auth/router/token/jwt`）
 
 ```go
-handler := jwt.HTTPMiddleware(jwt.HTTPMiddlewareOptions{
+handler := authjwt.HTTPMiddleware(authjwt.HTTPMiddlewareOptions{
 	KeyFunc:      keyFn,
 	ParseOptions: jwt.ParseOptions{ValidAlgs: []jwt.Alg{jwt.HS256}, RequireExp: true},
 })(mux)
+
+// 在处理器中读取已验证令牌 | Read the verified token in the handler
+tok, ok := authjwt.FromRequest(r)
 ```
 
 ## 应用场景

@@ -717,7 +717,7 @@ func (s *Server) handlePatchMe(w http.ResponseWriter, r *http.Request) {
 // meUser resolves the user referenced by the authenticated principal. | meUser 解析已认证主体引用
 // 的用户。
 func (s *Server) meUser(r *http.Request) (*User, error) {
-	principal, ok := auth.PrincipalFromRequest(r)
+	principal, ok := auth.PrincipalFromContext(r.Context())
 	if !ok || principal == nil || principal.Subject == "" {
 		return nil, errs.Detail(ErrUnauthorized, "authentication required | 需要认证")
 	}

@@ -3,12 +3,8 @@ package auth
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
-
-	"github.com/shibingli/ydx/router"
 )
 
 // testService returns a Service with fast Argon2id parameters for tests. | testService 返回使用快速 Argon2id 参数的测试服务。
@@ -51,11 +47,8 @@ func TestRegisterAuthenticateSessionLifecycle(t *testing.T) {
 		t.Fatalf("status = %q, want active", user.Status)
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/login", nil)
-	req.RemoteAddr = "203.0.113.9:1234"
-	req.Header.Set("User-Agent", "test-agent")
 	result, err := svc.Authenticate(ctx, AuthenticateInput{
-		Login: "alice", Password: "correct horse battery", ClientID: "app", Request: req,
+		Login: "alice", Password: "correct horse battery", ClientID: "app", Client: &ClientInfo{IP: "203.0.113.9", UserAgent: "test-agent"},
 	})
 	if err != nil {
 		t.Fatalf("authenticate: %v", err)
@@ -233,55 +226,6 @@ func TestIdentityLinkingAndProvisioning(t *testing.T) {
 	}
 	if provisioned.ID == "" || provisioned.Username != "octocat" {
 		t.Fatalf("provisioned = %+v", provisioned)
-	}
-}
-
-func TestSessionMiddlewareRouterAndNetHTTP(t *testing.T) {
-	svc := testService(t)
-	ctx := context.Background()
-	user, err := svc.Register(ctx, RegisterInput{Username: "grace", Password: "session password"})
-	if err != nil {
-		t.Fatalf("register: %v", err)
-	}
-	session, err := svc.Sessions().Create(ctx, user.ID, "app", nil, []string{"pwd"}, "")
-	if err != nil {
-		t.Fatalf("create session: %v", err)
-	}
-	r := router.New()
-	r.Use(svc.Sessions().Middleware(SessionMiddlewareOptions{RequireSession: true}))
-	r.GET("/me", func(c *router.Ctx) {
-		principal, ok := PrincipalFromCtx(c)
-		if !ok {
-			_ = c.JSON(http.StatusInternalServerError, "missing principal")
-			return
-		}
-		_ = c.JSON(http.StatusOK, map[string]string{"sub": principal.Subject})
-	})
-	req := httptest.NewRequest(http.MethodGet, "/me", nil)
-	req.AddCookie(svc.Sessions().Cookie(session))
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("router status = %d body=%s", w.Code, w.Body.String())
-	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/me", func(w http.ResponseWriter, req *http.Request) {
-		principal, ok := PrincipalFromRequest(req)
-		if !ok {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(principal.Subject))
-	})
-	handler := svc.Sessions().HTTPMiddleware(SessionMiddlewareOptions{RequireSession: true})(mux)
-	req = httptest.NewRequest(http.MethodGet, "/me", nil)
-	req.AddCookie(svc.Sessions().Cookie(session))
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Body.String() != user.ID {
-		t.Fatalf("http status = %d body=%s", w.Code, w.Body.String())
 	}
 }
 
@@ -518,9 +462,6 @@ func TestContextPrincipal(t *testing.T) {
 	if _, ok := PrincipalFromContext(ctx); ok {
 		t.Fatal("background context reported a principal")
 	}
-	if _, ok := PrincipalFromRequest(nil); ok {
-		t.Fatal("nil request reported a principal")
-	}
 	principal := &Principal{Subject: "user-context"}
 	ctx = ContextWithPrincipal(ctx, principal)
 	got, ok := PrincipalFromContext(ctx)
@@ -529,13 +470,5 @@ func TestContextPrincipal(t *testing.T) {
 	}
 	if _, ok := PrincipalFromContext(ContextWithPrincipal(context.Background(), nil)); ok {
 		t.Fatal("nil principal reported")
-	}
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	if _, ok := PrincipalFromRequest(req); ok {
-		t.Fatal("plain request reported a principal")
-	}
-	req = req.WithContext(ContextWithPrincipal(req.Context(), principal))
-	if got, ok := PrincipalFromRequest(req); !ok || got.Subject != "user-context" {
-		t.Fatalf("request principal = %+v %v", got, ok)
 	}
 }

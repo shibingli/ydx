@@ -51,7 +51,7 @@ func (p *Provider) CheckSession(w http.ResponseWriter, r *http.Request) {
 	clientID := r.URL.Query().Get("client_id")
 	result := "changed"
 	if p.config.Sessions != nil && clientID != "" {
-		if session, err := p.config.Sessions.ValidateRequest(r.Context(), r); err == nil {
+		if session, err := validateSessionRequest(p.config.Sessions, r); err == nil {
 			hash, salt, ok := strings.Cut(state, ".")
 			if ok && salt != "" {
 				want := sessionStateHash(clientID, session.ID, salt)

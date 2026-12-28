@@ -121,7 +121,7 @@ func (p *Provider) RegisterClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.config.RegistrationInitialAccessToken != "" {
-		token, err := auth.BearerToken(r)
+		token, err := bearerToken(r)
 		if err != nil || !auth.SecureEqual(token, p.config.RegistrationInitialAccessToken) {
 			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 			writeError(w, http.StatusUnauthorized, "invalid_token", "initial access token is invalid | 初始访问令牌无效")
@@ -201,7 +201,7 @@ func (p *Provider) ClientConfiguration(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid_token", "client is unknown | 客户端未知")
 		return
 	}
-	token, err := auth.BearerToken(r)
+	token, err := bearerToken(r)
 	if err != nil || client.RegistrationAccessTokenHash == "" || !auth.TokenHashMatches(client.RegistrationAccessTokenHash, token) {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
 		writeError(w, http.StatusUnauthorized, "invalid_token", "registration access token is invalid | 注册访问令牌无效")

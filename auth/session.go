@@ -2,22 +2,133 @@ package auth
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
-	"net"
-	"net/http"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
-	"github.com/shibingli/ydx/router"
 )
 
-// SessionConfig configures cookie-backed session management. | SessionConfig 配置 Cookie 会话管理。
+// Session is a server-side login session. | Session 是服务端登录会话。
+type Session struct {
+	// ID is the opaque bearer value carried by the session cookie. | ID 是会话 Cookie 携带的不透明承载值。
+	ID string `json:"id"`
+	// UserID is the authenticated user. | UserID 是已认证用户。
+	UserID string `json:"userId"`
+	// ClientID is the application or OAuth client that created the session. | ClientID 是创建会话的应用或 OAuth 客户端。
+	ClientID string `json:"clientId,omitempty"`
+	// DeviceID is an optional stable device identifier. | DeviceID 是可选的稳定设备标识。
+	DeviceID string `json:"deviceId,omitempty"`
+	// IP is the source address at creation time. | IP 是创建时的来源地址。
+	IP string `json:"ip,omitempty"`
+	// UserAgent is the source user agent at creation time. | UserAgent 是创建时的来源 User-Agent。
+	UserAgent string `json:"userAgent,omitempty"`
+	// CreatedAt is the creation time. | CreatedAt 是创建时间。
+	CreatedAt time.Time `json:"createdAt"`
+	// AuthenticatedAt is when the end user actually authenticated. Rotation advances CreatedAt but
+	// preserves AuthenticatedAt, so the OIDC auth_time stays stable. The zero value means CreatedAt. |
+	// AuthenticatedAt 是最终用户实际完成认证的时间。轮换会推进 CreatedAt 但保留 AuthenticatedAt，
+	// 因此 OIDC auth_time 保持稳定。零值表示使用 CreatedAt。
+	AuthenticatedAt time.Time `json:"authenticatedAt,omitempty"`
+	// UpdatedAt is the last persisted update time. | UpdatedAt 是最后持久化更新时间。
+	UpdatedAt time.Time `json:"updatedAt"`
+	// LastSeenAt is the last validation time. | LastSeenAt 是最后一次校验时间。
+	LastSeenAt time.Time `json:"lastSeenAt"`
+	// IdleExpiresAt and ExpiresAt are the idle and absolute deadlines. | IdleExpiresAt 与 ExpiresAt 是空闲与绝对期限。
+	IdleExpiresAt time.Time `json:"idleExpiresAt"`
+	// ExpiresAt is the absolute deadline; the zero value means no absolute deadline. | ExpiresAt 是绝对期限；零值表示没有绝对期限。
+	ExpiresAt time.Time `json:"expiresAt"`
+	// RevokedAt is set when the session is revoked. | RevokedAt 在会话被撤销时设置。
+	RevokedAt *time.Time `json:"revokedAt,omitempty"`
+	// RevokeReason is a diagnostic reason for revocation. | RevokeReason 是撤销的诊断原因。
+	RevokeReason string `json:"revokeReason,omitempty"`
+	// AMR lists the authentication methods used. | AMR 列出使用的认证方法。
+	AMR []string `json:"amr,omitempty"`
+	// ACR is the authentication context class reference. | ACR 是认证上下文类引用。
+	ACR string `json:"acr,omitempty"`
+	// CSRFSecret is the per-session CSRF secret. | CSRFSecret 是每会话的 CSRF 密钥。
+	CSRFSecret string `json:"-"`
+	// Data holds application-defined scalar attributes. | Data 保存应用自定义的标量属性。
+	Data map[string]string `json:"data,omitempty"`
+}
+
+// Active reports whether the session may be used at now. | Active 报告会话在 now 时刻是否可用。
+func (s *Session) Active(now time.Time) bool {
+	if s == nil || s.RevokedAt != nil || s.ID == "" {
+		return false
+	}
+	if !s.ExpiresAt.IsZero() && !now.Before(s.ExpiresAt) {
+		return false
+	}
+	if !s.IdleExpiresAt.IsZero() && !now.Before(s.IdleExpiresAt) {
+		return false
+	}
+	return true
+}
+
+// Clone returns a deep copy of s. | Clone 返回 s 的深拷贝。
+func (s *Session) Clone() *Session {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	if s.RevokedAt != nil {
+		t := *s.RevokedAt
+		c.RevokedAt = &t
+	}
+	c.AMR = append([]string(nil), s.AMR...)
+	if len(s.Data) > 0 {
+		c.Data = make(map[string]string, len(s.Data))
+		for k, v := range s.Data {
+			c.Data[k] = v
+		}
+	}
+	return &c
+}
+
+// SameSite controls cross-site cookie sending without depending on net/http. | SameSite 控制跨站
+// Cookie 发送，不依赖 net/http。
+type SameSite int
+
+// SameSite modes. | SameSite 模式。
+const (
+	// SameSiteDefault selects the documented Lax default. | SameSiteDefault 选择文档约定的 Lax 默认值。
+	SameSiteDefault SameSite = iota
+	// SameSiteLax is the default browser policy. | SameSiteLax 是浏览器默认策略。
+	SameSiteLax
+	// SameSiteStrict restricts the cookie to same-site requests. | SameSiteStrict 把 Cookie 限制为同站请求。
+	SameSiteStrict
+	// SameSiteNone allows cross-site sending and requires Secure. | SameSiteNone 允许跨站发送并要求 Secure。
+	SameSiteNone
+)
+
+// SessionCookie is the transport-neutral description of the session cookie. HTTP adapters convert
+// it to their own cookie type. | SessionCookie 是会话 Cookie 与传输无关的描述。HTTP 适配器把它转换为
+// 自己的 Cookie 类型。
+type SessionCookie struct {
+	// Name and Value identify the cookie. | Name 与 Value 标识 Cookie。
+	Name string
+	// Value is the session identifier or an empty deletion value. | Value 是会话标识或空的删除值。
+	Value string
+	// Domain and Path scope the cookie. | Domain 与 Path 限定 Cookie 范围。
+	Domain string
+	// Path is the cookie path. | Path 是 Cookie 路径。
+	Path string
+	// Expires is the absolute expiry. | Expires 是绝对过期时间。
+	Expires time.Time
+	// MaxAge is the lifetime in seconds; -1 deletes the cookie. | MaxAge 是以秒计的寿命；-1 删除 Cookie。
+	MaxAge int
+	// HTTPOnly and Secure mirror the standard cookie flags. | HTTPOnly 与 Secure 对应标准 Cookie 标志。
+	HTTPOnly bool
+	// Secure marks the cookie HTTPS-only. | Secure 标记 Cookie 仅 HTTPS。
+	Secure bool
+	// SameSite controls cross-site sending. | SameSite 控制跨站发送。
+	SameSite SameSite
+}
+
+// SessionConfig configures session lifetime management and the transport-neutral session cookie. | SessionConfig
+// 配置会话生命周期管理以及与传输无关的会话 Cookie。
 type SessionConfig struct {
 	// CookieName is the cookie name; defaults to "ydx_session". | CookieName 是 Cookie 名；默认 "ydx_session"。
 	CookieName string
@@ -30,8 +141,8 @@ type SessionConfig struct {
 	// HTTPOnly prevents script access; it defaults to true and should only be disabled for a
 	// deliberate double-submit CSRF scheme. | HTTPOnly 阻止脚本访问；默认 true，仅在有意的双提交 CSRF 方案中才应关闭。
 	HTTPOnly bool
-	// SameSite controls cross-site sending; it defaults to Lax. | SameSite 控制跨站发送；默认 Lax。
-	SameSite http.SameSite
+	// SameSite controls cross-site sending; the default selects Lax. | SameSite 控制跨站发送；默认选择 Lax。
+	SameSite SameSite
 	// IdleTimeout is the sliding inactivity deadline; zero disables idle expiry. | IdleTimeout 是滑动空闲期限；零值禁用空闲过期。
 	IdleTimeout time.Duration
 	// AbsoluteTimeout is the fixed session lifetime; zero means 24 hours. | AbsoluteTimeout 是固定会话寿命；零值表示 24 小时。
@@ -48,13 +159,25 @@ type SessionConfig struct {
 	CSRFParam string
 }
 
+// ClientInfo is the transport-neutral metadata of the client that started a session. HTTP adapters
+// fill it from the request; other transports can fill it from their own connection metadata. | ClientInfo
+// 是启动会话的客户端与传输无关的元数据。HTTP 适配器从请求填充；其它传输可从自己的连接元数据填充。
+type ClientInfo struct {
+	// IP is the direct peer address. | IP 是直接对端地址。
+	IP string
+	// UserAgent is the client software identifier. | UserAgent 是客户端软件标识。
+	UserAgent string
+	// DeviceID is the caller's device identifier. | DeviceID 是调用方的设备标识。
+	DeviceID string
+}
+
 // DefaultSessionConfig returns a conservative session configuration. | DefaultSessionConfig 返回保守的会话配置。
 func DefaultSessionConfig() SessionConfig {
 	return SessionConfig{
 		CookieName:      "ydx_session",
 		Path:            "/",
 		HTTPOnly:        true,
-		SameSite:        http.SameSiteLaxMode,
+		SameSite:        SameSiteLax,
 		IdleTimeout:     30 * time.Minute,
 		AbsoluteTimeout: 24 * time.Hour,
 		TouchInterval:   30 * time.Second,
@@ -65,10 +188,10 @@ func DefaultSessionConfig() SessionConfig {
 
 // SessionManager creates, validates and revokes login sessions. | SessionManager 创建、校验与撤销登录会话。
 //
-// It is safe for concurrent use. The primary HTTP entry point is Middleware for ydx/router;
-// HTTPMiddleware exposes the same behavior through the standard net/http middleware shape. | 它可并发
-// 安全使用。首选 HTTP 入口是面向 ydx/router 的 Middleware；HTTPMiddleware 以标准 net/http 中间件
-// 形态暴露相同行为。
+// It is safe for concurrent use. The HTTP middlewares live in the ydx/auth/router adapter module;
+// this type exposes the transport-neutral seams they build on: Validate, VerifyCSRF, RotateIfDue,
+// Principal and Cookie. | 它可并发安全使用。HTTP 中间件位于 ydx/auth/router 适配模块；本类型提供
+// 它们所依赖的与传输无关的接缝：Validate、VerifyCSRF、RotateIfDue、Principal 与 Cookie。
 type SessionManager struct {
 	// store persists sessions. | store 持久化会话。
 	store SessionStore
@@ -139,9 +262,7 @@ func NewSessionManager(store SessionStore, users UserStore, config SessionConfig
 	if config.Path == "" {
 		config.Path = def.Path
 	}
-	if config.SameSite == 0 {
-		// The zero value selects the documented Lax default instead of an omitted attribute. | 零值选择
-		// 文档约定的 Lax 默认值，而不是省略该属性。
+	if config.SameSite == SameSiteDefault {
 		config.SameSite = def.SameSite
 	}
 	if config.CSRFHeader == "" {
@@ -156,12 +277,12 @@ func NewSessionManager(store SessionStore, users UserStore, config SessionConfig
 	if config.TouchInterval <= 0 {
 		config.TouchInterval = def.TouchInterval
 	}
-	if !config.HTTPOnly && config.SameSite != http.SameSiteNoneMode {
+	if !config.HTTPOnly && config.SameSite != SameSiteNone {
 		// HTTPOnly is the safe default; an explicit false is preserved only for a deliberate scheme. | HTTPOnly
 		// 是安全默认值；只有有意的方案才保留显式 false。
 		config.HTTPOnly = true
 	}
-	if config.SameSite == http.SameSiteNoneMode && !config.Secure {
+	if config.SameSite == SameSiteNone && !config.Secure {
 		return nil, errs.Detail(ErrInvalidConfig, "SameSite=None requires Secure | SameSite=None 需要 Secure")
 	}
 	return &SessionManager{store: store, users: users, config: config}, nil
@@ -181,8 +302,9 @@ func (m *SessionManager) SetPrincipalBuilder(fn func(ctx context.Context, user *
 // now returns the current UTC time. | now 返回当前 UTC 时间。
 func (m *SessionManager) now() time.Time { return Now(m.clock) }
 
-// Create starts a new session for userID. | Create 为 userID 创建新会话。
-func (m *SessionManager) Create(ctx context.Context, userID, clientID string, r *http.Request, amr []string, acr string) (*Session, error) {
+// Create starts a new session for userID. client may be nil when the transport has no client
+// metadata. | Create 为 userID 创建新会话。传输没有客户端元数据时 client 可为空。
+func (m *SessionManager) Create(ctx context.Context, userID, clientID string, client *ClientInfo, amr []string, acr string) (*Session, error) {
 	if userID == "" {
 		return nil, errs.Detail(ErrInvalidRequest, "user id is empty | 用户 ID 为空")
 	}
@@ -214,10 +336,10 @@ func (m *SessionManager) Create(ctx context.Context, userID, clientID string, r 
 	if m.config.IdleTimeout > 0 {
 		session.IdleExpiresAt = now.Add(m.config.IdleTimeout)
 	}
-	if r != nil {
-		session.IP = requestIP(r)
-		session.UserAgent = r.UserAgent()
-		session.DeviceID = r.Header.Get("X-Device-ID")
+	if client != nil {
+		session.IP = client.IP
+		session.UserAgent = client.UserAgent
+		session.DeviceID = client.DeviceID
 	}
 	if m.config.MaxSessions > 0 {
 		if err := m.enforceMaxSessions(ctx, userID, now); err != nil {
@@ -323,126 +445,6 @@ func (m *SessionManager) Validate(ctx context.Context, id string) (*Session, err
 	return session, nil
 }
 
-// ValidateRequest validates the session cookie of r. | ValidateRequest 校验 r 的会话 Cookie。
-func (m *SessionManager) ValidateRequest(ctx context.Context, r *http.Request) (*Session, error) {
-	if r == nil {
-		return nil, ErrSessionNotFound
-	}
-	cookie, err := r.Cookie(m.config.CookieName)
-	if err != nil || cookie.Value == "" {
-		return nil, ErrSessionNotFound
-	}
-	return m.Validate(ctx, cookie.Value)
-}
-
-// Rotate replaces oldID with a fresh session identifier, preserving the user and attributes. | Rotate
-// 用新的会话标识替换 oldID，保留用户与属性。
-//
-// Callers must set the returned cookie; the old identifier is revoked immediately. Explicit rotation
-// also issues a fresh CSRF secret. Automatic rotation performed by the middleware preserves the
-// secret so CSRF tokens already handed to the client stay valid for the rest of the request. | 调用方
-// 必须设置返回的 Cookie；旧标识立即被撤销。显式轮换还会生成新的 CSRF 密钥。中间件执行的自动轮换
-// 保留原密钥，使已下发给客户端的 CSRF 令牌在本次请求余下流程中继续有效。
-func (m *SessionManager) Rotate(ctx context.Context, oldID string) (*Session, error) {
-	return m.rotate(ctx, oldID, false)
-}
-
-// rotate replaces oldID; preserveCSRF keeps the existing CSRF secret. It serializes per session so
-// concurrent requests cannot create two replacement sessions. | rotate 替换 oldID；preserveCSRF 保留
-// 既有 CSRF 密钥。它按会话串行化，避免并发请求创建两个替代会话。
-func (m *SessionManager) rotate(ctx context.Context, oldID string, preserveCSRF bool) (*Session, error) {
-	if oldID == "" {
-		return nil, errs.Detail(ErrSessionNotFound, "session id is empty | 会话 ID 为空")
-	}
-	probe, err := m.store.GetSession(ctx, oldID)
-	if err != nil {
-		return nil, err
-	}
-	unlockUser := m.lockUser(probe.UserID)
-	defer unlockUser()
-	unlock := m.lockSession(oldID)
-	defer unlock()
-	now := m.now()
-	old, err := m.store.GetSession(ctx, oldID)
-	if err != nil {
-		return nil, err
-	}
-	if old.RevokedAt != nil || !old.Active(now) {
-		return nil, ErrSessionExpired
-	}
-	authTime := old.AuthenticatedAt
-	if authTime.IsZero() {
-		authTime = old.CreatedAt
-	}
-	newID, err := RandomToken(32)
-	if err != nil {
-		return nil, err
-	}
-	csrf := old.CSRFSecret
-	if !preserveCSRF {
-		csrf, err = RandomToken(32)
-		if err != nil {
-			return nil, err
-		}
-	}
-	revoked := now
-	old.RevokedAt = &revoked
-	old.RevokeReason = "rotated"
-	old.UpdatedAt = now
-	if err := m.store.UpdateSession(ctx, old); err != nil {
-		return nil, err
-	}
-	rotated := old.Clone()
-	rotated.ID = newID
-	rotated.CSRFSecret = csrf
-	rotated.CreatedAt = now
-	rotated.AuthenticatedAt = authTime
-	rotated.UpdatedAt = now
-	rotated.LastSeenAt = now
-	rotated.RevokedAt = nil
-	rotated.RevokeReason = ""
-	rotated.ExpiresAt = now.Add(m.config.AbsoluteTimeout)
-	if m.config.IdleTimeout > 0 {
-		rotated.IdleExpiresAt = now.Add(m.config.IdleTimeout)
-	}
-	if err := m.store.CreateSession(ctx, rotated); err != nil {
-		return nil, err
-	}
-	return rotated, nil
-}
-
-// rotationDue reports whether session exceeded the configured rotation age. | rotationDue 报告会话是否
-// 已超过配置的轮换年龄。
-func (m *SessionManager) rotationDue(session *Session, now time.Time) bool {
-	if session == nil || m.config.RotateAfter <= 0 || session.CreatedAt.IsZero() {
-		return false
-	}
-	return now.Sub(session.CreatedAt) >= m.config.RotateAfter
-}
-
-// rotateIfDue rotates session when it is old enough, reports failures to opts, and writes the new
-// cookie through setCookie. A failed rotation leaves the validated session in use. | rotateIfDue 在
-// 会话足够旧时轮换，把失败上报给 opts，并通过 setCookie 写回新 Cookie。轮换失败时继续使用已校验会话。
-func (m *SessionManager) rotateIfDue(ctx context.Context, session *Session, opts SessionMiddlewareOptions, setCookie func(*http.Cookie)) *Session {
-	if !m.rotationDue(session, m.now()) {
-		return session
-	}
-	rotated, err := m.rotate(ctx, session.ID, true)
-	if err != nil {
-		// A concurrent request already rotated or revoked the session; that is not an operational
-		// failure and the validated session remains authoritative for this request. | 并发请求已完成
-		// 轮换或撤销；这不是运行故障，本次请求继续使用已校验会话。
-		if !errorsIsSessionExpired(err) && opts.RotateErrorHandler != nil {
-			opts.RotateErrorHandler(err)
-		}
-		return session
-	}
-	if setCookie != nil {
-		setCookie(m.Cookie(rotated))
-	}
-	return rotated
-}
-
 // Revoke marks a session revoked. | Revoke 标记会话已撤销。
 func (m *SessionManager) Revoke(ctx context.Context, id, reason string) error {
 	unlock := m.lockSession(id)
@@ -502,315 +504,7 @@ func (m *SessionManager) List(ctx context.Context, userID string) ([]*Session, e
 	return m.store.ListSessionsByUser(ctx, userID)
 }
 
-// Cookie returns the Set-Cookie value for session. | Cookie 返回 session 的 Set-Cookie 值。
-func (m *SessionManager) Cookie(session *Session) *http.Cookie {
-	if session == nil {
-		return m.ClearCookie()
-	}
-	// A zero ExpiresAt means the session has no absolute deadline (see Session.Active); such a
-	// session must stay a browser-session cookie instead of being deleted by MaxAge -1. | ExpiresAt
-	// 为零表示会话没有绝对期限（见 Session.Active）；此类会话必须保持浏览器会话 Cookie，不能被
-	// MaxAge -1 删除。
-	maxAge := 0
-	if !session.ExpiresAt.IsZero() {
-		maxAge = int(session.ExpiresAt.Sub(m.now()).Seconds())
-		if maxAge <= 0 {
-			maxAge = -1
-		}
-	}
-	return &http.Cookie{
-		Name:     m.config.CookieName,
-		Value:    session.ID,
-		Path:     m.config.Path,
-		Domain:   m.config.Domain,
-		Expires:  session.ExpiresAt,
-		MaxAge:   maxAge,
-		HttpOnly: m.config.HTTPOnly,
-		Secure:   m.config.Secure,
-		SameSite: m.config.SameSite,
-	}
-}
-
-// ClearCookie returns an expired cookie that removes the session from the browser. | ClearCookie 返回使浏览器删除会话的过期 Cookie。
-func (m *SessionManager) ClearCookie() *http.Cookie {
-	return &http.Cookie{
-		Name:     m.config.CookieName,
-		Value:    "",
-		Path:     m.config.Path,
-		Domain:   m.config.Domain,
-		MaxAge:   -1,
-		Expires:  time.Unix(1, 0).UTC(),
-		HttpOnly: m.config.HTTPOnly,
-		Secure:   m.config.Secure,
-		SameSite: m.config.SameSite,
-	}
-}
-
-// CSRFToken returns the synchronizer token of session. | CSRFToken 返回 session 的同步器令牌。
-func (m *SessionManager) CSRFToken(session *Session) string {
-	if session == nil {
-		return ""
-	}
-	return session.CSRFSecret
-}
-
-// VerifyCSRF reports whether token matches the session CSRF secret in constant time. | VerifyCSRF 以常量时间报告 token 是否匹配会话 CSRF 密钥。
-func (m *SessionManager) VerifyCSRF(session *Session, token string) bool {
-	if session == nil || session.CSRFSecret == "" || token == "" {
-		return false
-	}
-	return subtle.ConstantTimeCompare([]byte(session.CSRFSecret), []byte(token)) == 1
-}
-
-// csrfFromRequest extracts the CSRF token from the configured header or form field. | csrfFromRequest 从配置的请求头或表单字段提取 CSRF 令牌。
-func (m *SessionManager) csrfFromRequest(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if token := r.Header.Get(m.config.CSRFHeader); token != "" {
-		return token
-	}
-	if r.Form != nil {
-		return r.Form.Get(m.config.CSRFParam)
-	}
-	if err := r.ParseForm(); err == nil {
-		return r.Form.Get(m.config.CSRFParam)
-	}
-	return ""
-}
-
-// Principal returns the principal for a validated session. | Principal 返回已校验会话的主体。
-func (m *SessionManager) Principal(ctx context.Context, session *Session) (*Principal, error) {
-	user, err := m.users.GetUser(ctx, session.UserID)
-	if err != nil {
-		return nil, err
-	}
-	if err := user.CanLogin(m.now()); err != nil {
-		return nil, err
-	}
-	if m.buildPrincipal != nil {
-		return m.buildPrincipal(ctx, user, session)
-	}
-	return DefaultPrincipal(user, session), nil
-}
-
-// DefaultPrincipal projects user and session into a principal. | DefaultPrincipal 把用户与会话投影为主体。
-func DefaultPrincipal(user *User, session *Session) *Principal {
-	if user == nil {
-		return nil
-	}
-	p := &Principal{
-		Subject:       user.ID,
-		Email:         user.Email,
-		EmailVerified: user.EmailVerified,
-		Username:      user.Username,
-		DisplayName:   user.DisplayName,
-	}
-	if session != nil {
-		authTime := session.AuthenticatedAt
-		if authTime.IsZero() {
-			authTime = session.CreatedAt
-		}
-		p.AuthTime = authTime
-		p.SessionID = session.ID
-		p.AMR = append([]string(nil), session.AMR...)
-		p.ACR = session.ACR
-		p.ClientID = session.ClientID
-		p.ExpiresAt = session.ExpiresAt
-		p.IssuedAt = session.CreatedAt
-	}
-	return p
-}
-
-// requestIP extracts the direct peer address of r without trusting forwarding headers. | requestIP
-// 提取 r 的直接对端地址，不信任转发头。
-func requestIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
-}
-
-// SessionMiddlewareOptions configures the session middleware. | SessionMiddlewareOptions 配置会话中间件。
-type SessionMiddlewareOptions struct {
-	// RequireSession rejects anonymous requests with 401 when true. | RequireSession 为 true 时以 401 拒绝匿名请求。
-	RequireSession bool
-	// EnforceCSRF rejects unsafe methods without a matching CSRF token. | EnforceCSRF 拒绝缺少匹配 CSRF 令牌的非安全方法。
-	EnforceCSRF bool
-	// ErrorHandler renders failures for ydx/router. | ErrorHandler 为 ydx/router 渲染失败响应。
-	ErrorHandler func(c *router.Ctx, err error)
-	// RotateErrorHandler observes automatic rotation failures after a session was validated. The
-	// request still proceeds with the validated session; benign concurrent-expiry errors are not
-	// reported. | RotateErrorHandler 观察会话通过校验后的自动轮换失败。请求仍使用已校验会话继续；
-	// 并发过期等良性错误不会上报。
-	RotateErrorHandler func(err error)
-}
-
-// Middleware returns a native ydx/router middleware that resolves the session cookie. | Middleware
-// 返回解析会话 Cookie 的原生 ydx/router 中间件。
-//
-// The principal is stored in the request context and in the router context under a private key, so
-// handlers can use PrincipalFromRequest or PrincipalFromCtx. | 主体存入请求上下文，并以私有键存入
-// 路由上下文，处理器可用 PrincipalFromRequest 或 PrincipalFromCtx 读取。
-func (m *SessionManager) Middleware(opts SessionMiddlewareOptions) router.Middleware {
-	return func(c *router.Ctx) {
-		session, err := m.ValidateRequest(c.Request.Context(), c.Request)
-		if err != nil {
-			if !opts.RequireSession && (err == ErrSessionNotFound || errorsIsSessionExpired(err)) {
-				c.Next()
-				return
-			}
-			m.failRouter(c, opts, err)
-			return
-		}
-		if opts.EnforceCSRF && isUnsafeMethod(c.Request.Method) && !m.VerifyCSRF(session, m.csrfFromRequest(c.Request)) {
-			m.failRouter(c, opts, ErrForbidden)
-			return
-		}
-		session = m.rotateIfDue(c.Request.Context(), session, opts, func(cookie *http.Cookie) {
-			c.SetCookie(cookie)
-		})
-		principal, err := m.Principal(c.Request.Context(), session)
-		if err != nil {
-			m.failRouter(c, opts, err)
-			return
-		}
-		c.Request = c.Request.WithContext(ContextWithPrincipal(c.Request.Context(), principal))
-		c.Set(sessionContextKey, session)
-		c.Set(principalContextKey, principal)
-		c.Next()
-	}
-}
-
-// HTTPMiddleware returns the standard net/http middleware equivalent of Middleware. | HTTPMiddleware
-// 返回与 Middleware 等价的标准 net/http 中间件。
-func (m *SessionManager) HTTPMiddleware(opts SessionMiddlewareOptions) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			session, err := m.ValidateRequest(r.Context(), r)
-			if err != nil {
-				if !opts.RequireSession && (err == ErrSessionNotFound || errorsIsSessionExpired(err)) {
-					next.ServeHTTP(w, r)
-					return
-				}
-				writeHTTPError(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
-			if opts.EnforceCSRF && isUnsafeMethod(r.Method) && !m.VerifyCSRF(session, m.csrfFromRequest(r)) {
-				writeHTTPError(w, http.StatusForbidden, "forbidden")
-				return
-			}
-			session = m.rotateIfDue(r.Context(), session, opts, func(cookie *http.Cookie) {
-				http.SetCookie(w, cookie)
-			})
-			principal, err := m.Principal(r.Context(), session)
-			if err != nil {
-				writeHTTPError(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
-			next.ServeHTTP(w, r.WithContext(ContextWithPrincipal(r.Context(), principal)))
-		})
-	}
-}
-
-// failRouter renders a middleware failure and aborts the remaining chain. | failRouter 渲染中间件失败并终止后续调用链。
-func (m *SessionManager) failRouter(c *router.Ctx, opts SessionMiddlewareOptions, err error) {
-	// ydx/router keeps dispatching after a middleware returns without Next, so denial must abort
-	// explicitly or the protected handler still runs. | ydx/router 在中间件不调用 Next 直接返回后仍会
-	// 继续调度，因此拒绝必须显式终止，否则受保护处理器仍会执行。
-	if c != nil {
-		c.Abort()
-	}
-	if opts.ErrorHandler != nil {
-		opts.ErrorHandler(c, err)
-		return
-	}
-	status := http.StatusUnauthorized
-	switch {
-	case errors.Is(err, ErrForbidden):
-		status = http.StatusForbidden
-	case errors.Is(err, ErrAccountDisabled), errors.Is(err, ErrAccountPending):
-		status = http.StatusUnauthorized
-	}
-	_ = c.JSON(status, map[string]string{"error": http.StatusText(status)})
-}
-
 // errorsIsSessionExpired reports whether err is an expiry or revocation failure. | errorsIsSessionExpired 报告 err 是否为过期或撤销失败。
 func errorsIsSessionExpired(err error) bool {
 	return errors.Is(err, ErrSessionExpired) || errors.Is(err, ErrSessionRevoked) || errors.Is(err, ErrSessionNotFound)
-}
-
-// isUnsafeMethod reports whether method changes state. | isUnsafeMethod 报告 method 是否改变状态。
-func isUnsafeMethod(method string) bool {
-	switch strings.ToUpper(method) {
-	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-		return true
-	}
-	return false
-}
-
-// sessionContextKey and principalContextKey are the router context keys used by Middleware. | sessionContextKey
-// 与 principalContextKey 是 Middleware 使用的路由上下文键。
-const (
-	sessionContextKey   = "auth.session"
-	principalContextKey = "auth.principal"
-)
-
-// PrincipalFromCtx returns the principal stored by Middleware. | PrincipalFromCtx 返回 Middleware 存储的主体。
-func PrincipalFromCtx(c *router.Ctx) (*Principal, bool) {
-	if c == nil {
-		return nil, false
-	}
-	if value, ok := c.Get(principalContextKey); ok {
-		if p, ok := value.(*Principal); ok && p != nil {
-			return p, true
-		}
-	}
-	return PrincipalFromRequest(c.Request)
-}
-
-// SessionFromCtx returns the session stored by Middleware. | SessionFromCtx 返回 Middleware 存储的会话。
-func SessionFromCtx(c *router.Ctx) (*Session, bool) {
-	if c == nil {
-		return nil, false
-	}
-	value, ok := c.Get(sessionContextKey)
-	if !ok {
-		return nil, false
-	}
-	session, ok := value.(*Session)
-	return session, ok && session != nil
-}
-
-// CSRFHash returns a stable HMAC of value under key; it is useful for binding CSRF tokens to a
-// session without storing the raw secret in cookies. | CSRFHash 返回 key 下 value 的稳定 HMAC；
-// 用于在不把原始密钥写入 Cookie 的前提下把 CSRF 令牌绑定到会话。
-func CSRFHash(key, value string) string {
-	mac := hmac.New(sha256.New, []byte(key))
-	mac.Write([]byte(value))
-	return hexLower(mac.Sum(nil))
-}
-
-// hexLower encodes b as lowercase hexadecimal without importing encoding/hex callers might not
-// expect. | hexLower 把 b 编码为小写十六进制。
-func hexLower(b []byte) string {
-	const digits = "0123456789abcdef"
-	out := make([]byte, len(b)*2)
-	for i, v := range b {
-		out[i*2] = digits[v>>4]
-		out[i*2+1] = digits[v&0x0f]
-	}
-	return string(out)
-}
-
-// writeHTTPError writes a compact JSON error body. | writeHTTPError 写入紧凑 JSON 错误体。
-func writeHTTPError(w http.ResponseWriter, status int, message string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte(`{"error":"` + message + `"}`))
 }

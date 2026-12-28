@@ -35,7 +35,7 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
   依赖基准专用库。基准模块的包名同样等于目录名。
 - 产品模块：`errs`、`sysinfo`、`gc`、`buffpool`、`pool`、`protocol`、`nodeid`、`base64`、`json`、`xml`、`afs`、
   `config`、`log`、`regexpx`、`router`、`gorm`、`redis`、`asynq`、`cron`、`cache`、`client`、`client/waf`、`client/sse`、`sse`、`websocket`、
-  `webtransport`、`realtime`、`render`、`i18n`、`openapi`、`openapi/ydrouter`、`auth`、`authstore`、`captcha`、`guomi`、
+  `webtransport`、`realtime`、`render`、`i18n`、`openapi`、`openapi/ydrouter`、`auth`、`auth/router`、`authstore`、`captcha`、`guomi`、
   `workflow`、`waf`、`raft`、`rdma`、`wal`、`wal/zstd`、`wal/uring`、`wal/cronbackup`、`wal/legacy`、`middleware` 及
   `middleware/{accesslog,asyncafter,compress,cors,ratelimit,recovery,requestid,reqlog}`。
 - `auth` 是认证与权限工具集模块，子包共享一个 `go.mod`，并按领域分组：
@@ -43,9 +43,16 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
   `auth/directory/{ldap,scim,ntlm}`、`auth/mfa/{otp,webauthn}`、`auth/authz/rbac`、
   `auth/keymgmt/{kms,kmip}`、`auth/crypto/xmlsig`、`auth/identity/cn`。**不得新增平铺子包**：
   新包必须放入上述领域目录之一；目录名必须等于包名，且每个带实现的子包必须有同名主文件；
-  模块根目录提供 `docs.go`、`go.mod`、`go.sum`。`repotest` 会校验该布局。所有 HTTP 处理器以
-  `ydx/router` 为原生入口（`HandleRaw` 或 `router.HandlerFunc`），同时保持 `http.Handler`
-  兼容；不得反向依赖 `yd`。原根目录 `jwt` 模块的实现已迁入 `auth/token/jwt`。`auth/token/jwt`
+  模块根目录提供 `docs.go`、`go.mod`、`go.sum`。`repotest` 会校验该布局。**HTTP 适配独立为
+  `auth/router` 模块**：auth 核心与各领域包保持传输无关，不 import `ydx/router` 或 `net/http`
+  作为业务依赖；YD 路由与原生 `net/http` 的中间件、处理器、Cookie 转换、请求上下文读取集中
+  在 `auth/router`，其它路由框架可绑定核心的 `Validate`/`VerifyCSRF`/`RotateIfDue`/`Principal`
+  与 `ContextWithPrincipal`/`ContextWithSession` 接缝自行集成。根 `auth` 包按职责拆分文件
+  （`user.go`、`principal.go`、`session_*.go`、`store_memory_*.go`、`password_*.go`、
+  `service_*.go`），单个实现文件保持在约 600 行以内；`auth/router` 的子包镜像 auth 领域路径，
+  例如 `auth/router/authz/rbac` 对应 `auth/authz/rbac`、`auth/router/token/jwt` 对应
+  `auth/token/jwt`。不得反向依赖 `yd`。原根目录
+  `jwt` 模块的实现已迁入 `auth/token/jwt`。`auth/token/jwt`
   的互操作测试可使用 `github.com/golang-jwt/jwt/v5` 作为仅测试对照，不得进入非测试代码；
   `auth` 依赖已发布的 `ydx/base64` v0.1.14、`ydx/json` v0.1.18（修复原生解码器字符串 arena
   越界、fast-struct 解码计划缓存污染与浮点编码差异）与 `ydx/xml` v0.1.2。`auth v0.1.4` 包含
@@ -218,8 +225,9 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
 
 - YD 路由：`router.Middleware`、`router.HandlerFunc`、`router.Adapt`。
 - 原生 `net/http`：`router.Adapt(next, mw...)`；各插件提供
-  `Middleware(...) func(http.Handler) http.Handler`；`auth/token/jwt` 提供
-  `HTTPMiddleware` / `FromRequest`，`sse` 提供 `HTTPHandler`，
+  `Middleware(...) func(http.Handler) http.Handler`；`auth/router` 提供
+  `HTTPMiddleware`、`RequireAccessHTTP`、`PrincipalFromRequest` 与
+  `auth/router/token/jwt` 的 `HTTPMiddleware` / `FromRequest`，`sse` 提供 `HTTPHandler`，
   `websocket` 提供 `HtmxHTTPHandler`，`waf` 提供 `HTTPMiddleware`。
 - 原生适配器只新增入口，不得改变 YD 入口的每请求路径。
 

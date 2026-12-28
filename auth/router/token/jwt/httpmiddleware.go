@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	corejwt "github.com/shibingli/ydx/auth/token/jwt"
 	"github.com/shibingli/ydx/errs"
 )
 
@@ -13,7 +14,7 @@ import (
 type HTTPMiddlewareOptions struct {
 	// KeyFunc resolves the verification key; a nil KeyFunc fails every request. | KeyFunc
 	// 解析校验密钥；为空时每个请求都失败。
-	KeyFunc KeyFunc
+	KeyFunc corejwt.KeyFunc
 	// ErrorHandler renders the failure; nil means 401 with a short plain-text body. | ErrorHandler
 	// 负责输出失败响应；为空表示返回 401 与简短纯文本正文。
 	ErrorHandler func(http.ResponseWriter, error)
@@ -21,7 +22,7 @@ type HTTPMiddlewareOptions struct {
 	// 指定 token 的读取位置；可用形式与 Middleware 一致。
 	TokenLookup string
 	// ParseOptions is forwarded to Parse verbatim. | ParseOptions 原样转发给 Parse。
-	ParseOptions ParseOptions
+	ParseOptions corejwt.ParseOptions
 }
 
 // httpTokenKey is the private request-context key for the verified token. | httpTokenKey 是
@@ -31,12 +32,10 @@ type httpTokenKey struct{}
 // HTTPMiddleware verifies the token of a request for a plain net/http server. | HTTPMiddleware
 // 为原生 net/http 服务端校验请求携带的令牌。
 //
-// It is the native counterpart of Middleware: TokenLookup accepts the same forms, failures are
-// reported through errors.Is-compatible sentinels, and a successful token is stored in the
-// request context for FromRequest. The YD path keeps its own lookup closures, so this adapter
-// adds no overhead to router.Middleware. | 它是 Middleware 的原生对应物：TokenLookup 接受相同
-// 的形式，失败通过可用 errors.Is 判定的哨兵上报，成功的令牌存入请求上下文供 FromRequest 读取。
-// YD 路径保留自己的提取闭包，因此该适配器不会给 router.Middleware 增加开销。
+// It is the native counterpart of Middleware: TokenLookup accepts the same forms, failures are reported
+// through errors.Is-compatible sentinels declared by the core package, and a successful token is stored in
+// the request context for FromRequest. | 它是 Middleware 的原生对应物：TokenLookup 接受相同的形式，
+// 失败通过核心包声明的、可用 errors.Is 判定的哨兵上报，成功的令牌存入请求上下文供 FromRequest 读取。
 func HTTPMiddleware(o HTTPMiddlewareOptions) func(http.Handler) http.Handler {
 	lookup, lookupErr := parseTokenLookupRequest(o.TokenLookup)
 	handle := o.ErrorHandler
@@ -51,15 +50,15 @@ func HTTPMiddleware(o HTTPMiddlewareOptions) func(http.Handler) http.Handler {
 				return
 			}
 			if keyFn == nil {
-				handle(w, ErrNoKeyFunc)
+				handle(w, corejwt.ErrNoKeyFunc)
 				return
 			}
 			raw, ok := lookup(r)
 			if !ok {
-				handle(w, ErrTokenNotFound)
+				handle(w, corejwt.ErrTokenNotFound)
 				return
 			}
-			tok, err := Parse(raw, keyFn, o.ParseOptions)
+			tok, err := corejwt.Parse(raw, keyFn, o.ParseOptions)
 			if err != nil {
 				handle(w, err)
 				return
@@ -70,13 +69,13 @@ func HTTPMiddleware(o HTTPMiddlewareOptions) func(http.Handler) http.Handler {
 	}
 }
 
-// FromRequest returns the verified *Token stored by HTTPMiddleware. | FromRequest 返回
-// HTTPMiddleware 存入的已校验 *Token。
-func FromRequest(r *http.Request) (*Token, bool) {
+// FromRequest returns the verified *corejwt.Token stored by HTTPMiddleware. | FromRequest 返回
+// HTTPMiddleware 存入的已校验 *corejwt.Token。
+func FromRequest(r *http.Request) (*corejwt.Token, bool) {
 	if r == nil {
 		return nil, false
 	}
-	tok, ok := r.Context().Value(httpTokenKey{}).(*Token)
+	tok, ok := r.Context().Value(httpTokenKey{}).(*corejwt.Token)
 	return tok, ok && tok != nil
 }
 
@@ -100,21 +99,21 @@ func parseTokenLookupRequest(spec string) (func(*http.Request) (string, bool), e
 			name, prefix = rest[:i], rest[i+1:]
 		}
 		if name == "" {
-			return nil, errs.Detail(ErrBadTokenLookup, "empty header name | 头部名称为空")
+			return nil, errs.Detail(corejwt.ErrBadTokenLookup, "empty header name | 头部名称为空")
 		}
 		return func(r *http.Request) (string, bool) {
 			return headerToken(r.Header.Get(name), prefix)
 		}, nil
 	case "query":
 		if rest == "" {
-			return nil, errs.Detail(ErrBadTokenLookup, "empty query name | 查询参数名为空")
+			return nil, errs.Detail(corejwt.ErrBadTokenLookup, "empty query name | 查询参数名为空")
 		}
 		return func(r *http.Request) (string, bool) {
 			return nonEmptyToken(r.URL.Query().Get(rest))
 		}, nil
 	case "cookie":
 		if rest == "" {
-			return nil, errs.Detail(ErrBadTokenLookup, "empty cookie name | Cookie 名为空")
+			return nil, errs.Detail(corejwt.ErrBadTokenLookup, "empty cookie name | Cookie 名为空")
 		}
 		return func(r *http.Request) (string, bool) {
 			c, err := r.Cookie(rest)

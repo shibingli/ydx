@@ -1,6 +1,6 @@
-// Package jwt implements JWT (RFC 7519) signing, verification and HTTP middleware,
+// Package jwt implements JWT (RFC 7519) signing, verification and claim validation,
 // with a validation path that never reflects and never builds a map of the claims.
-// | Package jwt 实现 JWT（RFC 7519）的签发、校验与 HTTP 中间件，其校验路径既不使用反射，
+// | Package jwt 实现 JWT（RFC 7519）的签发、校验与声明验证，其校验路径既不使用反射，
 // 也不构造声明 map。
 //
 // The design follows the framework rule that a decision about a claim must be taken on
@@ -26,15 +26,18 @@
 // ErrSignatureInvalid, which closes the classic algorithm-confusion attack. | 永不接受
 // "none"；密钥族不符一律以 ErrSignatureInvalid 拒绝，从而封堵经典的算法混淆攻击。
 //
-// Both middleware entry points share the same token lookup and Parse path: Middleware
-// stores the token in a router.Ctx, while HTTPMiddleware stores it in the request
-// context for plain net/http servers. | 两个中间件入口共享同一套 token 提取与 Parse 路径：
-// Middleware 把 token 存入 router.Ctx，HTTPMiddleware 为原生 net/http 服务端把它存入请求上下文。
+// HTTP adapters live in the separate module github.com/shibingli/ydx/auth/router/token/jwt:
+// YD router middleware and native net/http middleware are implemented there on top of
+// Parse, so this package stays transport-neutral.
+// | HTTP 适配器位于独立模块 github.com/shibingli/ydx/auth/router/token/jwt：YD 路由中间件与原生
+// net/http 中间件都在该模块内基于 Parse 实现，因此本包保持传输无关。
 //
 // Typical usage | 典型用法：
 //
-//	r.Use(jwt.Middleware(jwt.MiddlewareOptions{KeyFunc: keyFn}))
-//
-//	// plain net/http | 原生 net/http
-//	handler := jwt.HTTPMiddleware(jwt.HTTPMiddlewareOptions{KeyFunc: keyFn})(mux)
+//	tok, err := jwt.Parse(token, keyFn, jwt.ParseOptions{ValidAlgs: []jwt.Alg{jwt.HS256}})
+//	if err != nil {
+//		// Classify with errors.Is, for example jwt.ErrSignatureInvalid. | 用 errors.Is 分类，
+//		// 例如 jwt.ErrSignatureInvalid。
+//	}
+//	defer tok.Release()
 package jwt

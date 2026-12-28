@@ -529,6 +529,15 @@ var authDomains = map[string]bool{
 	"authz": true, "keymgmt": true, "crypto": true, "identity": true,
 }
 
+// authIntegrationModules lists standalone adapter modules that sit directly under auth/ and mirror
+// the core package layout without being part of the auth module. Packages inside those modules
+// follow the same directory-name-equals-package-name rule. | authIntegrationModules 列出直接位于
+// auth/ 下、镜像核心包布局但不属于 auth 模块的独立适配模块。这些模块内的子包同样遵循目录名等于包名
+// 的规则。
+var authIntegrationModules = map[string]bool{
+	"auth/router": true,
+}
+
 // TestAuthPackagesFollowDomainLayout enforces the auth/<domain>/<package> layout. | TestAuthPackagesFollowDomainLayout
 // 强制 auth/<domain>/<package> 布局；新包不得平铺在 auth/ 下。
 func TestAuthPackagesFollowDomainLayout(t *testing.T) {
@@ -544,6 +553,14 @@ func TestAuthPackagesFollowDomainLayout(t *testing.T) {
 			continue
 		}
 		parts := strings.Split(dir, "/")
+		if len(parts) >= 2 && authIntegrationModules[parts[0]+"/"+parts[1]] {
+			file := parseFile(t, fset, filepath.Join(root, filepath.FromSlash(rel)))
+			if file.Name.Name != path.Base(dir) {
+				t.Errorf("%s: package %q, want %q | 包名必须等于目录名", rel, file.Name.Name, path.Base(dir))
+			}
+			seen[dir] = true
+			continue
+		}
 		if len(parts) != 3 || parts[0] != "auth" || !authDomains[parts[1]] {
 			t.Errorf("%s: auth packages must live under auth/<domain>/<package> | auth 包必须位于领域目录下", rel)
 			continue
