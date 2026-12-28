@@ -11,7 +11,6 @@ import (
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/json"
-	"github.com/shibingli/ydx/router"
 )
 
 // testServer returns an OAuth server with one confidential client and one public device client. | testServer
@@ -326,17 +325,5 @@ func TestAuthorizationRequiresPKCE(t *testing.T) {
 	location, _ := url.Parse(resp.Header.Get("Location"))
 	if location.Query().Get("error") != ErrorInvalidRequest {
 		t.Fatalf("redirect = %s", location)
-	}
-}
-
-func TestRouterRegistration(t *testing.T) {
-	server, _, _ := testServer(t)
-	r := router.New()
-	server.Register(r)
-	req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("router metadata status = %d body=%s", w.Code, w.Body.String())
 	}
 }

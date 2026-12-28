@@ -212,7 +212,7 @@ func TestBrokerFullRouterLoginFlow(t *testing.T) {
 	service, _ := newTestAuthService(t)
 	broker := newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	authorization, loginCookies := loginRedirectWithCookies(t, r, "/auth/mock/login")
 	state := authorization.Query().Get("state")
@@ -306,7 +306,7 @@ func TestBrokerRejectsReusedUnknownAndCrossProviderState(t *testing.T) {
 		"other": mock.provider("other"),
 	}, nil)
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	authorization, loginCookies := loginRedirectWithCookies(t, r, "/auth/mock/login")
 	state := authorization.Query().Get("state")
@@ -347,7 +347,7 @@ func TestBrokerRejectsCallbackWithoutBindingCookie(t *testing.T) {
 	service, _ := newTestAuthService(t)
 	broker := newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	authorization := loginRedirect(t, r, "/auth/mock/login")
 	state := authorization.Query().Get("state")
@@ -365,7 +365,7 @@ func TestBrokerProviderErrorAndMissingCode(t *testing.T) {
 	service, _ := newTestAuthService(t)
 	broker := newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	authorization, loginCookies := loginRedirectWithCookies(t, r, "/auth/mock/login")
 	state := authorization.Query().Get("state")
@@ -400,7 +400,7 @@ func TestBrokerTokenFailureDoesNotLeakProviderBody(t *testing.T) {
 	service, _ := newTestAuthService(t)
 	broker := newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	authorization, loginCookies := loginRedirectWithCookies(t, r, "/auth/mock/login")
 	state := authorization.Query().Get("state")
@@ -446,7 +446,7 @@ func TestBrokerLinkByVerifiedEmail(t *testing.T) {
 		}
 	})
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	authorization, loginCookies := loginRedirectWithCookies(t, r, "/auth/mock/login")
 	state := authorization.Query().Get("state")
@@ -484,7 +484,7 @@ func TestBrokerNeverLinksUnverifiedEmail(t *testing.T) {
 		config.LinkByEmail = true
 	})
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	authorization, loginCookies := loginRedirectWithCookies(t, r, "/auth/mock/login")
 	state := authorization.Query().Get("state")
@@ -508,7 +508,7 @@ func TestBrokerCustomFailureHandlerAndNotFound(t *testing.T) {
 		}
 	})
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	recorder := serveHTTP(t, r, http.MethodGet, "/auth/mock/callback?code=code&state=unknown", nil)
 	if recorder.Code != http.StatusTeapot {
@@ -525,7 +525,7 @@ func TestBrokerCustomFailureHandlerAndNotFound(t *testing.T) {
 
 	defaultBroker := newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
 	defaultRouter := router.New()
-	defaultBroker.Register(defaultRouter, "/auth")
+	mountBroker(defaultRouter, defaultBroker, "/auth")
 	if recorder := serveHTTP(t, defaultRouter, http.MethodGet, "/auth/missing/login", nil); recorder.Code != http.StatusNotFound {
 		t.Fatalf("default unknown provider = %d, want 404", recorder.Code)
 	}
@@ -585,7 +585,7 @@ func TestBrokerBindingCookieSupportsParallelLogins(t *testing.T) {
 	service, _ := newTestAuthService(t)
 	broker := newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
 	r := router.New()
-	broker.Register(r, "/auth")
+	mountBroker(r, broker, "/auth")
 
 	first, firstCookies := loginRedirectWithCookies(t, r, "/auth/mock/login")
 	secondRecorder := serveHTTPWithCookies(t, r, http.MethodGet, "/auth/mock/login", nil, firstCookies)

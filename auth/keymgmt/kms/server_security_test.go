@@ -221,7 +221,7 @@ func TestServerSecurityPreflight(t *testing.T) {
 	expectStatus(t, denied, http.StatusForbidden)
 
 	r := router.New()
-	server.Register(r, "kms")
+	mountKMS(r, server, "kms")
 	routerRecorder := securedRequest(t, r, http.MethodOptions, "http://kms.example.com/kms/keys", nil, headers)
 	expectStatus(t, routerRecorder, http.StatusNoContent)
 	if got := routerRecorder.Header().Get("Access-Control-Allow-Origin"); got != "https://console.example.com" {

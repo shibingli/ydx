@@ -83,7 +83,7 @@ func expectErrorCode(t *testing.T, recorder *httptest.ResponseRecorder, code str
 func TestServerRouterEndToEnd(t *testing.T) {
 	server, _, clock := newTestHTTPPair(t, Config{ExportPolicy: ExportPolicy{AllowPrivate: false}}, ServerConfig{})
 	r := router.New()
-	server.Register(r, "kms")
+	mountKMS(r, server, "kms")
 
 	createRecorder := jsonRequest(t, r, http.MethodPost, "/kms/keys", createKeyJSON{
 		Type:       KeyTypeAES,

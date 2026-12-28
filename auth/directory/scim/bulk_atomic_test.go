@@ -139,7 +139,7 @@ func newBulkStoreEnv(t *testing.T, store Store, options Options) *testEnv {
 		t.Fatalf("New() error = %v", err)
 	}
 	engine := router.New()
-	server.Register(engine, "/scim")
+	mountSCIM(engine, server, "/scim")
 	return &testEnv{t: t, server: server, engine: engine, prefix: "/scim"}
 }
 

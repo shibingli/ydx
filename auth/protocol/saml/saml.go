@@ -15,8 +15,8 @@
 // 签名，重定向 SLO 消息必须携带可校验的查询签名。AllowUnsignedArtifactResolve 与
 // AllowUnsignedLogout 显式选择未签名兼容模式。
 //
-// The handlers use the ydx/router-native signature shape and are also valid net/http handlers. | 处理器
-// 使用 ydx/router 原生签名形状，同时也是合法的 net/http 处理器。
+// The handlers are net/http handlers; mount them through auth/router/protocol/saml or directly. | 处理器
+// 是 net/http 处理器，可经 auth/router/protocol/saml 或直接挂载。
 package saml
 
 import (

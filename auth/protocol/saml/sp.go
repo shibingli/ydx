@@ -11,7 +11,6 @@ import (
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/base64"
 	"github.com/shibingli/ydx/errs"
-	"github.com/shibingli/ydx/router"
 	"github.com/shibingli/ydx/xml"
 )
 
@@ -495,18 +494,6 @@ func (sp *ServiceProvider) MetadataHandler(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
-}
-
-// Register mounts ACS, SLO and metadata on a ydx/router Router. | Register 把 ACS、SLO 与元数据挂载到 ydx/router Router。
-func (sp *ServiceProvider) Register(r *router.Router, prefix string) {
-	if r == nil {
-		return
-	}
-	r.HandleRaw(http.MethodPost, prefix+sp.config.ACSPath, sp.ACS)
-	r.HandleRaw(http.MethodGet, prefix+sp.config.ACSPath, sp.ACS)
-	r.HandleRaw(http.MethodGet, prefix+sp.config.MetadataPath, sp.MetadataHandler)
-	r.HandleRaw(http.MethodGet, prefix+sp.config.SLOPath, sp.HandleSLO)
-	r.HandleRaw(http.MethodPost, prefix+sp.config.SLOPath, sp.HandleSLO)
 }
 
 // HTTPHandler returns a net/http handler for the SP endpoints. | HTTPHandler 返回 SP 端点的 net/http 处理器。

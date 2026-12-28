@@ -12,7 +12,6 @@ import (
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/base64"
 	"github.com/shibingli/ydx/errs"
-	"github.com/shibingli/ydx/router"
 	"github.com/shibingli/ydx/xml"
 )
 
@@ -759,19 +758,6 @@ func (idp *IdentityProvider) MetadataHandler(w http.ResponseWriter, r *http.Requ
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
-}
-
-// Register mounts SSO, SLO and metadata on a ydx/router Router. | Register 把 SSO、SLO 与元数据挂载到 ydx/router Router。
-func (idp *IdentityProvider) Register(r *router.Router, prefix string) {
-	if r == nil {
-		return
-	}
-	r.HandleRaw(http.MethodGet, prefix+idp.config.SSOPath, idp.HandleSSO)
-	r.HandleRaw(http.MethodPost, prefix+idp.config.SSOPath, idp.HandleSSO)
-	r.HandleRaw(http.MethodGet, prefix+idp.config.SLOPath, idp.HandleSLO)
-	r.HandleRaw(http.MethodPost, prefix+idp.config.SLOPath, idp.HandleSLO)
-	r.HandleRaw(http.MethodPost, prefix+idp.config.ARSPath, idp.HandleArtifactResolution)
-	r.HandleRaw(http.MethodGet, prefix+idp.config.MetadataPath, idp.MetadataHandler)
 }
 
 // HTTPHandler returns a net/http handler for the IdP endpoints. | HTTPHandler 返回 IdP 端点的 net/http 处理器。

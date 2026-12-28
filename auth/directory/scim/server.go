@@ -13,7 +13,6 @@ import (
 
 	"github.com/shibingli/ydx/errs"
 	ydxjson "github.com/shibingli/ydx/json"
-	"github.com/shibingli/ydx/router"
 )
 
 // Authorizer decides whether a request may perform action on resource. A nil Authorizer allows
@@ -263,58 +262,6 @@ func normalizePrefix(prefix string) string {
 		prefix = "/" + prefix
 	}
 	return strings.TrimRight(prefix, "/")
-}
-
-// Register mounts the SCIM endpoints on a ydx router below prefix. | Register 把 SCIM 端点挂载到
-// ydx 路由器 prefix 之下。
-//
-// Static .search routes take precedence over the :id routes because the router ranks static
-// segments above parameter segments. | 由于路由器将静态段排在参数段之前，静态 .search 路由优先于
-// :id 路由。
-func (s *Server) Register(r *router.Router, prefix string) {
-	if s == nil || r == nil {
-		return
-	}
-	mount := normalizePrefix(prefix)
-	register := func(method, path, route, param string) {
-		handler := s.routerHandler(mount, route, param)
-		r.Handle(method, mount+path, handler)
-	}
-	register(http.MethodGet, "/Users", routeUsersCollection, "")
-	register(http.MethodPost, "/Users", routeUsersCollection, "")
-	register(http.MethodPost, "/Users/.search", routeUsersSearch, "")
-	register(http.MethodGet, "/Users/:id", routeUser, "id")
-	register(http.MethodPut, "/Users/:id", routeUser, "id")
-	register(http.MethodPatch, "/Users/:id", routeUser, "id")
-	register(http.MethodDelete, "/Users/:id", routeUser, "id")
-	register(http.MethodGet, "/Groups", routeGroupsCollection, "")
-	register(http.MethodPost, "/Groups", routeGroupsCollection, "")
-	register(http.MethodPost, "/Groups/.search", routeGroupsSearch, "")
-	register(http.MethodGet, "/Groups/:id", routeGroup, "id")
-	register(http.MethodPut, "/Groups/:id", routeGroup, "id")
-	register(http.MethodPatch, "/Groups/:id", routeGroup, "id")
-	register(http.MethodDelete, "/Groups/:id", routeGroup, "id")
-	register(http.MethodGet, "/Me", routeMe, "")
-	register(http.MethodPut, "/Me", routeMe, "")
-	register(http.MethodPatch, "/Me", routeMe, "")
-	register(http.MethodGet, "/ServiceProviderConfig", routeServiceProviderConfig, "")
-	register(http.MethodGet, "/ResourceTypes", routeResourceTypes, "")
-	register(http.MethodGet, "/ResourceTypes/:name", routeResourceType, "name")
-	register(http.MethodGet, "/Schemas", routeSchemas, "")
-	register(http.MethodGet, "/Schemas/:urn", routeSchema, "urn")
-	register(http.MethodPost, "/Bulk", routeBulk, "")
-}
-
-// routerHandler adapts one SCIM route to a ydx router handler. | routerHandler 把一条 SCIM 路由
-// 适配为 ydx 路由器处理器。
-func (s *Server) routerHandler(prefix, route, param string) router.HandlerFunc {
-	return func(c *router.Ctx) {
-		id := ""
-		if param != "" {
-			id = c.ParamUnescaped(param)
-		}
-		s.serveRoute(c.Writer, withRequestPrefix(c.Request, prefix), route, id)
-	}
 }
 
 // HTTPHandler returns a native net/http handler mounted below prefix. | HTTPHandler 返回挂载在

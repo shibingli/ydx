@@ -15,7 +15,6 @@ import (
 	"github.com/shibingli/ydx/auth/protocol/oauth2"
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/json"
-	"github.com/shibingli/ydx/router"
 )
 
 // LoginResult is the successful federated login outcome passed to custom success
@@ -97,9 +96,9 @@ type BrokerConfig struct {
 }
 
 // Broker implements the provider-neutral authorization-code login flow and mounts
-// both ydx/router and native net/http handlers. Configure exported fields before
+// both the auth/router/protocol/federation adapter and native net/http handlers. Configure exported fields before
 // serving requests; concurrent configuration is not supported. | Broker 实现提供方无关的
-// 授权码登录流程，并同时挂载 ydx/router 与原生 net/http 处理器。请在开始服务前配置导出字段；
+// 授权码登录流程，并同时挂载 auth/router/protocol/federation 与原生 net/http 处理器。请在开始服务前配置导出字段；
 // 不支持并发修改配置。
 type Broker struct {
 	// Service is the ydx auth service. | Service 是 ydx auth 服务。
@@ -286,45 +285,6 @@ func (b *Broker) CallbackHandler(provider string) http.Handler {
 			b.fail(w, r, provider, err)
 		}
 	})
-}
-
-// Login handles a ydx/router login request with a :provider path parameter. | Login
-// 处理带 :provider 路径参数的 ydx/router 登录请求。
-func (b *Broker) Login(c *router.Ctx) {
-	if c == nil || c.Request == nil {
-		return
-	}
-	provider := c.Param("provider")
-	if err := b.login(c.Writer, c.Request, provider); err != nil {
-		b.fail(c.Writer, c.Request, provider, err)
-	}
-}
-
-// Callback handles a ydx/router callback request with a :provider path parameter. |
-// Callback 处理带 :provider 路径参数的 ydx/router 回调请求。
-func (b *Broker) Callback(c *router.Ctx) {
-	if c == nil || c.Request == nil {
-		return
-	}
-	provider := c.Param("provider")
-	if err := b.callback(c.Writer, c.Request, provider); err != nil {
-		b.fail(c.Writer, c.Request, provider, err)
-	}
-}
-
-// Register mounts {prefix}/:provider/login and {prefix}/:provider/callback on a
-// ydx/router router. Both GET and POST callbacks are registered for providers such
-// as Apple that use response_mode=form_post. | Register 在 ydx/router 路由上挂载
-// / {prefix}/:provider/login 与 {prefix}/:provider/callback。为 Apple 等使用
-// response_mode=form_post 的提供方同时注册 GET 与 POST 回调。
-func (b *Broker) Register(r *router.Router, prefix string) {
-	if r == nil || b == nil {
-		return
-	}
-	base := normalizePrefix(prefix)
-	r.GET(base+"/:provider/login", b.Login)
-	r.GET(base+"/:provider/callback", b.Callback)
-	r.POST(base+"/:provider/callback", b.Callback)
 }
 
 // HTTPHandler returns a native net/http handler mounting the same routes as

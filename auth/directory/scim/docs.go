@@ -75,9 +75,9 @@
 // # Server | 服务端
 //
 // The Server exposes /Users, /Groups, /Me, /Bulk, the discovery endpoints and the .search
-// endpoints. It is usable through ydx/router or plain net/http; both entries share one dispatch
+// endpoints. It is usable through auth/router/directory/scim or plain net/http; both entries share one dispatch
 // path, so behavior never diverges. | Server 提供 /Users、/Groups、/Me、/Bulk、发现端点与 .search
-// 端点。它既可通过 ydx/router 使用，也可用于原生 net/http；两个入口共享同一条分发路径，因此行为
+// 端点。它既可通过 auth/router/directory/scim 使用，也可用于原生 net/http；两个入口共享同一条分发路径，因此行为
 // 不会分叉。
 //
 //	store := scim.NewMemoryStore()

@@ -13,7 +13,6 @@ import (
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/json"
 	"github.com/shibingli/ydx/log"
-	"github.com/shibingli/ydx/router"
 )
 
 // Default endpoint paths. | 默认端点路径。
@@ -548,25 +547,6 @@ func limitFormBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
-}
-
-// Register mounts every endpoint on a ydx/router Router. | Register 把所有端点挂载到 ydx/router Router。
-func (s *Server) Register(r *router.Router) {
-	if r == nil {
-		return
-	}
-	r.HandleRaw(http.MethodGet, s.Path(s.config.AuthorizationPath), s.Authorize)
-	r.HandleRaw(http.MethodPost, s.Path(s.config.AuthorizationPath), s.Authorize)
-	r.HandleRaw(http.MethodPost, s.Path(s.config.TokenPath), s.Token)
-	r.HandleRaw(http.MethodPost, s.Path(s.config.IntrospectionPath), s.Introspect)
-	r.HandleRaw(http.MethodPost, s.Path(s.config.RevocationPath), s.Revoke)
-	r.HandleRaw(http.MethodGet, s.Path(s.config.MetadataPath), s.Metadata)
-	if !s.config.DisableDeviceFlow {
-		r.HandleRaw(http.MethodPost, s.Path(s.config.DeviceAuthorizationPath), s.DeviceAuthorization)
-		r.HandleRaw(http.MethodGet, s.Path(s.config.DeviceVerificationPath), s.DeviceVerification)
-		r.HandleRaw(http.MethodPost, s.Path(s.config.DeviceVerificationPath), s.DeviceVerification)
-	}
-	r.HandleRaw(http.MethodPost, s.Path(s.config.PARPath), s.PAR)
 }
 
 // HTTPHandler returns a complete net/http handler for every endpoint. | HTTPHandler 返回包含所有端点的 net/http 处理器。

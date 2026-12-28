@@ -248,8 +248,6 @@ func TestBrokerNativeHandlers(t *testing.T) {
 		t.Errorf("provider error status = %d", rec.Code)
 	}
 
-	broker.Login(nil)
-	broker.Callback(nil)
 	if rec := serveHTTP(t, broker.LoginHandler("mock"), http.MethodHead, "/login", nil); rec.Code != http.StatusFound {
 		t.Errorf("HEAD login status = %d", rec.Code)
 	}
@@ -271,7 +269,7 @@ func TestBrokerNativeHandlers(t *testing.T) {
 	if redirect.Query().Get("state") == "" {
 		t.Error("HTTPHandler login has no state")
 	}
-	broker.Register(nil, "/auth")
+	mountBroker(nil, broker, "/auth")
 }
 
 func TestBrokerLoginFailureModes(t *testing.T) {

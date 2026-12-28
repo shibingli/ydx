@@ -15,7 +15,7 @@
 //
 // # HTTP entries | HTTP 入口
 //
-// Server handlers have the router.HandlerFuncRaw signature, so they mount directly on ydx/router:
+// Server handlers are http.HandlerFunc values; mount them through auth/router/protocol/oauth2 or net/http:
 //
 //	r.HandleRaw(http.MethodGet, "/oauth/authorize", server.Authorize)
 //	r.HandleRaw(http.MethodPost, "/oauth/token", server.Token)

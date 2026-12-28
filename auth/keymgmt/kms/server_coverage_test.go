@@ -181,7 +181,7 @@ func TestServerAuthorizerAndUnavailable(t *testing.T) {
 	}
 	unavailable := nilServer.HTTPHandler("")
 	expectStatus(t, jsonRequest(t, unavailable, http.MethodGet, "/keys", nil), http.StatusServiceUnavailable)
-	nilServer.Register(nil, "")
+	mountKMS(nil, nilServer, "")
 
 	server, err := NewServer(service, ServerConfig{Authorizer: func(_ context.Context, _ *http.Request, _, _ string) error {
 		return ErrUnauthorized

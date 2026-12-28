@@ -121,8 +121,8 @@ func newClientSecretJWTOIDCFixture(t *testing.T, registration, persist bool) (*o
 		t.Fatalf("provider: %v | 提供方：%v", err, err)
 	}
 	r := router.New()
-	oauthServer.Register(r)
-	provider.Register(r)
+	mountOAuthServer(r, oauthServer)
+	mountProvider(r, provider)
 	handler = r
 	return &oidcFixture{server: ts, oauth: oauthServer, provider: provider}, store
 }

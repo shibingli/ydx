@@ -102,8 +102,8 @@ func newOIDCFixture(t *testing.T, registration bool, configure ...func(*Provider
 		t.Fatalf("provider: %v", err)
 	}
 	r := router.New()
-	oauthServer.Register(r)
-	provider.Register(r)
+	mountOAuthServer(r, oauthServer)
+	mountProvider(r, provider)
 	handler = r
 	return &oidcFixture{server: ts, oauth: oauthServer, provider: provider, client: client}
 }

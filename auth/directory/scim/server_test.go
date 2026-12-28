@@ -44,7 +44,7 @@ func newTestEnv(t *testing.T, options Options, prefix string) *testEnv {
 		t.Fatalf("New() error = %v", err)
 	}
 	engine := router.New()
-	server.Register(engine, prefix)
+	mountSCIM(engine, server, prefix)
 	return &testEnv{t: t, server: server, store: store, engine: engine, prefix: normalizePrefix(prefix)}
 }
 

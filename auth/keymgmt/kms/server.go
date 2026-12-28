@@ -12,7 +12,6 @@ import (
 	"github.com/shibingli/ydx/base64"
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/json"
-	"github.com/shibingli/ydx/router"
 )
 
 // The stable authorization actions passed to Authorizer. | 传给 Authorizer 的稳定授权动作。
@@ -141,65 +140,13 @@ func (s *Server) Service() *Service {
 	return s.service
 }
 
-// Register mounts the KMS routes on r under prefix. | Register 在 prefix 下把 KMS 路由挂载到 r。
-//
-// prefix may be empty or start with "/"; trailing slashes are removed. Path parameters use the YD
-// router's ":id" syntax. A nil router is ignored. | prefix 可为空或以 "/" 开头；末尾斜杠会被移除。
-// 路径参数使用 YD 路由的 ":id" 语法。nil 路由器会被忽略。
-func (s *Server) Register(r *router.Router, prefix string) {
-	if s == nil || s.service == nil || r == nil {
+// Preflight answers an OPTIONS preflight request with the configured CORS headers. | Preflight
+// 使用配置的 CORS 头响应 OPTIONS 预检请求。
+func (s *Server) Preflight(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.service == nil {
 		return
 	}
-	mount := normalizePrefix(prefix)
-	r.Handle(http.MethodPost, mount+"/keys", s.routerHandler(s.handleCreateKey))
-	r.Handle(http.MethodGet, mount+"/keys", s.routerHandler(s.handleListKeys))
-	r.Handle(http.MethodGet, mount+"/keys/:id", s.routerIDHandler(s.handleGetKey))
-	r.Handle(http.MethodPatch, mount+"/keys/:id", s.routerIDHandler(s.handleUpdateKey))
-	r.Handle(http.MethodDelete, mount+"/keys/:id", s.routerIDHandler(s.handleScheduleDelete))
-	r.Handle(http.MethodPost, mount+"/keys/:id/activate", s.lifecycleRouter(ActionKeyActivate, (*Service).Activate))
-	r.Handle(http.MethodPost, mount+"/keys/:id/deactivate", s.lifecycleRouter(ActionKeyDeactivate, (*Service).Deactivate))
-	r.Handle(http.MethodPost, mount+"/keys/:id/compromise", s.lifecycleRouter(ActionKeyCompromise, (*Service).Compromise))
-	r.Handle(http.MethodPost, mount+"/keys/:id/destroy", s.lifecycleRouter(ActionKeyDestroy, (*Service).Destroy))
-	r.Handle(http.MethodPost, mount+"/keys/:id/rotate", s.lifecycleRouter(ActionKeyRotate, (*Service).Rotate))
-	r.Handle(http.MethodGet, mount+"/keys/:id/versions", s.routerIDHandler(s.handleListVersions))
-	r.Handle(http.MethodPost, mount+"/keys/:id/export", s.routerIDHandler(s.handleExportKey))
-	r.Handle(http.MethodPost, mount+"/encrypt", s.routerHandler(s.handleEncrypt))
-	r.Handle(http.MethodPost, mount+"/decrypt", s.routerHandler(s.handleDecrypt))
-	r.Handle(http.MethodPost, mount+"/sign", s.routerHandler(s.handleSign))
-	r.Handle(http.MethodPost, mount+"/verify", s.routerHandler(s.handleVerify))
-	r.Handle(http.MethodPost, mount+"/generate-data-key", s.routerHandler(s.handleGenerateDataKey))
-	r.Handle(http.MethodPost, mount+"/random", s.routerHandler(s.handleRandom))
-	r.Handle(http.MethodGet, mount+"/audit", s.routerHandler(s.handleListAudit))
-	for _, path := range serverRoutePaths {
-		r.Handle(http.MethodOptions, mount+path, s.preflightRouter)
-	}
-}
-
-// serverRoutePaths lists the route paths that answer OPTIONS preflight requests. | serverRoutePaths
-// 列出响应 OPTIONS 预检请求的路由路径。
-var serverRoutePaths = []string{
-	"/keys",
-	"/keys/:id",
-	"/keys/:id/activate",
-	"/keys/:id/deactivate",
-	"/keys/:id/compromise",
-	"/keys/:id/destroy",
-	"/keys/:id/rotate",
-	"/keys/:id/versions",
-	"/keys/:id/export",
-	"/encrypt",
-	"/decrypt",
-	"/sign",
-	"/verify",
-	"/generate-data-key",
-	"/random",
-	"/audit",
-}
-
-// preflightRouter answers OPTIONS requests on the YD router. | preflightRouter 在 YD 路由上响应
-// OPTIONS 请求。
-func (s *Server) preflightRouter(c *router.Ctx) {
-	s.applySecurity(c.Writer, c.Request)
+	s.applySecurity(w, r)
 }
 
 // HTTPHandler returns the same API as a net/http handler. | HTTPHandler 以 net/http 处理器返回相同 API。
@@ -244,43 +191,10 @@ func (s *Server) HTTPHandler(prefix string) http.Handler {
 	})
 }
 
-// lifecycleRouter adapts a lifecycle method to a YD router handler. | lifecycleRouter 把生命周期方法
-// 适配为 YD 路由处理器。
-func (s *Server) lifecycleRouter(action string, fn func(*Service, context.Context, string) (*Key, error)) router.HandlerFunc {
-	return func(c *router.Ctx) {
-		if !s.applySecurity(c.Writer, c.Request) {
-			return
-		}
-		s.serveLifecycle(c.Writer, c.Request, c.ParamUnescaped("id"), action, fn)
-	}
-}
-
 // lifecycleHTTP adapts a lifecycle method to a net/http handler. | lifecycleHTTP 把生命周期方法适配为 net/http 处理器。
 func (s *Server) lifecycleHTTP(action string, fn func(*Service, context.Context, string) (*Key, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.serveLifecycle(w, r, r.PathValue("id"), action, fn)
-	}
-}
-
-// routerHandler adapts a net/http handler to a YD router handler. | routerHandler 把 net/http 处理器
-// 适配为 YD 路由处理器。
-func (s *Server) routerHandler(fn http.HandlerFunc) router.HandlerFunc {
-	return func(c *router.Ctx) {
-		if !s.applySecurity(c.Writer, c.Request) {
-			return
-		}
-		fn(c.Writer, c.Request)
-	}
-}
-
-// routerIDHandler adapts a net/http handler with a path identifier to the YD router. | routerIDHandler
-// 把带路径标识的 net/http 处理器适配到 YD 路由。
-func (s *Server) routerIDHandler(fn func(http.ResponseWriter, *http.Request, string)) router.HandlerFunc {
-	return func(c *router.Ctx) {
-		if !s.applySecurity(c.Writer, c.Request) {
-			return
-		}
-		fn(c.Writer, c.Request, c.ParamUnescaped("id"))
 	}
 }
 
