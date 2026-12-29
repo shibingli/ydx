@@ -6,7 +6,7 @@ import (
 	ydxrouter "github.com/shibingli/ydx/router"
 )
 
-func TestJoinPath(t *testing.T) {
+func TestJoinPathVariants(t *testing.T) {
 	cases := []struct{ prefix, path, want string }{
 		{"", "/reply", "/reply"},
 		{"/", "reply", "/reply"},

@@ -44,8 +44,9 @@ ydx 是 yd 全栈框架的可复用组件仓库；组件源码以本仓库为唯
   `auth/keymgmt/{kms,kmip}`、`auth/crypto/xmlsig`、`auth/identity/cn`。**不得新增平铺子包**：
   新包必须放入上述领域目录之一；目录名必须等于包名，且每个带实现的子包必须有同名主文件；
   模块根目录提供 `docs.go`、`go.mod`、`go.sum`。`repotest` 会校验该布局。**HTTP 适配独立为
-  `auth/router` 模块**：auth 核心与各领域包保持传输无关，不 import `ydx/router` 或 `net/http`
-  作为业务依赖；YD 路由与原生 `net/http` 的中间件、处理器、Cookie 转换、请求上下文读取集中
+  `auth/router` 模块**：auth 核心与各领域包保持传输无关，非测试源码不 import `ydx/router`
+  或 `net/http`；全部协议的 YD 路由与原生 `net/http` 服务器、中间件、处理器、客户端、Cookie
+  转换与请求上下文读取集中
   在 `auth/router`，其它路由框架可绑定核心的 `Validate`/`VerifyCSRF`/`RotateIfDue`/`Principal`
   与 `ContextWithPrincipal`/`ContextWithSession` 接缝自行集成。根 `auth` 包按职责拆分文件
   （`user.go`、`principal.go`、`session_*.go`、`store_memory_*.go`、`password_*.go`、

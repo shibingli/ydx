@@ -12,24 +12,6 @@ import (
 	ydxrouter "github.com/shibingli/ydx/router"
 )
 
-func newTestServer(t *testing.T) (*corecas.Server, *corecas.MemoryTicketStore) {
-	t.Helper()
-	store := corecas.NewMemoryTicketStore()
-	server, err := corecas.NewServer(corecas.ServerConfig{
-		Issuer:          "https://cas.example.com",
-		AllowAnyService: true,
-		TicketStore:     store,
-		Authenticator: corecas.AuthenticatorFunc(func(context.Context, *corecas.LoginRequest) (*auth.Principal, error) {
-			return nil, corecas.ErrInvalidCredentials
-		}),
-	})
-	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	t.Cleanup(func() { _ = server.Close() })
-	return server, store
-}
-
 func saveTGT(t *testing.T, store *corecas.MemoryTicketStore) *corecas.Ticket {
 	t.Helper()
 	now := time.Now().UTC()
@@ -45,9 +27,9 @@ func saveTGT(t *testing.T, store *corecas.MemoryTicketStore) *corecas.Ticket {
 }
 
 func TestMiddleware(t *testing.T) {
-	server, store := newTestServer(t)
+	server, store, _ := newTestServer(t)
 	tgt := saveTGT(t, store)
-	middleware := Middleware(server, corecas.MiddlewareOptions{RequireTGT: true, LoginPath: "/cas/login"})
+	middleware := Middleware(server, MiddlewareOptions{RequireTGT: true, LoginPath: "/cas/login"})
 
 	protected := ydxrouter.New()
 	protected.Use(middleware)
@@ -77,7 +59,7 @@ func TestMiddleware(t *testing.T) {
 	}
 
 	optional := ydxrouter.New()
-	optional.Use(Middleware(server, corecas.MiddlewareOptions{}))
+	optional.Use(Middleware(server, MiddlewareOptions{}))
 	optional.GET("/public", func(c *ydxrouter.Ctx) {
 		if _, ok := auth.PrincipalFromContext(c.Request.Context()); ok {
 			_, _ = c.Writer.Write([]byte("principal"))
@@ -92,7 +74,7 @@ func TestMiddleware(t *testing.T) {
 	}
 
 	api := ydxrouter.New()
-	api.Use(Middleware(server, corecas.MiddlewareOptions{RequireTGT: true}))
+	api.Use(Middleware(server, MiddlewareOptions{RequireTGT: true}))
 	api.GET("/api", func(c *ydxrouter.Ctx) {})
 	recorder = httptest.NewRecorder()
 	api.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api", nil))
@@ -102,10 +84,10 @@ func TestMiddleware(t *testing.T) {
 }
 
 func TestMiddlewareDenialAbortsRouterChain(t *testing.T) {
-	server, _ := newTestServer(t)
+	server, _, _ := newTestServer(t)
 	reached := false
 	r := ydxrouter.New()
-	r.Use(Middleware(server, corecas.MiddlewareOptions{RequireTGT: true}))
+	r.Use(Middleware(server, MiddlewareOptions{RequireTGT: true}))
 	r.GET("/protected", func(c *ydxrouter.Ctx) {
 		reached = true
 	})
@@ -120,7 +102,7 @@ func TestMiddlewareDenialAbortsRouterChain(t *testing.T) {
 }
 
 func TestRegisterMountsEndpoints(t *testing.T) {
-	server, _ := newTestServer(t)
+	server, _, _ := newTestServer(t)
 	r := ydxrouter.New()
 	Register(r, server, "/cas")
 	recorder := httptest.NewRecorder()

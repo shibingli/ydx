@@ -77,7 +77,9 @@ import (
     "github.com/shibingli/ydx/auth"
     authrouter "github.com/shibingli/ydx/auth/router"
     "github.com/shibingli/ydx/auth/protocol/oidc"
+    oidcrouter "github.com/shibingli/ydx/auth/router/protocol/oidc"
     "github.com/shibingli/ydx/auth/protocol/oauth2"
+    oauth2router "github.com/shibingli/ydx/auth/router/protocol/oauth2"
     "github.com/shibingli/ydx/router"
 )
 
@@ -93,28 +95,29 @@ oauthServer, _ := oauth2.NewServer(oauth2.ServerConfig{
     Clients: oauth2.NewMemoryClientStore( /* ... */ ),
     Store:   oauth2.NewMemoryStore(),
     Scopes:  oauth2.DefaultScopes(),
-    Authenticator: oauth2.AuthenticatorFunc(func(ctx context.Context, w http.ResponseWriter, req *http.Request, ar *oauth2.AuthorizationRequest) (*auth.Principal, error) {
+})
+oauthHandler := oauth2router.NewHandler(oauthServer, oauth2router.Options{
+    Authenticator: oauth2router.AuthenticatorFunc(func(ctx context.Context, w http.ResponseWriter, req *http.Request, ar *oauth2.AuthorizationRequest) (*auth.Principal, error) {
         // 从 svc 的会话中解析主体；未登录返回 oauth2.ErrLoginRequired。
         return nil, oauth2.ErrLoginRequired
     }),
 })
 provider, _ := oidc.NewProvider(oidc.ProviderConfig{OAuth: oauthServer, EnableLogout: true})
 
-oauthServer.Register(r)
-provider.Register(r)
+oauth2router.Register(r, oauthHandler)
+oidcrouter.Register(r, oidcrouter.NewHandler(provider, oidcrouter.Options{}))
 ```
 
 原生 `net/http` 使用同一实现：
 
 ```go
 mux := http.NewServeMux()
-mux.Handle("/", oauthServer.HTTPHandler())
+mux.Handle("/", oauthHandler.HTTPHandler())
 handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{RequireSession: false})(mux)
 ```
 
-`auth` 下每个协议服务器的处理器同时具有 `router.HandlerFuncRaw` 与 `http.HandlerFunc` 形状，
-因此 `r.HandleRaw(method, path, server.Token)` 可直接挂载，无需适配层；`Register` 只是把一组
-端点一次性挂好。
+协议核心只保留传输无关的票据、令牌、断言与存储逻辑；HTTP 端点由 `auth/router` 对应适配包
+提供。每个适配包同时提供 `Register`（YD 路由）与 `HTTPHandler`（原生 net/http）两种入口。
 
 ## 统一 SSO 组合
 
@@ -125,12 +128,12 @@ WS-Federation、LDAP/AD 与联邦登录都委托同一个服务完成认证、�
 svc, _ := auth.New(auth.Config{Stores: stores})
 r := router.New()
 
-oauthServer.Register(r)          // OAuth 2.1 / OIDC 令牌与授权端点
-oidcProvider.Register(r)         // Discovery / JWKS / UserInfo / Logout
-samlSP.Register(r, "/sso")       // SAML 2.0 SP
-samlIdP.Register(r, "/idp")      // SAML 2.0 IdP
-casServer.Register(r, "/cas")    // CAS 1.0/2.0/3.0
-wsfedSTS.Register(r, "/wsfed")   // WS-Federation / ADFS
+oauth2router.Register(r, oauth2router.NewHandler(oauthServer, oauth2router.Options{/* Authenticator、Consent */}))
+oidcrouter.Register(r, oidcrouter.NewHandler(oidcProvider, oidcrouter.Options{}))
+samlrouter.RegisterSP(r, samlSP, "/sso")
+samlrouter.RegisterIdP(r, samlIdP, "/idp")
+casrouter.Register(r, casServer, "/cas")
+wsfedrouter.RegisterSTS(r, wsfedSTS, "/wsfed")
 ```
 
 所有服务器的 `Authenticator` 都从 `svc` 的会话或登录流程取得主体；会话 Cookie 由

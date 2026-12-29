@@ -82,14 +82,16 @@ handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{R
 | `auth/router` | `auth` | 会话中间件、访问控制、主体/会话上下文、承载令牌 |
 | `auth/router/authz/rbac` | `auth/authz/rbac` | 策略引擎的 YD 路由与 net/http 中间件 |
 | `auth/router/token/jwt` | `auth/token/jwt` | JWT 校验中间件与 `FromContext` / `FromRequest` |
-| `auth/router/protocol/cas` | `auth/protocol/cas` | CAS 端点注册与 TGC 会话中间件 |
-| `auth/router/protocol/wsfed` | `auth/protocol/wsfed` | WS-Federation RP/STS 端点注册 |
-| `auth/router/protocol/oauth2` | `auth/protocol/oauth2` | OAuth 2.1 全部端点注册 |
-| `auth/router/protocol/oidc` | `auth/protocol/oidc` | OIDC 发现、JWKS、UserInfo、登出、注册端点 |
-| `auth/router/protocol/saml` | `auth/protocol/saml` | SAML IdP/SP 端点注册 |
-| `auth/router/protocol/federation` | `auth/protocol/federation` | 联邦登录代理路由 |
-| `auth/router/directory/scim` | `auth/directory/scim` | SCIM 2.0 端点注册 |
-| `auth/router/keymgmt/kms` | `auth/keymgmt/kms` | KMS REST 路由与 OPTIONS 预检 |
+| `auth/router/protocol/cas` | `auth/protocol/cas` | CAS 完整 HTTP 服务器、客户端与 TGC 会话中间件 |
+| `auth/router/protocol/wsfed` | `auth/protocol/wsfed` | WS-Federation RP/STS HTTP 服务器 |
+| `auth/router/protocol/oauth2` | `auth/protocol/oauth2` | OAuth 2.1 服务器、客户端与全部端点 |
+| `auth/router/protocol/oidc` | `auth/protocol/oidc` | OIDC 提供方与依赖方 HTTP 服务器 |
+| `auth/router/protocol/saml` | `auth/protocol/saml` | SAML IdP/SP HTTP 服务器与工件传输 |
+| `auth/router/protocol/federation` | `auth/protocol/federation` | 联邦登录代理服务器与出站 HTTP 客户端 |
+| `auth/router/directory/scim` | `auth/directory/scim` | SCIM 2.0 完整 HTTP 服务器与客户端 |
+| `auth/router/keymgmt/kms` | `auth/keymgmt/kms` | KMS REST 服务器与 OPTIONS 预检 |
+| `auth/router/identity/cn` | `auth/identity/cn` | 实名认证与短信 OTP 的 HTTP 客户端 |
+| `auth/router/token/jose` | `auth/token/jose` | JWKS 抓取、条件请求与发布处理器 |
 
 后续协议适配沿用同一规则：`auth/protocol/oauth2` → `auth/router/protocol/oauth2`，
 `auth/protocol/saml` → `auth/router/protocol/saml`，其余以此类推。
@@ -118,13 +120,14 @@ handler := authrouter.HTTPMiddleware(svc.Sessions(), authrouter.SessionOptions{R
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 1 | 核心会话、访问控制、主体/会话上下文、承载令牌；`auth/authz/rbac` 与 `auth/token/jwt` 适配 | 已完成 |
-| 2 | CAS、WS-Federation 的 YD 路由适配 | 已完成（net/http 处理器仍在核心包） |
-| 3 | OAuth2、OIDC 的 YD 路由适配 | 已完成（net/http 处理器仍在核心包） |
-| 4 | SAML、SCIM、KMS、联邦登录的 YD 路由适配 | 已完成（net/http 处理器仍在核心包） |
-| 5 | 各协议 net/http 服务器与实名/短信、JOSE 抓取的传输分离 | 待迁移 |
+| 2 | CAS、WS-Federation 的 YD 路由适配 | 已完成 |
+| 3 | OAuth2、OIDC 的 YD 路由适配 | 已完成 |
+| 4 | SAML、SCIM、KMS、联邦登录的 YD 路由适配 | 已完成 |
+| 5 | 各协议 net/http 服务器与实名/短信、JOSE 抓取的传输分离 | 已完成 |
 
-阶段 2–4 已把各协议包的 `Register` 注册器、路由中间件与路由处理器包装移入本模块；
-阶段 5 将继续把 net/http 服务器本身迁出，协议包只保留票据、令牌、断言、签名与存储逻辑。
+阶段 1–5 已把全部 YD 路由与 net/http 服务器、客户端、处理器和 Cookie/重定向逻辑移入本模块；
+核心协议包只保留票据、令牌、断言、签名、存储与请求解析后的纯逻辑，非测试源码不再 import
+`net/http` 或 `ydx/router`。
 
 ## 发布顺序
 
