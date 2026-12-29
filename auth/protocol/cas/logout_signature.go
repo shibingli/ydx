@@ -47,15 +47,18 @@ func (f LogoutRequestSignatureVerifierFunc) VerifyLogoutRequest(ctx context.Cont
 // LogoutRequestXMLDSigVerifier 使用 auth/crypto/xmlsig 校验 LogoutRequest 签名。它只接受绑定到
 // LogoutRequest ID 的单个签名，并要求非空引用 URI，因此分离或包裹的签名无法被重放到不同的请求元素上。
 type LogoutRequestXMLDSigVerifier struct {
-	// Certificates are caller-trusted signer certificates. | Certificates 是调用方信任的签名证书。
-	Certificates []*x509.Certificate
 	// Roots enables X.509 chain validation for certificates embedded in KeyInfo. | Roots 对 KeyInfo
 	// 内嵌证书启用 X.509 链校验。
 	Roots *x509.CertPool
-	// HMACKey enables HMAC signature methods. | HMACKey 启用 HMAC 签名方法。
-	HMACKey []byte
 	// SM2PublicKey enables SM2-with-SM3 verification. | SM2PublicKey 启用 SM2-with-SM3 校验。
 	SM2PublicKey *guomi.PublicKey
+	// Now overrides the verification clock; nil means time.Now. | Now 替换校验时钟；空值表示
+	// time.Now。
+	Now func() time.Time
+	// Certificates are caller-trusted signer certificates. | Certificates 是调用方信任的签名证书。
+	Certificates []*x509.Certificate
+	// HMACKey enables HMAC signature methods. | HMACKey 启用 HMAC 签名方法。
+	HMACKey []byte
 	// AllowedSignatureMethods overrides the default signature allowlist. | AllowedSignatureMethods
 	// 覆盖默认签名允许列表。
 	AllowedSignatureMethods []string
@@ -64,9 +67,6 @@ type LogoutRequestXMLDSigVerifier struct {
 	AllowedDigestMethods []string
 	// ClockSkew tolerates certificate NotBefore/NotAfter drift. | ClockSkew 容忍证书有效期偏差。
 	ClockSkew time.Duration
-	// Now overrides the verification clock; nil means time.Now. | Now 替换校验时钟；空值表示
-	// time.Now。
-	Now func() time.Time
 	// TrustKeyInfo accepts an embedded KeyValue without a trusted certificate or root. It is unsafe
 	// for documents from untrusted senders. | TrustKeyInfo 在没有受信证书或根时接受内嵌 KeyValue。
 	// 对不可信发送方的文档启用它并不安全。

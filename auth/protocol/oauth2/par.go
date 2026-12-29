@@ -1,7 +1,7 @@
 package oauth2
 
 import (
-	"net/http"
+	"context"
 	"time"
 
 	"github.com/shibingli/ydx/auth"
@@ -11,50 +11,38 @@ import (
 // PARRequestURIPrefix is the RFC 9126 request URI prefix. | PARRequestURIPrefix 是 RFC 9126 请求 URI 前缀。
 const PARRequestURIPrefix = "urn:ietf:params:oauth:request_uri:"
 
-// PAR is the RFC 9126 pushed authorization request endpoint. | PAR 是 RFC 9126 推送授权请求端点。
-func (s *Server) PAR(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "method %[1]s not allowed | 不允许方法 %[1]s", r.Method))
-		return
+// PAR performs the RFC 9126 pushed authorization request endpoint on transport-neutral input. | PAR
+// 对与传输无关的输入执行 RFC 9126 推送授权请求端点。
+func (s *Server) PAR(ctx context.Context, input ClientRequestInput) (*PARResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	limitFormBody(w, r)
-	if err := r.ParseForm(); err != nil {
-		s.writeOAuthError(w, r, errs.Wrap(err, ErrInvalidRequest))
-		return
-	}
-	form := r.PostForm
+	form := input.Form
 	if form.Get("request_uri") != "" {
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "request_uri is not allowed in PAR | PAR 中不允许 request_uri"))
-		return
+		return nil, errs.Detail(ErrInvalidRequest, "request_uri is not allowed in PAR | PAR 中不允许 request_uri")
 	}
-	client, err := s.authenticateClient(r.Context(), r, form, s.config.PARPath)
+	client, err := s.authenticateClient(ctx, input.Client, form, s.config.PARPath)
 	if err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+		return nil, err
 	}
 	params := cloneValues(form)
 	params.Set("client_id", client.ID)
 	// RFC 9101 permits a signed request object inside a pushed authorization request; verify it
 	// now so the stored parameters are exactly the signed set. | RFC 9101 允许在推送授权请求中携带
 	// 已签名请求对象；此时立即校验，使保存的参数恰好是已签名集合。
-	params, err = s.resolveRequestObjectValues(r.Context(), params)
+	params, err = s.resolveRequestObjectValues(ctx, params)
 	if err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+		return nil, err
 	}
-	req, err := parseAuthorizationValues(r.Context(), params, s.config.Clients, s.config.Scopes)
+	req, err := parseAuthorizationValues(ctx, params, s.config.Clients, s.config.Scopes)
 	if err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+		return nil, err
 	}
 	if req.Client.ID != client.ID {
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidClient, "client_id does not match the authenticated client | client_id 与已认证客户端不匹配"))
-		return
+		return nil, errs.Detail(ErrInvalidClient, "client_id does not match the authenticated client | client_id 与已认证客户端不匹配")
 	}
-	if err := s.validateAuthorizationRequest(req); err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+	if err := s.ValidateAuthorizationRequest(req); err != nil {
+		return nil, err
 	}
 	// Persist the normalized parameters so the later authorization request cannot smuggle a
 	// different redirect URI or scope through the request_uri. Client credentials are never
@@ -86,8 +74,7 @@ func (s *Server) PAR(w http.ResponseWriter, r *http.Request) {
 	}
 	requestURIValue, err := auth.RandomToken(32)
 	if err != nil {
-		s.writeOAuthError(w, r, errs.Wrap(err, ErrServerError))
-		return
+		return nil, errs.Wrap(err, ErrServerError)
 	}
 	requestURI := PARRequestURIPrefix + requestURIValue
 	now := s.Now()
@@ -98,12 +85,11 @@ func (s *Server) PAR(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:  now,
 		ExpiresAt:  now.Add(s.config.PARTTL),
 	}
-	if err := s.config.Store.SavePAR(r.Context(), record); err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+	if err := s.config.Store.SavePAR(ctx, record); err != nil {
+		return nil, err
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"request_uri": requestURI,
-		"expires_in":  int64(s.config.PARTTL / time.Second),
-	})
+	return &PARResult{
+		RequestURI: requestURI,
+		ExpiresIn:  int64(s.config.PARTTL / time.Second),
+	}, nil
 }

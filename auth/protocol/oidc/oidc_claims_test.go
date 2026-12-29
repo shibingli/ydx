@@ -3,8 +3,6 @@ package oidc
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -163,22 +161,13 @@ func TestClientEncryptionKey(t *testing.T) {
 		t.Fatalf("inline JWKS = %+v err=%v", key, err)
 	}
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/jwks":
-			_, _ = w.Write(publicJWKS(t, encKey))
-		case "/garbage":
-			_, _ = w.Write([]byte("not json"))
-		default:
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-	}))
-	defer server.Close()
-	remote := &oauth2.Client{ID: "web", JWKSURI: server.URL + "/jwks"}
+	fetcher := &claimsTestFetcher{jwks: publicJWKS(t, encKey)}
+	provider.SetFetcher(fetcher)
+	remote := &oauth2.Client{ID: "web", JWKSURI: "https://jwks.example/set"}
 	if key, err := provider.clientEncryptionKey(ctx, remote); err != nil || key.Kid != "enc-1" {
 		t.Fatalf("remote JWKS = %+v err=%v", key, err)
 	}
-	if _, err := provider.clientEncryptionKey(ctx, &oauth2.Client{ID: "web", JWKSURI: server.URL + "/garbage"}); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := provider.clientEncryptionKey(ctx, &oauth2.Client{ID: "web", JWKSURI: "https://jwks.example/garbage"}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("garbage JWKS = %v", err)
 	}
 	if _, err := provider.clientEncryptionKey(ctx, &oauth2.Client{ID: "web"}); !errors.Is(err, ErrInvalidConfig) {
@@ -259,5 +248,23 @@ func TestBuildIDTokenEncryption(t *testing.T) {
 	grant.Client = unsupported
 	if _, err := provider.buildIDToken(context.Background(), grant, "access", "code"); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("unsupported signing alg = %v", err)
+	}
+}
+
+// claimsTestFetcher serves a JWKS document and a garbage path. | claimsTestFetcher 提供 JWKS 文档与
+// 垃圾路径。
+type claimsTestFetcher struct {
+	jwks []byte
+}
+
+// Fetch implements oauth2.Fetcher. | Fetch 实现 oauth2.Fetcher。
+func (f *claimsTestFetcher) Fetch(_ context.Context, request *oauth2.FetchRequest) (*oauth2.FetchResult, error) {
+	switch {
+	case strings.HasSuffix(request.URL, "/garbage"):
+		return &oauth2.FetchResult{Status: 200, Body: []byte("not json")}, nil
+	case strings.HasSuffix(request.URL, "/set"):
+		return &oauth2.FetchResult{Status: 200, Body: f.jwks}, nil
+	default:
+		return &oauth2.FetchResult{Status: 500}, nil
 	}
 }

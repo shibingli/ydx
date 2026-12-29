@@ -2,7 +2,6 @@ package cas
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/errs"
@@ -11,10 +10,8 @@ import (
 // LoginRequest carries the credentials and protocol parameters of a login POST. | LoginRequest
 // 携带登录 POST 的凭据与协议参数。
 type LoginRequest struct {
-	// ResponseWriter is the originating response writer. | ResponseWriter 是原始响应写入器。
-	ResponseWriter http.ResponseWriter
-	// Request is the originating HTTP request; it supplies session metadata. | Request 是原始 HTTP 请求；用于提供会话元数据。
-	Request *http.Request
+	// Client is the transport metadata of the originating request. | Client 是原始请求的传输元数据。
+	Client *auth.ClientInfo
 	// Username is the submitted login name. | Username 是提交的登录名。
 	Username string
 	// Password is the submitted plaintext password. Implementations must not retain or log it. |
@@ -91,7 +88,7 @@ func (a *ServiceAuthenticator) Authenticate(ctx context.Context, req *LoginReque
 		Login:    req.Username,
 		Password: req.Password,
 		ClientID: a.clientID,
-		Client:   clientInfo(req.Request),
+		Client:   req.Client,
 	})
 	if err != nil {
 		return nil, err
@@ -154,12 +151,4 @@ func (p *ServicePrincipalProvider) Principal(ctx context.Context, userID string)
 		principal.Attributes = cloneStrings(user.Metadata)
 	}
 	return principal, nil
-}
-
-// clientInfo projects the transport metadata of r. | clientInfo 投影 r 的传输元数据。
-func clientInfo(r *http.Request) *auth.ClientInfo {
-	if r == nil {
-		return nil
-	}
-	return &auth.ClientInfo{IP: r.RemoteAddr, UserAgent: r.UserAgent(), DeviceID: r.Header.Get("X-Device-ID")}
 }

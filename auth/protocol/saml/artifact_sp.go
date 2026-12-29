@@ -1,12 +1,10 @@
 package saml
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"errors"
 	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -15,6 +13,40 @@ import (
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/xml"
 )
+
+// SOAPTransport performs one outbound SOAP POST for artifact resolution. Implementations must
+// honor the request context and leave response-body size enforcement to the caller. |
+// SOAPTransport 为工件解析执行一次外发 SOAP POST。实现必须遵循请求上下文，并把响应正文大小限制交给
+// 调用方。
+type SOAPTransport interface {
+	// PostSOAP sends one SOAP request and returns the transport response. | PostSOAP 发送一次 SOAP
+	// 请求并返回传输响应。
+	PostSOAP(ctx context.Context, request *SOAPPostRequest) (*SOAPPostResponse, error)
+}
+
+// SOAPPostRequest is one outbound SOAP request. | SOAPPostRequest 是一次外发 SOAP 请求。
+type SOAPPostRequest struct {
+	// URL is the artifact resolution endpoint. | URL 是工件解析端点。
+	URL string
+	// Header carries the transport headers to send. | Header 携带要发送的传输头。
+	Header map[string]string
+	// Body is the complete SOAP envelope. | Body 是完整 SOAP 信封。
+	Body []byte
+}
+
+// SOAPPostResponse is one transport-level SOAP response. | SOAPPostResponse 是传输层 SOAP 响应。
+type SOAPPostResponse struct {
+	// StatusCode is the transport status code. | StatusCode 是传输状态码。
+	StatusCode int
+	// ContentType is the response content type. | ContentType 是响应内容类型。
+	ContentType string
+	// Body is the response body; the caller closes it. | Body 是响应正文；由调用方关闭。
+	Body io.ReadCloser
+}
+
+// soapHTTPStatusOK is the transport status of a successful SOAP response. | soapHTTPStatusOK 是成功
+// SOAP 响应的传输状态码。
+const soapHTTPStatusOK = 200
 
 // Artifact resolution failover limits. | 工件解析故障转移限制。
 const (
@@ -230,52 +262,44 @@ func (sp *ServiceProvider) buildArtifactResolve(destination string, artifact *Ar
 	if version != SOAPVersion12 {
 		version = SOAPVersion11
 	}
-	return buildSOAPEnvelopeVersion(version, document), request.ID, nil
+	return BuildSOAPEnvelopeVersion(version, document), request.ID, nil
 }
 
 // postArtifactResolve posts a SOAP ArtifactResolve and returns the bounded response body together
-// with its HTTP status and content type. | postArtifactResolve 发送 SOAP ArtifactResolve，并返回受限的
-// 响应正文、HTTP 状态与内容类型。
+// with its transport status and content type. | postArtifactResolve 发送 SOAP ArtifactResolve，并返回
+// 受限的响应正文、传输状态与内容类型。
 func (sp *ServiceProvider) postArtifactResolve(ctx context.Context, arsURL string, body []byte, version SOAPVersion) ([]byte, int, string, error) {
+	transport := sp.config.ArtifactTransport
+	if transport == nil {
+		return nil, 0, "", errs.Detail(ErrUnsupported, "artifact transport is not configured | 未配置工件传输")
+	}
 	requestCtx, cancel := context.WithTimeout(ctx, sp.config.ArtifactResolutionTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, arsURL, bytes.NewReader(body))
-	if err != nil {
-		return nil, 0, "", errs.WrapDetail(err, ErrInvalidMetadata, "artifact resolution request | 工件解析请求")
-	}
+	header := make(map[string]string, 3)
 	if version == SOAPVersion12 {
-		request.Header.Set("Content-Type", SOAPContentType12+`; action="`+SOAPActionArtifactResolve+`"`)
-		request.Header.Set("Accept", SOAPContentType12)
+		header["Content-Type"] = SOAPContentType12 + `; action="` + SOAPActionArtifactResolve + `"`
+		header["Accept"] = SOAPContentType12
 	} else {
-		request.Header.Set("Content-Type", SOAPContentType)
-		request.Header.Set("SOAPAction", SOAPActionArtifactResolve)
-		request.Header.Set("Accept", SOAPContentType)
+		header["Content-Type"] = SOAPContentType
+		header["SOAPAction"] = SOAPActionArtifactResolve
+		header["Accept"] = SOAPContentType
 	}
-	response, err := sp.artifactHTTPClient().Do(request)
+	response, err := transport.PostSOAP(requestCtx, &SOAPPostRequest{URL: arsURL, Header: header, Body: body})
 	if err != nil {
 		return nil, 0, "", errs.WrapDetail(err, ErrInvalidResponse, "artifact resolution | 工件解析")
+	}
+	if response == nil || response.Body == nil {
+		return nil, 0, "", errs.Detail(ErrInvalidResponse, "artifact response is empty | 工件响应为空")
 	}
 	defer func() { _ = response.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(response.Body, MaxSOAPMessageBytes+1))
 	if err != nil {
-		return nil, response.StatusCode, response.Header.Get("Content-Type"), errs.WrapDetail(err, ErrInvalidResponse, "artifact response | 工件响应")
+		return nil, response.StatusCode, response.ContentType, errs.WrapDetail(err, ErrInvalidResponse, "artifact response | 工件响应")
 	}
 	if len(data) > MaxSOAPMessageBytes {
-		return nil, response.StatusCode, response.Header.Get("Content-Type"), errs.Detail(ErrLimit, "SOAP response exceeds %d bytes | SOAP 响应超过 %d 字节", MaxSOAPMessageBytes, MaxSOAPMessageBytes)
+		return nil, response.StatusCode, response.ContentType, errs.Detail(ErrLimit, "SOAP response exceeds %d bytes | SOAP 响应超过 %d 字节", MaxSOAPMessageBytes, MaxSOAPMessageBytes)
 	}
-	return data, response.StatusCode, response.Header.Get("Content-Type"), nil
-}
-
-// artifactHTTPClient returns the configured client or a bounded client that does not follow
-// redirects. | artifactHTTPClient 返回已配置客户端，或返回不跟随重定向的受限客户端。
-func (sp *ServiceProvider) artifactHTTPClient() *http.Client {
-	if sp.config.ArtifactHTTPClient != nil {
-		return sp.config.ArtifactHTTPClient
-	}
-	return &http.Client{
-		Timeout:       sp.config.ArtifactResolutionTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	return data, response.StatusCode, response.ContentType, nil
 }
 
 // parseArtifactResponse validates a SOAP ArtifactResponse and returns its embedded Response XML. |
@@ -289,7 +313,7 @@ func (sp *ServiceProvider) parseArtifactResponse(ctx context.Context, body []byt
 // ArtifactResponse. | parseArtifactResponseContentType 校验传输内容类型已声明的 SOAP ArtifactResponse。
 // 声明的 SOAP 版本必须与信封一致，声明的 action 必须匹配 ArtifactResponse。
 func (sp *ServiceProvider) parseArtifactResponseContentType(ctx context.Context, body []byte, httpStatus int, requestID, contentType string) ([]byte, error) {
-	declared := soapVersionFromContentType(contentType)
+	declared := SOAPVersionFromContentType(contentType)
 	envelope, err := parseSOAPEnvelope(body)
 	if err != nil {
 		return nil, soaplessResponseError(err, httpStatus)
@@ -297,7 +321,7 @@ func (sp *ServiceProvider) parseArtifactResponseContentType(ctx context.Context,
 	if declared != "" && declared != envelope.version {
 		return nil, soaplessResponseError(errs.Detail(ErrInvalidResponse, "SOAP response version mismatch | SOAP 响应版本不匹配"), httpStatus)
 	}
-	if action := soapActionFromContentType(contentType); action != "" && action != SOAPActionArtifactResponse {
+	if action := SOAPActionFromContentType(contentType); action != "" && action != SOAPActionArtifactResponse {
 		return nil, soaplessResponseError(errs.Detail(ErrInvalidResponse, "SOAP response action %[1]q | SOAP 响应动作 %[1]q", action), httpStatus)
 	}
 	payload, err := envelope.payload()
@@ -311,7 +335,7 @@ func (sp *ServiceProvider) parseArtifactResponseContentType(ctx context.Context,
 	if payload.Name.Local != "ArtifactResponse" || payload.Name.Space != NamespaceProtocol {
 		return nil, soaplessResponseError(errs.Detail(ErrInvalidResponse, "unexpected SOAP payload | 意外的 SOAP 载荷"), httpStatus)
 	}
-	if httpStatus != http.StatusOK {
+	if httpStatus != soapHTTPStatusOK {
 		return nil, errs.Detail(ErrInvalidResponse, "artifact resolution status %d | 工件解析状态 %d", httpStatus, httpStatus)
 	}
 	id := nodeAttr(payload, "ID")
@@ -394,7 +418,7 @@ func artifactResponseStatus(payload *xml.Node) (*Status, error) {
 // a non-200 transport status in the message. | soaplessResponseError 把 SOAP 解析失败映射为非法工件
 // 响应，并在消息中保留非 200 的传输状态。
 func soaplessResponseError(err error, httpStatus int) error {
-	if httpStatus != http.StatusOK {
+	if httpStatus != soapHTTPStatusOK {
 		return errs.WrapDetail(err, ErrInvalidResponse, "artifact resolution status %d | 工件解析状态 %d", httpStatus, httpStatus)
 	}
 	return errs.WrapDetail(err, ErrInvalidResponse, "invalid artifact response | 非法工件响应")

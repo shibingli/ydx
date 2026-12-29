@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -21,6 +19,61 @@ func cloneQuery(values url.Values) url.Values {
 		out[key] = append([]string(nil), items...)
 	}
 	return out
+}
+
+// redirectLogoutMessage builds an HTTP-Redirect LogoutMessage from query values. |
+// redirectLogoutMessage 由查询参数构建 HTTP-Redirect LogoutMessage。
+func redirectLogoutMessage(values url.Values) *LogoutMessage {
+	message := &LogoutMessage{RelayState: values.Get("RelayState"), Redirect: true, RawQuery: values.Encode()}
+	if values.Get("SAMLRequest") != "" {
+		message.Request = values.Get("SAMLRequest")
+	} else {
+		message.Response = values.Get("SAMLResponse")
+	}
+	return message
+}
+
+// logoutMessageFromURL builds an HTTP-Redirect LogoutMessage from a URL. | logoutMessageFromURL 由
+// URL 构建 HTTP-Redirect LogoutMessage。
+func logoutMessageFromURL(location *url.URL) *LogoutMessage {
+	if location == nil {
+		return &LogoutMessage{Redirect: true}
+	}
+	query := location.Query()
+	message := &LogoutMessage{RelayState: query.Get("RelayState"), Redirect: true, RawQuery: location.RawQuery}
+	if query.Get("SAMLRequest") != "" {
+		message.Request = query.Get("SAMLRequest")
+	} else {
+		message.Response = query.Get("SAMLResponse")
+	}
+	return message
+}
+
+// signedLogoutRedirect builds a signed LogoutResponse redirect URL for tests. | signedLogoutRedirect
+// 为测试构建已签名的 LogoutResponse 重定向 URL。
+func signedLogoutRedirect(t *testing.T, destination string, document []byte, relayState string, key any, alg string) *url.URL {
+	t.Helper()
+	params := url.Values{"SAMLResponse": {encodeRedirectForTest(t, document)}}
+	if relayState != "" {
+		params.Set("RelayState", relayState)
+	}
+	if key != nil {
+		if err := SignRedirectMessage(params, "SAMLResponse", key, alg, relayState); err != nil {
+			t.Fatalf("sign logout response: %v", err)
+		}
+	}
+	location, err := url.Parse(destination)
+	if err != nil {
+		t.Fatalf("logout destination: %v", err)
+	}
+	query := location.Query()
+	for name, values := range params {
+		for _, value := range values {
+			query.Set(name, value)
+		}
+	}
+	location.RawQuery = query.Encode()
+	return location
 }
 
 // redirectResponseVerifier verifies SAMLResponse redirect signatures with cert. |
@@ -123,7 +176,7 @@ func newRedirectSLOProvider(t *testing.T, verifier RedirectVerifier, requireSign
 		SSOURL:               "https://idp.example/sso",
 		SLOURL:               "https://idp.example/slo",
 		Store:                NewMemoryStore(),
-		Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+		Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 			return &auth.Principal{Subject: "alice"}, nil
 		}),
 	})
@@ -133,8 +186,8 @@ func newRedirectSLOProvider(t *testing.T, verifier RedirectVerifier, requireSign
 	return sp, idp
 }
 
-// TestSLORedirectHandlers covers handler-level reject/accept decisions. |
-// TestSLORedirectHandlers 覆盖处理器层面的拒绝与接受决策。
+// TestSLORedirectHandlers covers protocol-level reject and accept decisions for redirect SLO. |
+// TestSLORedirectHandlers 覆盖重定向 SLO 在协议层的拒绝与接受决策。
 func TestSLORedirectHandlers(t *testing.T) {
 	key, cert := samlTestKeyCert(t)
 	responseXML := logoutResponseForTest(t)
@@ -142,30 +195,25 @@ func TestSLORedirectHandlers(t *testing.T) {
 	if err := SignRedirectMessage(params, "SAMLResponse", key, SigAlgRSASHA256, "relay"); err != nil {
 		t.Fatalf("sign response: %v", err)
 	}
+	ctx := context.Background()
 
 	sp, _ := newRedirectSLOProvider(t, nil, false)
-	w := httptest.NewRecorder()
-	sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+params.Encode(), nil))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("signed redirect without verifier status = %d", w.Code)
+	if _, err := sp.ProcessLogout(ctx, redirectLogoutMessage(params)); err == nil {
+		t.Fatal("signed redirect without verifier accepted")
 	}
 
 	verifier := redirectResponseVerifier(cert)
 	sp, _ = newRedirectSLOProvider(t, verifier, false)
 	tampered := cloneQuery(params)
 	tampered.Set("RelayState", "evil")
-	w = httptest.NewRecorder()
-	sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+tampered.Encode(), nil))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("tampered RelayState status = %d", w.Code)
+	if _, err := sp.ProcessLogout(ctx, redirectLogoutMessage(tampered)); err == nil {
+		t.Fatal("tampered RelayState accepted")
 	}
 
 	sp, _ = newRedirectSLOProvider(t, verifier, true)
 	unsigned := url.Values{"SAMLResponse": {encodeRedirectForTest(t, responseXML)}}
-	w = httptest.NewRecorder()
-	sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+unsigned.Encode(), nil))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("missing required signature status = %d", w.Code)
+	if _, err := sp.ProcessLogout(ctx, redirectLogoutMessage(unsigned)); err == nil {
+		t.Fatal("missing required signature accepted")
 	}
 
 	sp, _ = newRedirectSLOProvider(t, nil, false)
@@ -177,10 +225,9 @@ func TestSLORedirectHandlers(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("save request: %v", err)
 	}
-	w = httptest.NewRecorder()
-	sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+url.Values{"SAMLResponse": {encodeRedirectForTest(t, responseXML)}}.Encode(), nil))
-	if w.Code != http.StatusOK || w.Body.String() != "logged out" {
-		t.Fatalf("unsigned compatibility status = %d body=%s", w.Code, w.Body.String())
+	result, err := sp.ProcessLogout(ctx, redirectLogoutMessage(unsigned))
+	if err != nil || !result.Complete {
+		t.Fatalf("unsigned compatibility result = %+v err=%v", result, err)
 	}
 
 	sp, _ = newRedirectSLOProvider(t, nil, false)
@@ -196,10 +243,9 @@ func TestSLORedirectHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal request: %v", err)
 	}
-	w = httptest.NewRecorder()
-	sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+url.Values{"SAMLRequest": {encodeRedirectForTest(t, requestXML)}}.Encode(), nil))
-	if w.Code != http.StatusFound {
-		t.Fatalf("unsigned request compatibility status = %d body=%s", w.Code, w.Body.String())
+	result, err = sp.ProcessLogout(ctx, redirectLogoutMessage(url.Values{"SAMLRequest": {encodeRedirectForTest(t, requestXML)}}))
+	if err != nil || !result.Redirect || len(result.Document) == 0 {
+		t.Fatalf("unsigned request compatibility result = %+v err=%v", result, err)
 	}
 
 	_, idp := newRedirectSLOProvider(t, nil, false)
@@ -207,10 +253,8 @@ func TestSLORedirectHandlers(t *testing.T) {
 	if err := SignRedirectMessage(signedRequest, "SAMLRequest", key, SigAlgRSASHA256, ""); err != nil {
 		t.Fatalf("sign request: %v", err)
 	}
-	w = httptest.NewRecorder()
-	idp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+signedRequest.Encode(), nil))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("idp signed redirect without verifier status = %d", w.Code)
+	if _, err := idp.ProcessLogout(ctx, redirectLogoutMessage(signedRequest)); err == nil {
+		t.Fatal("idp signed redirect without verifier accepted")
 	}
 }
 
@@ -243,10 +287,9 @@ func TestSLORedirectSignedOnlyAcceptsSignedMessages(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("save request: %v", err)
 		}
-		w := httptest.NewRecorder()
-		sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+params.Encode(), nil))
-		if w.Code != http.StatusOK || w.Body.String() != "logged out" {
-			t.Fatalf("status = %d body = %s", w.Code, w.Body.String())
+		result, err := sp.ProcessLogout(context.Background(), redirectLogoutMessage(params))
+		if err != nil || !result.Complete {
+			t.Fatalf("result = %+v err = %v", result, err)
 		}
 	})
 
@@ -268,10 +311,9 @@ func TestSLORedirectSignedOnlyAcceptsSignedMessages(t *testing.T) {
 			t.Fatalf("sign request: %v", err)
 		}
 		sp, _ := newRedirectSLOProvider(t, redirectRequestVerifier(cert), true)
-		w := httptest.NewRecorder()
-		sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+params.Encode(), nil))
-		if w.Code != http.StatusFound {
-			t.Fatalf("status = %d body = %s", w.Code, w.Body.String())
+		result, err := sp.ProcessLogout(context.Background(), redirectLogoutMessage(params))
+		if err != nil || !result.Redirect || len(result.Document) == 0 {
+			t.Fatalf("result = %+v err = %v", result, err)
 		}
 	})
 
@@ -291,7 +333,7 @@ func TestSLORedirectSignedOnlyAcceptsSignedMessages(t *testing.T) {
 			SPResolver:               staticResolver{metadata: spMetadata},
 			WantLogoutRequestsSigned: true,
 			RedirectVerifier:         redirectRequestVerifier(cert),
-			Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+			Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 				return &auth.Principal{Subject: "alice"}, nil
 			}),
 		})
@@ -314,10 +356,9 @@ func TestSLORedirectSignedOnlyAcceptsSignedMessages(t *testing.T) {
 		if err := SignRedirectMessage(params, "SAMLRequest", key, SigAlgRSASHA256, ""); err != nil {
 			t.Fatalf("sign request: %v", err)
 		}
-		w := httptest.NewRecorder()
-		idp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+params.Encode(), nil))
-		if w.Code != http.StatusFound {
-			t.Fatalf("status = %d body = %s", w.Code, w.Body.String())
+		result, err := idp.ProcessLogout(context.Background(), redirectLogoutMessage(params))
+		if err != nil || !result.Redirect || len(result.Document) == 0 || result.Destination != "https://sp.example/slo" {
+			t.Fatalf("result = %+v err = %v", result, err)
 		}
 	})
 
@@ -332,7 +373,7 @@ func TestSLORedirectSignedOnlyAcceptsSignedMessages(t *testing.T) {
 			SPResolver:               staticResolver{metadata: spMetadata},
 			WantLogoutRequestsSigned: true,
 			RedirectVerifier:         redirectResponseVerifier(cert),
-			Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+			Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 				return &auth.Principal{Subject: "alice"}, nil
 			}),
 		})
@@ -353,10 +394,9 @@ func TestSLORedirectSignedOnlyAcceptsSignedMessages(t *testing.T) {
 		if err := SignRedirectMessage(params, "SAMLResponse", key, SigAlgRSASHA256, ""); err != nil {
 			t.Fatalf("sign response: %v", err)
 		}
-		w := httptest.NewRecorder()
-		idp.HandleSLO(w, httptest.NewRequest(http.MethodGet, "/slo?"+params.Encode(), nil))
-		if w.Code != http.StatusOK || w.Body.String() != "logged out" {
-			t.Fatalf("status = %d body = %s", w.Code, w.Body.String())
+		result, err := idp.ProcessLogout(context.Background(), redirectLogoutMessage(params))
+		if err != nil || !result.Complete {
+			t.Fatalf("result = %+v err = %v", result, err)
 		}
 	})
 }

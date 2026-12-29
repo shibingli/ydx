@@ -1,7 +1,6 @@
 package oauth2
 
 import (
-	"net/http"
 	"net/url"
 
 	"github.com/shibingli/ydx/auth"
@@ -9,7 +8,7 @@ import (
 )
 
 // grantRefreshToken rotates or exchanges a refresh token. | grantRefreshToken 轮换或兑换刷新令牌。
-func (s *Server) grantRefreshToken(r *http.Request, client *Client, form url.Values) (*TokenResponse, error) {
+func (s *Server) grantRefreshToken(request grantRequest, client *Client, form url.Values) (*TokenResponse, error) {
 	if len(client.GrantTypes) > 0 && !client.AllowsGrant(GrantRefreshToken) {
 		return nil, errs.Detail(ErrUnauthorizedClient, "client cannot use the refresh-token grant | 客户端不能使用刷新令牌授权")
 	}
@@ -17,7 +16,7 @@ func (s *Server) grantRefreshToken(r *http.Request, client *Client, form url.Val
 	if raw == "" {
 		return nil, errs.Detail(ErrInvalidRequest, "refresh_token is required | refresh_token 必填")
 	}
-	record, err := s.config.Store.GetRefreshToken(r.Context(), auth.HashToken(raw))
+	record, err := s.config.Store.GetRefreshToken(request.context(), auth.HashToken(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -29,13 +28,13 @@ func (s *Server) grantRefreshToken(r *http.Request, client *Client, form url.Val
 	}
 	if record.Used {
 		// Reuse of a rotated token is a strong signal of theft. | 已轮换令牌再次出现是强烈的被盗信号。
-		_ = s.config.Store.RevokeRefreshToken(r.Context(), record.TokenHash, true)
+		_ = s.config.Store.RevokeRefreshToken(request.context(), record.TokenHash, true)
 		return nil, errs.Detail(ErrInvalidGrant, "refresh token replay detected | 检测到刷新令牌重放")
 	}
 	if !record.ExpiresAt.IsZero() && !s.Now().Before(record.ExpiresAt) {
 		return nil, errs.Detail(ErrInvalidGrant, "refresh token expired | 刷新令牌已过期")
 	}
-	jkt, err := s.dpopForTokenRequest(r.Context(), r, record.DPoPJKT, "")
+	jkt, err := s.dpopForTokenRequest(request.context(), request.dpop, record.DPoPJKT, "")
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +62,7 @@ func (s *Server) grantRefreshToken(r *http.Request, client *Client, form url.Val
 	}
 	cert := record.CertThumbprint
 	if cert == "" {
-		cert = certThumbprint(r)
+		cert = request.certThumbprint()
 	}
 	principal := record.Principal.Clone()
 	if principal == nil {
@@ -93,5 +92,5 @@ func (s *Server) grantRefreshToken(r *http.Request, client *Client, form url.Val
 		GrantID:        record.FamilyID,
 		IssuedAt:       s.Now(),
 	}
-	return s.issueTokens(r.Context(), grant, true)
+	return s.issueTokens(request.context(), grant, true)
 }

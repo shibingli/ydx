@@ -3,7 +3,6 @@ package cas
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -13,40 +12,8 @@ import (
 	"github.com/shibingli/ydx/log"
 )
 
-// CookieConfig configures the TGC cookie that carries the Ticket Granting Ticket identifier. |
-// CookieConfig 配置携带票据授予票据标识的 TGC Cookie。
-type CookieConfig struct {
-	// Name is the cookie name; it defaults to "TGC". | Name 是 Cookie 名；默认 "TGC"。
-	Name string
-	// Path scopes the cookie; it defaults to "/". | Path 限定 Cookie 范围；默认 "/"。
-	Path string
-	// Domain scopes the cookie to a parent domain; empty uses the request host. | Domain 把 Cookie 限定到父域；空值使用请求主机。
-	Domain string
-	// Secure marks the cookie HTTPS-only. Production deployments must set it. | Secure 标记 Cookie 仅 HTTPS。生产部署必须设置。
-	Secure bool
-	// SameSite controls cross-site sending; the zero value selects Lax. | SameSite 控制跨站发送；零值选择 Lax。
-	SameSite http.SameSite
-}
-
-// DefaultCookieConfig returns the conservative TGC cookie configuration. | DefaultCookieConfig
-// 返回保守的 TGC Cookie 配置。
-func DefaultCookieConfig() CookieConfig {
-	return CookieConfig{
-		Name:     CookieNameTGC,
-		Path:     "/",
-		SameSite: http.SameSiteLaxMode,
-	}
-}
-
-// ErrorHandler renders non-protocol failures such as a rejected login form. Protocol endpoints
-// (validate, serviceValidate, proxyValidate, proxy and samlValidate) always answer with their
-// protocol body instead. Implementations must not write ticket identifiers or credentials. |
-// ErrorHandler 渲染登录表单被拒绝等非协议失败。协议端点（validate、serviceValidate、
-// proxyValidate、proxy 与 samlValidate）始终以协议正文回答。实现不得写入票据标识或凭据。
-type ErrorHandler func(w http.ResponseWriter, r *http.Request, status int, err error)
-
-// LoginPageData is the view model passed to a LoginPageRenderer. | LoginPageData 是传递给
-// LoginPageRenderer 的视图模型。
+// LoginPageData is the view model rendered by HTTP adapters for the login and signed-in pages. |
+// LoginPageData 是 HTTP 适配器渲染登录与已登录页面的视图模型。
 type LoginPageData struct {
 	// Principal is the authenticated principal when LoggedIn is true. | Principal 在 LoggedIn 为 true 时是已认证主体。
 	Principal *auth.Principal
@@ -77,43 +44,18 @@ type LoginPageData struct {
 	LoggedIn bool
 }
 
-// LoginPageRenderer renders the login and signed-in pages. | LoginPageRenderer 渲染登录与已登录页面。
-type LoginPageRenderer func(w http.ResponseWriter, data *LoginPageData)
-
-// CSRFProtector guards the login POST against cross-site request forgery. | CSRFProtector 保护登录
-// POST 免受跨站请求伪造。
-//
-// Token is called while rendering the form; Verify is called before credentials are read. The
-// default is nil, which disables the check for deployments that rely on SameSite cookies. | 渲染表单
-// 时调用 Token；读取凭据前调用 Verify。默认值为 nil，适用于依赖 SameSite Cookie 的部署。
-type CSRFProtector interface {
-	// Token returns the token for r. | Token 返回 r 的令牌。
-	Token(r *http.Request) string
-	// Verify reports whether r carries a valid token. | Verify 报告 r 是否携带有效令牌。
-	Verify(r *http.Request) bool
-}
-
 // ServerConfig configures a CAS server. | ServerConfig 配置 CAS 服务端。
 type ServerConfig struct {
 	// ServiceRegistry restricts service URLs. The zero value fails closed: without a registry no
 	// service can receive a ticket. | ServiceRegistry 限制服务 URL。零值失败关闭：没有注册表时
 	// 任何服务都无法获得票据。
 	ServiceRegistry ServiceRegistry
-	// AllowAnyService explicitly accepts any syntactically valid service URL when ServiceRegistry
-	// is nil. Enable only for development; production deployments must configure a registry. |
-	// AllowAnyService 在 ServiceRegistry 为空时显式接受任意语法合法的服务 URL。仅用于开发；
-	// 生产部署必须配置注册表。
-	AllowAnyService bool
 	// FrontChannelLogoutResolver supplies the registered front-channel logout URL of each service.
 	// When nil, ServiceRegistry is used if it implements FrontChannelLogoutResolver. When neither
 	// does, browser logout only performs back-channel delivery and redirects as before. |
 	// FrontChannelLogoutResolver 提供服务已注册的前端登出 URL。为空时，若 ServiceRegistry 实现了
 	// FrontChannelLogoutResolver 则使用它；两者都没有时，浏览器登出只执行后端投递并按原行为重定向。
 	FrontChannelLogoutResolver FrontChannelLogoutResolver
-	// MaxFrontChannelLogoutServices caps how many distinct front-channel logout frames one page
-	// loads; zero uses DefaultMaxFrontChannelLogoutServices. | MaxFrontChannelLogoutServices 限制
-	// 单个页面加载的前端登出框架数量；零值使用 DefaultMaxFrontChannelLogoutServices。
-	MaxFrontChannelLogoutServices int
 	// TicketStore persists tickets. Nil creates an owned MemoryTicketStore with a janitor that
 	// Server.Close stops. | TicketStore 持久化票据。空值创建由 Server 持有的 MemoryTicketStore，
 	// 其清理器由 Server.Close 停止。
@@ -131,27 +73,11 @@ type ServerConfig struct {
 	// PrincipalProvider optionally refreshes principals on every validation. | PrincipalProvider
 	// 可选地在每次校验时刷新主体。
 	PrincipalProvider PrincipalProvider
-	// CSRFProtector guards the login POST. | CSRFProtector 保护登录 POST。
-	CSRFProtector CSRFProtector
-	// Clock overrides the time source for deterministic tests. | Clock 为确定性测试替换时间源。
-	Clock func() time.Time
-	// Logger receives operational warnings. It never receives ticket identifiers. | Logger 接收
-	// 运行告警。它绝不会收到票据标识。
-	Logger *log.Logger
-	// ErrorHandler renders non-protocol failures. | ErrorHandler 渲染非协议失败。
-	ErrorHandler ErrorHandler
-	// LoginPageRenderer replaces the built-in login and signed-in pages. | LoginPageRenderer
-	// 替换内置登录与已登录页面。
-	LoginPageRenderer LoginPageRenderer
-	// HTTPClient performs PGT callbacks and back-channel logout deliveries. Nil uses a client with
-	// a 10 second timeout that refuses redirects, so an HTTPS callback cannot be downgraded to plain
-	// HTTP. | HTTPClient 执行 PGT 回调与后端登出投递。空值使用超时 10 秒且拒绝重定向的客户端，避免
-	// HTTPS 回调被降级为明文 HTTP。
-	HTTPClient *http.Client
-	// LogoutObserver receives every back-channel logout delivery result. It is advisory: a failed
-	// delivery is never returned to the logging-out user. | LogoutObserver 接收每个后端登出投递结果。
-	// 它只用于观测：投递失败绝不会返回给执行登出的用户。
-	LogoutObserver LogoutObserver
+	// HTTPDoer performs PGT callbacks and back-channel logout deliveries. Nil fails those outbound
+	// requests closed; auth/router/protocol/cas provides a net/http implementation and constructors
+	// that install it. | HTTPDoer 执行 PGT 回调与后端登出投递。空值使这些出站请求失败关闭；
+	// auth/router/protocol/cas 提供 net/http 实现以及安装它的构造函数。
+	HTTPDoer HTTPDoer
 	// LogoutRequestSignatureVerifier verifies the XML signature of an inbound LogoutRequest. When
 	// nil, unsigned requests are accepted unless RequireSignedLogoutRequest is set, while a request
 	// that does carry a Signature is rejected because it cannot be verified. A configured verifier
@@ -161,10 +87,15 @@ type ServerConfig struct {
 	// 而携带 Signature 的请求因无法校验而被拒绝。配置的校验器必须要求签名引用 LogoutRequest 自身的
 	// ID，以抵御签名包裹；LogoutRequestXMLDSigVerifier 满足该要求。
 	LogoutRequestSignatureVerifier LogoutRequestSignatureVerifier
-	// RequireSignedLogoutRequest rejects inbound LogoutRequests that carry no XML signature. It has
-	// no effect on browser logout. | RequireSignedLogoutRequest 拒绝不带 XML 签名的入站
-	// LogoutRequest。它不影响浏览器登出。
-	RequireSignedLogoutRequest bool
+	// Clock overrides the time source for deterministic tests. | Clock 为确定性测试替换时间源。
+	Clock func() time.Time
+	// Logger receives operational warnings. It never receives ticket identifiers. | Logger 接收
+	// 运行告警。它绝不会收到票据标识。
+	Logger *log.Logger
+	// LogoutObserver receives every back-channel logout delivery result. It is advisory: a failed
+	// delivery is never returned to the logging-out user. | LogoutObserver 接收每个后端登出投递结果。
+	// 它只用于观测：投递失败绝不会返回给执行登出的用户。
+	LogoutObserver LogoutObserver
 	// SAMLResponseBuilder replaces the default unsigned SAML 1.1 response. | SAMLResponseBuilder
 	// 替换默认的不签名 SAML 1.1 响应。
 	SAMLResponseBuilder SAMLResponseBuilder
@@ -181,6 +112,10 @@ type ServerConfig struct {
 	LoginURL string
 	// CookieConfig configures the TGC cookie. | CookieConfig 配置 TGC Cookie。
 	CookieConfig CookieConfig
+	// MaxFrontChannelLogoutServices caps how many distinct front-channel logout frames one page
+	// loads; zero uses DefaultMaxFrontChannelLogoutServices. | MaxFrontChannelLogoutServices 限制
+	// 单个页面加载的前端登出框架数量；零值使用 DefaultMaxFrontChannelLogoutServices。
+	MaxFrontChannelLogoutServices int
 	// LogoutCallbackTimeout bounds one back-channel logout POST; zero uses
 	// DefaultLogoutCallbackTimeout. | LogoutCallbackTimeout 限定单次后端登出 POST；零值使用
 	// DefaultLogoutCallbackTimeout。
@@ -200,6 +135,15 @@ type ServerConfig struct {
 	// ClockSkew tolerates small clock differences when checking ticket expiry. | ClockSkew 在检查
 	// 票据过期时容忍少量时钟差异。
 	ClockSkew time.Duration
+	// AllowAnyService explicitly accepts any syntactically valid service URL when ServiceRegistry
+	// is nil. Enable only for development; production deployments must configure a registry. |
+	// AllowAnyService 在 ServiceRegistry 为空时显式接受任意语法合法的服务 URL。仅用于开发；
+	// 生产部署必须配置注册表。
+	AllowAnyService bool
+	// RequireSignedLogoutRequest rejects inbound LogoutRequests that carry no XML signature. It has
+	// no effect on browser logout. | RequireSignedLogoutRequest 拒绝不带 XML 签名的入站
+	// LogoutRequest。它不影响浏览器登出。
+	RequireSignedLogoutRequest bool
 	// AllowInsecurePGTCallback permits http:// pgtUrl callbacks. It exists for local tests and
 	// must not be enabled in production. | AllowInsecurePGTCallback 允许 http:// 的 pgtUrl 回调。
 	// 它用于本地测试，不得在生产启用。
@@ -208,9 +152,10 @@ type ServerConfig struct {
 
 // Server is a CAS 1.0/2.0/3.0 authentication server. | Server 是 CAS 1.0/2.0/3.0 认证服务器。
 //
-// A Server is safe for concurrent use after construction. Every exported handler method has the
-// router.HandlerFuncRaw signature and is also a valid net/http handler. | Server 构造后可并发安全
-// 使用。每个导出的处理器方法都具有 router.HandlerFuncRaw 签名，同时也是合法的 net/http 处理器。
+// A Server is safe for concurrent use after construction. HTTP handlers are provided by the
+// auth/router/protocol/cas adapter; this package exposes transport-neutral protocol operations. |
+// Server 构造后可并发安全使用。HTTP 处理器由 auth/router/protocol/cas 适配包提供；本包暴露与传输
+// 无关的协议操作。
 type Server struct {
 	store         TicketStore
 	sessions      ServiceSessionRegistry
@@ -218,7 +163,7 @@ type Server struct {
 	ownedStore    *MemoryTicketStore
 	ownedSessions *MemoryServiceSessionRegistry
 	now           func() time.Time
-	httpClient    *http.Client
+	httpDoer      HTTPDoer
 	config        ServerConfig
 }
 
@@ -265,10 +210,7 @@ func NewServer(config ServerConfig) (*Server, error) {
 	if cookie.Path == "" {
 		cookie.Path = defaults.Path
 	}
-	if cookie.SameSite == 0 {
-		cookie.SameSite = http.SameSiteLaxMode
-	}
-	if cookie.SameSite == http.SameSiteNoneMode && !cookie.Secure {
+	if cookie.SameSite == SameSiteNone && !cookie.Secure {
 		return nil, errs.Detail(ErrInvalidConfig, "SameSite=None requires Secure | SameSite=None 需要 Secure")
 	}
 	// HttpOnly is not configurable: a TGC must never be readable from script. | HttpOnly 不可配置：
@@ -303,16 +245,24 @@ func NewServer(config ServerConfig) (*Server, error) {
 		server.sessions = registry
 		server.ownedSessions = registry
 	}
-	server.httpClient = config.HTTPClient
-	if server.httpClient == nil {
-		server.httpClient = &http.Client{
-			Timeout: 10 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+	server.httpDoer = config.HTTPDoer
+	if server.httpDoer == nil {
+		server.httpDoer = failingHTTPDoer{}
 	}
 	return server, nil
+}
+
+// UseHTTPDoer installs doer when the server has no configured HTTPDoer. It is intended for HTTP
+// adapters during construction, before the server handles requests, and never replaces a
+// caller-supplied doer. | UseHTTPDoer 在服务端未配置 HTTPDoer 时安装 doer。它供 HTTP 适配器在构造
+// 期间、服务端处理请求之前调用，且绝不替换调用方提供的 doer。
+func (s *Server) UseHTTPDoer(doer HTTPDoer) {
+	if s == nil || doer == nil {
+		return
+	}
+	if _, failed := s.httpDoer.(failingHTTPDoer); failed || s.httpDoer == nil {
+		s.httpDoer = doer
+	}
 }
 
 // Config returns a copy of the normalized server configuration. | Config 返回规范化后的服务端配置副本。
@@ -349,23 +299,6 @@ func (s *Server) EndpointURL(prefix, path string) string {
 	return base + relative
 }
 
-// HTTPHandler returns a net/http multiplexer with every protocol endpoint mounted under prefix. |
-// HTTPHandler 返回在 prefix 下挂载全部协议端点的 net/http 多路复用器。
-func (s *Server) HTTPHandler(prefix string) http.Handler {
-	p := normalizePrefix(prefix)
-	mux := http.NewServeMux()
-	mux.HandleFunc(p+"/login", s.Login)
-	mux.HandleFunc(p+"/logout", s.Logout)
-	mux.HandleFunc(p+"/serviceValidate", s.ServiceValidate)
-	mux.HandleFunc(p+"/p3/serviceValidate", s.P3ServiceValidate)
-	mux.HandleFunc(p+"/proxyValidate", s.ProxyValidate)
-	mux.HandleFunc(p+"/p3/proxyValidate", s.P3ProxyValidate)
-	mux.HandleFunc(p+"/proxy", s.Proxy)
-	mux.HandleFunc(p+"/validate", s.Validate)
-	mux.HandleFunc(p+"/samlValidate", s.SAMLValidate)
-	return mux
-}
-
 // nowTime returns the current UTC time from the configured clock. | nowTime 返回配置时钟的当前 UTC 时间。
 func (s *Server) nowTime() time.Time { return auth.Now(s.now) }
 
@@ -373,6 +306,12 @@ func (s *Server) nowTime() time.Time { return auth.Now(s.now) }
 // server clock does not reject a fresh ticket. | expiryNow 返回用于过期检查的时间，按 ClockSkew
 // 前移，避免稍慢的服务端时钟拒绝新票据。
 func (s *Server) expiryNow() time.Time { return s.nowTime().Add(-s.config.ClockSkew) }
+
+// AllowsService reports whether service may receive a ticket. | AllowsService 报告 service 是否可以
+// 接收票据。
+func (s *Server) AllowsService(ctx context.Context, service string) bool {
+	return s.allowsService(ctx, service)
+}
 
 // allowsService reports whether service may receive a ticket. | allowsService 报告 service 是否可以接收票据。
 func (s *Server) allowsService(ctx context.Context, service string) bool {
@@ -428,17 +367,15 @@ func (s *Server) principalFor(ctx context.Context, ticket *Ticket) (*auth.Princi
 	return ticket.Principal.Clone(), nil
 }
 
-// ticketFromRequest returns the valid TGT carried by the TGC cookie. | ticketFromRequest 返回 TGC
-// Cookie 携带的有效 TGT。
-func (s *Server) ticketFromRequest(r *http.Request) (*Ticket, bool) {
-	if r == nil {
+// TicketFromTGT returns the valid TGT identified by tgtID. | TicketFromTGT 返回 tgtID 标识的有效 TGT。
+func (s *Server) TicketFromTGT(ctx context.Context, tgtID string) (*Ticket, bool) {
+	if s == nil || tgtID == "" {
 		return nil, false
 	}
-	cookie, err := r.Cookie(s.config.CookieConfig.Name)
-	if err != nil || cookie.Value == "" {
-		return nil, false
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	ticket, err := s.store.Get(r.Context(), cookie.Value)
+	ticket, err := s.store.Get(ctx, tgtID)
 	if err != nil || ticket.Type != TicketTGT {
 		return nil, false
 	}
@@ -446,42 +383,6 @@ func (s *Server) ticketFromRequest(r *http.Request) (*Ticket, bool) {
 		return nil, false
 	}
 	return ticket, true
-}
-
-// tgcCookie returns the Set-Cookie value for a TGT. | tgcCookie 返回 TGT 的 Set-Cookie 值。
-func (s *Server) tgcCookie(tgt *Ticket, rememberMe bool) *http.Cookie {
-	cookie := &http.Cookie{
-		Name:     s.config.CookieConfig.Name,
-		Value:    tgt.ID,
-		Path:     s.config.CookieConfig.Path,
-		Domain:   s.config.CookieConfig.Domain,
-		HttpOnly: true,
-		Secure:   s.config.CookieConfig.Secure,
-		SameSite: s.config.CookieConfig.SameSite,
-	}
-	if rememberMe {
-		ttl := tgt.ExpiresAt.Sub(s.nowTime())
-		if ttl > 0 {
-			cookie.Expires = tgt.ExpiresAt
-			cookie.MaxAge = int(ttl.Seconds())
-		}
-	}
-	return cookie
-}
-
-// clearTGCCookie returns a cookie that removes the TGC from the browser. | clearTGCCookie 返回从浏览器删除 TGC 的 Cookie。
-func (s *Server) clearTGCCookie() *http.Cookie {
-	return &http.Cookie{
-		Name:     s.config.CookieConfig.Name,
-		Value:    "",
-		Path:     s.config.CookieConfig.Path,
-		Domain:   s.config.CookieConfig.Domain,
-		MaxAge:   -1,
-		Expires:  time.Unix(1, 0).UTC(),
-		HttpOnly: true,
-		Secure:   s.config.CookieConfig.Secure,
-		SameSite: s.config.CookieConfig.SameSite,
-	}
 }
 
 // destroyTGT removes a TGT and every ticket derived from it. | destroyTGT 删除 TGT 及其派生的全部票据。
@@ -507,50 +408,6 @@ func (s *Server) destroyTGT(ctx context.Context, tgtID string) []*ServiceSession
 	return sessions
 }
 
-// fail renders a non-protocol failure through ErrorHandler or the built-in plain-text response. |
-// fail 通过 ErrorHandler 或内置纯文本响应渲染非协议失败。
-func (s *Server) fail(w http.ResponseWriter, r *http.Request, status int, err error) {
-	if s.config.ErrorHandler != nil {
-		s.config.ErrorHandler(w, r, status, err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte(http.StatusText(status) + "\n"))
-}
-
-// methodAllowed reports whether m is one of the accepted methods and fails otherwise. | methodAllowed
-// 报告 m 是否为可接受方法之一，否则写失败响应。
-func (s *Server) methodAllowed(w http.ResponseWriter, r *http.Request, methods ...string) bool {
-	for _, method := range methods {
-		if r.Method == method {
-			return true
-		}
-	}
-	if r.Method == http.MethodHead {
-		for _, method := range methods {
-			if method == http.MethodGet {
-				return true
-			}
-		}
-	}
-	w.Header().Set("Allow", strings.Join(methods, ", "))
-	s.fail(w, r, http.StatusMethodNotAllowed, errs.Detail(ErrInvalidRequest, "method %s is not allowed | 方法 %s 不允许", r.Method, r.Method))
-	return false
-}
-
-// redirectToService sends a 302 with the ticket query parameter attached to service. | redirectToService
-// 发送 302，并把 ticket 查询参数附加到 service。
-func (s *Server) redirectToService(w http.ResponseWriter, r *http.Request, service, ticket string) {
-	target, err := withTicket(service, ticket)
-	if err != nil {
-		s.fail(w, r, http.StatusBadRequest, err)
-		return
-	}
-	http.Redirect(w, r, target, http.StatusFound)
-}
-
 // withTicket returns service with its ticket query parameter set to ticket. | withTicket 返回把
 // ticket 查询参数设为 ticket 的 service。
 func withTicket(service, ticket string) (string, error) {
@@ -567,9 +424,9 @@ func withTicket(service, ticket string) (string, error) {
 	return parsed.String(), nil
 }
 
-// isAuthFailure reports whether err is one of the account-state login failures. | isAuthFailure
+// IsAuthFailure reports whether err is one of the account-state login failures. | IsAuthFailure
 // 报告 err 是否为账号状态类登录失败。
-func isAuthFailure(err error) bool {
+func IsAuthFailure(err error) bool {
 	return errors.Is(err, auth.ErrInvalidCredentials) ||
 		errors.Is(err, auth.ErrAccountLocked) ||
 		errors.Is(err, auth.ErrAccountDisabled) ||
@@ -577,10 +434,10 @@ func isAuthFailure(err error) bool {
 		errors.Is(err, auth.ErrMFARequired)
 }
 
-// loginErrorMessage maps an authentication failure to a user-facing message. It deliberately never
-// reveals whether the account exists. | loginErrorMessage 把认证失败映射为用户可见文案。它刻意
+// LoginErrorMessage maps an authentication failure to a user-facing message. It deliberately never
+// reveals whether the account exists. | LoginErrorMessage 把认证失败映射为用户可见文案。它刻意
 // 从不泄露账号是否存在。
-func loginErrorMessage(err error) string {
+func LoginErrorMessage(err error) string {
 	switch {
 	case errors.Is(err, auth.ErrAccountLocked):
 		return "Account is locked | 账号已锁定"

@@ -1,8 +1,6 @@
 package saml
 
 import (
-	"io"
-	"net/http"
 	"strings"
 
 	"github.com/shibingli/ydx/errs"
@@ -74,24 +72,24 @@ func soapNamespace(version SOAPVersion) string {
 	return NamespaceSOAP
 }
 
-// soapContentType returns the content type of version, defaulting to SOAP 1.1. | soapContentType 返回
-// version 的内容类型，默认 SOAP 1.1。
-func soapContentType(version SOAPVersion) string {
+// SOAPContentTypeFor returns the content type of version, defaulting to SOAP 1.1. | SOAPContentTypeFor
+// 返回 version 的内容类型，默认 SOAP 1.1。
+func SOAPContentTypeFor(version SOAPVersion) string {
 	if version == SOAPVersion12 {
 		return SOAPContentType12
 	}
 	return SOAPContentType
 }
 
-// buildSOAPEnvelope wraps an already-serialized SAML protocol element in a SOAP 1.1 envelope. |
-// buildSOAPEnvelope 把已序列化的 SAML 协议元素包装为 SOAP 1.1 信封。
-func buildSOAPEnvelope(payload []byte) []byte {
-	return buildSOAPEnvelopeVersion(SOAPVersion11, payload)
+// BuildSOAPEnvelope wraps an already-serialized SAML protocol element in a SOAP 1.1 envelope. |
+// BuildSOAPEnvelope 把已序列化的 SAML 协议元素包装为 SOAP 1.1 信封。
+func BuildSOAPEnvelope(payload []byte) []byte {
+	return BuildSOAPEnvelopeVersion(SOAPVersion11, payload)
 }
 
-// buildSOAPEnvelopeVersion wraps payload in an envelope of version. | buildSOAPEnvelopeVersion 把
+// BuildSOAPEnvelopeVersion wraps payload in an envelope of version. | BuildSOAPEnvelopeVersion 把
 // payload 包装为 version 版本的信封。
-func buildSOAPEnvelopeVersion(version SOAPVersion, payload []byte) []byte {
+func BuildSOAPEnvelopeVersion(version SOAPVersion, payload []byte) []byte {
 	prefix := `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="` +
 		soapNamespace(version) + `"><soapenv:Body>`
 	const suffix = `</soapenv:Body></soapenv:Envelope>`
@@ -102,48 +100,19 @@ func buildSOAPEnvelopeVersion(version SOAPVersion, payload []byte) []byte {
 	return out
 }
 
-// writeSOAPPayload writes a SOAP 1.1 envelope carrying payload. | writeSOAPPayload 写入携带 payload
-// 的 SOAP 1.1 信封。
-func writeSOAPPayload(w http.ResponseWriter, payload []byte) {
-	writeSOAPPayloadVersion(w, SOAPVersion11, payload)
-}
-
-// writeSOAPPayloadVersion writes a SOAP envelope of version carrying payload. | writeSOAPPayloadVersion
-// 写入携带 payload 的 version 版本 SOAP 信封。
-func writeSOAPPayloadVersion(w http.ResponseWriter, version SOAPVersion, payload []byte) {
-	body := buildSOAPEnvelopeVersion(version, payload)
-	w.Header().Set("Content-Type", soapContentType(version))
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
-}
-
-// writeSOAPFault writes a SOAP 1.1 Fault envelope with the given HTTP status. | writeSOAPFault 以给定
-// HTTP 状态写入 SOAP 1.1 异常信封。
-func writeSOAPFault(w http.ResponseWriter, status int, code, reason string) {
-	writeSOAPFaultVersion(w, SOAPVersion11, status, code, reason)
-}
-
-// writeSOAPFaultVersion writes a SOAP Fault envelope of version with the given HTTP status. SOAP 1.2
-// faults use Code/Value and Reason/Text with the env:Sender and env:Receiver codes. |
-// writeSOAPFaultVersion 以给定 HTTP 状态写入 version 版本的 SOAP 异常信封。SOAP 1.2 异常使用
-// Code/Value 与 Reason/Text，并采用 env:Sender 与 env:Receiver 代码。
-func writeSOAPFaultVersion(w http.ResponseWriter, version SOAPVersion, status int, code, reason string) {
-	var fault string
+// BuildSOAPFault builds a SOAP Fault envelope of version. SOAP 1.2 faults use Code/Value and
+// Reason/Text with the env:Sender and env:Receiver codes. | BuildSOAPFault 构建 version 版本的 SOAP
+// 异常信封。SOAP 1.2 异常使用 Code/Value 与 Reason/Text，并采用 env:Sender 与 env:Receiver 代码。
+func BuildSOAPFault(version SOAPVersion, code, reason string) []byte {
 	if version == SOAPVersion12 {
-		fault = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="` + NamespaceSOAP12 +
+		return []byte(`<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="` + NamespaceSOAP12 +
 			`"><soapenv:Body><soapenv:Fault><soapenv:Code><soapenv:Value>` + htmlEscape(soap12FaultCode(code)) +
 			`</soapenv:Value></soapenv:Code><soapenv:Reason><soapenv:Text xml:lang="en">` + htmlEscape(reason) +
-			`</soapenv:Text></soapenv:Reason></soapenv:Fault></soapenv:Body></soapenv:Envelope>`
-	} else {
-		fault = `<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="` + NamespaceSOAP +
-			`"><soapenv:Body><soapenv:Fault><faultcode>` + htmlEscape(code) +
-			`</faultcode><faultstring>` + htmlEscape(reason) + `</faultstring></soapenv:Fault></soapenv:Body></soapenv:Envelope>`
+			`</soapenv:Text></soapenv:Reason></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
 	}
-	w.Header().Set("Content-Type", soapContentType(version))
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte(fault))
+	return []byte(`<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="` + NamespaceSOAP +
+		`"><soapenv:Body><soapenv:Fault><faultcode>` + htmlEscape(code) +
+		`</faultcode><faultstring>` + htmlEscape(reason) + `</faultstring></soapenv:Fault></soapenv:Body></soapenv:Envelope>`)
 }
 
 // soap12FaultCode maps a SOAP 1.1-style fault code to a SOAP 1.2 fault code. | soap12FaultCode 把
@@ -156,10 +125,10 @@ func soap12FaultCode(code string) string {
 	return "env:Receiver"
 }
 
-// soapVersionFromContentType returns the SOAP version implied by a content type, or an empty version
-// when the media type is not a SOAP media type. | soapVersionFromContentType 返回内容类型隐含的 SOAP
+// SOAPVersionFromContentType returns the SOAP version implied by a content type, or an empty version
+// when the media type is not a SOAP media type. | SOAPVersionFromContentType 返回内容类型隐含的 SOAP
 // 版本；不是 SOAP 媒体类型时返回空版本。
-func soapVersionFromContentType(contentType string) SOAPVersion {
+func SOAPVersionFromContentType(contentType string) SOAPVersion {
 	mediaType := strings.ToLower(strings.TrimSpace(contentType))
 	if index := strings.IndexByte(mediaType, ';'); index >= 0 {
 		mediaType = strings.TrimSpace(mediaType[:index])
@@ -174,9 +143,9 @@ func soapVersionFromContentType(contentType string) SOAPVersion {
 	}
 }
 
-// soapActionFromContentType returns the action parameter of a SOAP 1.2 content type. | soapActionFromContentType
-// 返回 SOAP 1.2 内容类型的 action 参数。
-func soapActionFromContentType(contentType string) string {
+// SOAPActionFromContentType returns the action parameter of a SOAP 1.2 content type. |
+// SOAPActionFromContentType 返回 SOAP 1.2 内容类型的 action 参数。
+func SOAPActionFromContentType(contentType string) string {
 	parts := strings.Split(contentType, ";")
 	for _, part := range parts[1:] {
 		key, value, ok := strings.Cut(part, "=")
@@ -188,54 +157,20 @@ func soapActionFromContentType(contentType string) string {
 	return ""
 }
 
-// soapRequestVersion returns the SOAP version declared by r, defaulting to SOAP 1.1. | soapRequestVersion
-// 返回 r 声明的 SOAP 版本，默认 SOAP 1.1。
-func soapRequestVersion(r *http.Request) SOAPVersion {
-	if r == nil {
-		return SOAPVersion11
-	}
-	if version := soapVersionFromContentType(r.Header.Get("Content-Type")); version != "" {
-		return version
-	}
-	return SOAPVersion11
-}
-
-// checkSOAPAction accepts a missing SOAPAction header and rejects a mismatched one. Quoted and
+// CheckSOAPAction accepts a missing SOAPAction header and rejects a mismatched one. Quoted and
 // unquoted action values are both accepted; a SOAP 1.2 action parameter in the content type is used
-// when the header is absent. | checkSOAPAction 接受缺失的 SOAPAction 头并拒绝不匹配的取值。带引号与
+// when the header is absent. | CheckSOAPAction 接受缺失的 SOAPAction 头并拒绝不匹配的取值。带引号与
 // 不带引号的取值均可接受；头缺失时使用内容类型中的 SOAP 1.2 action 参数。
-func checkSOAPAction(r *http.Request, want string) error {
-	if r == nil {
-		return errs.Detail(ErrInvalidRequest, "request is nil | 请求为空")
-	}
-	action := strings.TrimSpace(r.Header.Get("SOAPAction"))
+func CheckSOAPAction(action, contentType, want string) error {
+	action = strings.TrimSpace(action)
 	action = strings.Trim(action, `"'`)
 	if action == "" {
-		action = soapActionFromContentType(r.Header.Get("Content-Type"))
+		action = SOAPActionFromContentType(contentType)
 	}
 	if action == "" || action == want {
 		return nil
 	}
 	return errs.Detail(ErrInvalidRequest, "SOAPAction %[1]q | SOAPAction %[1]q", action)
-}
-
-// readSOAPBody reads a SOAP request body bounded by MaxSOAPMessageBytes. | readSOAPBody 读取受
-// MaxSOAPMessageBytes 约束的 SOAP 请求正文。
-func readSOAPBody(r *http.Request) ([]byte, error) {
-	if r == nil || r.Body == nil {
-		return nil, errs.Detail(ErrInvalidRequest, "SOAP body is missing | 缺少 SOAP 正文")
-	}
-	if r.ContentLength > MaxSOAPMessageBytes {
-		return nil, errs.Detail(ErrLimit, "SOAP body exceeds %d bytes | SOAP 正文超过 %d 字节", MaxSOAPMessageBytes, MaxSOAPMessageBytes)
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, MaxSOAPMessageBytes+1))
-	if err != nil {
-		return nil, errs.WrapDetail(err, ErrInvalidRequest, "SOAP body | SOAP 正文")
-	}
-	if len(body) > MaxSOAPMessageBytes {
-		return nil, errs.Detail(ErrLimit, "SOAP body exceeds %d bytes | SOAP 正文超过 %d 字节", MaxSOAPMessageBytes, MaxSOAPMessageBytes)
-	}
-	return body, nil
 }
 
 // soapEnvelope is a parsed SOAP 1.1 or SOAP 1.2 envelope. | soapEnvelope 是解析后的 SOAP 1.1 或

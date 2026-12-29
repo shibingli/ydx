@@ -422,7 +422,7 @@ func TestBrokerDiscoveryPolicyApplied(t *testing.T) {
 	service, _ := newTestAuthService(t)
 	broker, err := NewBroker(BrokerConfig{
 		Service:      service,
-		HTTPClient:   fixture.server.Client(),
+		HTTPClient:   testHTTPClient(fixture.server.Client()),
 		Now:          clock.Now,
 		DiscoveryTTL: time.Hour,
 	})

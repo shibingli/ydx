@@ -1,19 +1,53 @@
 package cas
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/shibingli/ydx/auth"
-	"github.com/shibingli/ydx/router"
 )
+
+// testHTTPDoer implements HTTPDoer with net/http for protocol tests. | testHTTPDoer 为协议测试使用
+// net/http 实现 HTTPDoer。
+type testHTTPDoer struct {
+	client *http.Client
+}
+
+// Do implements HTTPDoer. | Do 实现 HTTPDoer。
+func (d *testHTTPDoer) Do(ctx context.Context, request *HTTPRequest) (*HTTPResponse, error) {
+	var body io.Reader
+	if request.Body != nil {
+		body = bytes.NewReader(request.Body)
+	}
+	httpRequest, err := http.NewRequestWithContext(ctx, request.Method, request.URL, body)
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range request.Header {
+		httpRequest.Header.Set(key, value)
+	}
+	response, err := d.client.Do(httpRequest)
+	if err != nil {
+		return nil, err
+	}
+	return &HTTPResponse{Body: response.Body, Header: response.Header, StatusCode: response.StatusCode}, nil
+}
+
+// newTestHTTPDoer returns a test HTTP doer that refuses redirects. | newTestHTTPDoer 返回拒绝重定向
+// 的测试 HTTP doer。
+func newTestHTTPDoer() HTTPDoer {
+	return &testHTTPDoer{client: &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}}
+}
 
 const (
 	testIssuer       = "https://cas.example.com"
@@ -73,6 +107,7 @@ func newTestServer(t *testing.T, options ...func(*ServerConfig)) (*Server, *Memo
 		TicketStore:     store,
 		Authenticator:   AuthenticatorFunc(testAuthenticator),
 		Clock:           clock.Now,
+		HTTPDoer:        newTestHTTPDoer(),
 	}
 	for _, option := range options {
 		option(&config)
@@ -85,121 +120,6 @@ func newTestServer(t *testing.T, options ...func(*ServerConfig)) (*Server, *Memo
 		_ = server.Close()
 	})
 	return server, store, clock
-}
-
-// newTestRouter mounts the server at /cas. | newTestRouter 把服务器挂载到 /cas。
-func newTestRouter(t *testing.T, server *Server) *router.Router {
-	t.Helper()
-	r := router.New()
-	const p = "/cas"
-	r.HandleRaw(http.MethodGet, p+"/login", server.Login)
-	r.HandleRaw(http.MethodPost, p+"/login", server.Login)
-	r.HandleRaw(http.MethodGet, p+"/logout", server.Logout)
-	r.HandleRaw(http.MethodPost, p+"/logout", server.Logout)
-	r.HandleRaw(http.MethodGet, p+"/serviceValidate", server.ServiceValidate)
-	r.HandleRaw(http.MethodGet, p+"/p3/serviceValidate", server.P3ServiceValidate)
-	r.HandleRaw(http.MethodGet, p+"/proxyValidate", server.ProxyValidate)
-	r.HandleRaw(http.MethodGet, p+"/p3/proxyValidate", server.P3ProxyValidate)
-	r.HandleRaw(http.MethodGet, p+"/proxy", server.Proxy)
-	r.HandleRaw(http.MethodGet, p+"/validate", server.Validate)
-	r.HandleRaw(http.MethodGet, p+"/samlValidate", server.SAMLValidate)
-	r.HandleRaw(http.MethodPost, p+"/samlValidate", server.SAMLValidate)
-	return r
-}
-
-// serve performs an in-process request. | serve 执行进程内请求。
-func serve(t *testing.T, handler http.Handler, method, target string, form url.Values, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-	t.Helper()
-	var body io.Reader
-	if form != nil {
-		body = strings.NewReader(form.Encode())
-	}
-	request := httptest.NewRequest(method, target, body)
-	if form != nil {
-		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	}
-	for _, cookie := range cookies {
-		if cookie == nil {
-			continue
-		}
-		request.AddCookie(cookie)
-	}
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	return recorder
-}
-
-// loginForm performs a login POST and returns the recorder. | loginForm 执行登录 POST 并返回记录器。
-func loginForm(t *testing.T, handler http.Handler, username, password, service string, extra url.Values, cookies ...*http.Cookie) *httptest.ResponseRecorder {
-	t.Helper()
-	form := url.Values{}
-	form.Set("username", username)
-	form.Set("password", password)
-	if service != "" {
-		form.Set("service", service)
-	}
-	for key, values := range extra {
-		for _, value := range values {
-			form.Set(key, value)
-		}
-	}
-	return serve(t, handler, http.MethodPost, "/cas/login", form, cookies...)
-}
-
-// tgcFrom returns the TGC cookie set by a response. | tgcFrom 返回响应设置的 TGC Cookie。
-func tgcFrom(t *testing.T, recorder *httptest.ResponseRecorder) *http.Cookie {
-	t.Helper()
-	for _, cookie := range recorder.Result().Cookies() {
-		if cookie.Name == CookieNameTGC && cookie.Value != "" {
-			return cookie
-		}
-	}
-	t.Fatalf("response has no TGC cookie; headers: %v", recorder.Header())
-	return nil
-}
-
-// ticketFromLocation extracts the ticket query parameter of a redirect location. | ticketFromLocation
-// 从重定向 Location 提取 ticket 查询参数。
-func ticketFromLocation(t *testing.T, recorder *httptest.ResponseRecorder) string {
-	t.Helper()
-	location := recorder.Header().Get("Location")
-	if location == "" {
-		t.Fatalf("response has no Location header")
-	}
-	parsed, err := url.Parse(location)
-	if err != nil {
-		t.Fatalf("Location %q: %v", location, err)
-	}
-	return parsed.Query().Get("ticket")
-}
-
-// loginAndTicket logs in and returns the TGC cookie and the issued ST. | loginAndTicket 登录并返回
-// TGC Cookie 与已签发的 ST。
-func loginAndTicket(t *testing.T, handler http.Handler, service string) (*http.Cookie, string) {
-	t.Helper()
-	recorder := loginForm(t, handler, "alice", "secret", service, nil)
-	if recorder.Code != http.StatusFound {
-		t.Fatalf("login status = %d, want 302; body: %s", recorder.Code, recorder.Body.String())
-	}
-	ticket := ticketFromLocation(t, recorder)
-	if !strings.HasPrefix(ticket, TicketPrefixST) {
-		t.Fatalf("login ticket = %q, want ST prefix", ticket)
-	}
-	return tgcFrom(t, recorder), ticket
-}
-
-// loginTGC performs a service-less login and returns the TGC cookie. | loginTGC 执行无服务的登录并
-// 返回 TGC Cookie。
-func loginTGC(t *testing.T, handler http.Handler) *http.Cookie {
-	t.Helper()
-	recorder := loginForm(t, handler, "alice", "secret", "", nil)
-	if recorder.Code != http.StatusFound {
-		t.Fatalf("login status = %d, want 302; body: %s", recorder.Code, recorder.Body.String())
-	}
-	if location := recorder.Header().Get("Location"); location != "/cas/login" {
-		t.Fatalf("service-less login Location = %q, want /cas/login", location)
-	}
-	return tgcFrom(t, recorder)
 }
 
 // issueTestTickets creates a TGT and an ST directly in the store. | issueTestTickets 直接在存储中创建 TGT 与 ST。
@@ -215,35 +135,4 @@ func issueTestTickets(t *testing.T, server *Server, service string) (*Ticket, *T
 		t.Fatalf("issue ST: %v", err)
 	}
 	return tgt, st
-}
-
-// elementText returns the text content of the first cas:<element> element in body. | elementText
-// 返回 body 中第一个 cas:<element> 元素的文本内容。
-func elementText(t *testing.T, body, element string) string {
-	t.Helper()
-	open := "<cas:" + element + ">"
-	closeTag := "</cas:" + element + ">"
-	start := strings.Index(body, open)
-	if start < 0 {
-		t.Fatalf("response has no %s element: %s", element, body)
-	}
-	start += len(open)
-	end := strings.Index(body[start:], closeTag)
-	if end < 0 {
-		t.Fatalf("response has no closing %s element: %s", element, body)
-	}
-	return body[start : start+end]
-}
-
-// validateURL builds a protocol endpoint target. | validateURL 构建协议端点目标。
-func validateURL(endpoint, ticket, service string, extra url.Values) string {
-	query := url.Values{}
-	query.Set("ticket", ticket)
-	query.Set("service", service)
-	for key, values := range extra {
-		for _, value := range values {
-			query.Set(key, value)
-		}
-	}
-	return "/cas/" + endpoint + "?" + query.Encode()
 }

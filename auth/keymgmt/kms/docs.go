@@ -1,8 +1,10 @@
 // Package kms is a self-contained key management service: NIST SP 800-57 key lifecycle, envelope
 // encryption, authenticated encryption, digital signatures, key wrapping, HKDF derivation and an
-// audited HTTP API with YD router and net/http entry points. | kms 包是自包含的密钥管理服务：
-// NIST SP 800-57 密钥生命周期、信封加密、认证加密、数字签名、密钥包装、HKDF 派生，以及同时提供
-// YD 路由与 net/http 入口的审计 HTTP API。
+// auditable event stream. The package is transport-neutral; the net/http API and YD router
+// registration live in github.com/shibingli/ydx/auth/router/keymgmt/kms. | kms 包是自包含的密钥管理
+// 服务：NIST SP 800-57 密钥生命周期、信封加密、认证加密、数字签名、密钥包装、HKDF 派生与可审计的
+// 事件流。本包与传输无关；net/http API 与 YD 路由注册位于
+// github.com/shibingli/ydx/auth/router/keymgmt/kms。
 //
 // # Key lifecycle | 密钥生命周期
 //
@@ -80,12 +82,12 @@
 //	if err != nil {
 //		return err
 //	}
-//	server, err := kms.NewServer(service, kms.ServerConfig{})
+//	server, err := kmsrouter.NewServer(service, kmsrouter.ServerConfig{})
 //	if err != nil {
 //		return err
 //	}
 //	r := router.New()
-//	server.Register(r, "/kms")
+//	kmsrouter.Register(r, server, "/kms")
 //	// POST /kms/keys, POST /kms/keys/:id/activate, POST /kms/encrypt, ...
 //
 // # net/http usage | net/http 用法
@@ -94,13 +96,13 @@
 //	mux.Handle("/kms/", http.StripPrefix("/kms", server.HTTPHandler("")))
 //	// or mount directly: mux.Handle("/kms/", server.HTTPHandler("/kms"))
 //
-// The HTTP API uses ydx/json and ydx/base64, sets Cache-Control: no-store, and limits request
-// bodies to 1 MiB by default. ServerConfig.AllowedOrigins and AllowedHosts bound cross-origin
-// callers and Host headers; RequireSameOrigin (implied by CookieAuth) rejects state-changing browser
-// requests without a same-origin Origin or Sec-Fetch-Site header, and CSRFCheck adds token
-// validation. Leaving these fields empty keeps the permissive pre-existing behavior. | HTTP API 使用
-// ydx/json 与 ydx/base64，设置 Cache-Control: no-store，并默认把请求体限制为 1 MiB。
-// ServerConfig.AllowedOrigins 与 AllowedHosts 约束跨域调用方与 Host 头；RequireSameOrigin
-// （CookieAuth 会隐含开启）拒绝缺少同源 Origin 或 Sec-Fetch-Site 头的状态变更浏览器请求，
-// CSRFCheck 可追加令牌校验。上述字段留空时保持原有的宽松行为。
+// The adapter HTTP API uses ydx/json and ydx/base64, sets Cache-Control: no-store, and limits
+// request bodies to 1 MiB by default. ServerConfig.AllowedOrigins and AllowedHosts bound
+// cross-origin callers and Host headers; RequireSameOrigin (implied by CookieAuth) rejects
+// state-changing browser requests without a same-origin Origin or Sec-Fetch-Site header, and
+// CSRFCheck adds token validation. Leaving these fields empty keeps the permissive pre-existing
+// behavior. | 适配层 HTTP API 使用 ydx/json 与 ydx/base64，设置 Cache-Control: no-store，并默认把
+// 请求体限制为 1 MiB。ServerConfig.AllowedOrigins 与 AllowedHosts 约束跨域调用方与 Host 头；
+// RequireSameOrigin（CookieAuth 会隐含开启）拒绝缺少同源 Origin 或 Sec-Fetch-Site 头的状态变更
+// 浏览器请求，CSRFCheck 可追加令牌校验。上述字段留空时保持原有的宽松行为。
 package kms

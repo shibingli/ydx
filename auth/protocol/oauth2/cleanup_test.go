@@ -17,7 +17,7 @@ func TestServerCleanupExpiredState(t *testing.T) {
 		Now:          func() time.Time { return now },
 		RequireNonce: true,
 	})
-	server, client := grantServer(t, func(config *ServerConfig) {
+	server, client := cleanupServer(t, func(config *ServerConfig) {
 		config.Clock = func() time.Time { return now }
 		config.DPoPNonceStore = nonceStore
 		config.DPoPVerifier = verifier
@@ -175,7 +175,7 @@ func TestServerCleanupExpiredState(t *testing.T) {
 }
 
 func TestServerCleanupSchedulerLifecycle(t *testing.T) {
-	server, _ := flowServer(t, nil)
+	server, _ := cleanupServer(t, nil)
 	ctx := context.Background()
 
 	var nilServer *Server
@@ -228,7 +228,7 @@ func TestServerCleanupSchedulerLifecycle(t *testing.T) {
 
 func TestServerCleanupSchedulerRunsImmediately(t *testing.T) {
 	now := flowNow
-	server, client := grantServer(t, func(config *ServerConfig) {
+	server, client := cleanupServer(t, func(config *ServerConfig) {
 		config.Clock = func() time.Time { return now }
 	})
 	ctx := context.Background()
@@ -256,7 +256,7 @@ func TestServerCleanupSchedulerRunsImmediately(t *testing.T) {
 }
 
 func TestServerCleanupConcurrentStartStop(t *testing.T) {
-	server, _ := flowServer(t, nil)
+	server, _ := cleanupServer(t, nil)
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)

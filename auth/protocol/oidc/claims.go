@@ -162,6 +162,10 @@ func VerifyIDToken(ctx context.Context, raw string, resolver jose.KeyResolver, o
 
 // halfHash returns the base64url left-half hash used by at_hash and c_hash. | halfHash 返回 at_hash
 // 与 c_hash 使用的 base64url 左半哈希。
+// HalfHash computes the OIDC at_hash/c_hash half digest for alg and value. | HalfHash 计算 alg 与
+// value 的 OIDC at_hash/c_hash 半摘要。
+func HalfHash(alg, value string) (string, error) { return halfHash(alg, value) }
+
 func halfHash(alg, value string) (string, error) {
 	var h hash.Hash
 	switch strings.ToUpper(alg) {

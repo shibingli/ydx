@@ -3,8 +3,6 @@ package wsfed
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -307,40 +305,37 @@ func TestVerifyIncomingToken(t *testing.T) {
 	verifying := newTestSTS(t, &stubAuthenticator{}, func(config *STSConfig) {
 		config.SignatureVerifier = testVerifier()
 	})
-	request := func(wresult string) *http.Request {
-		return httptest.NewRequest(http.MethodPost, testIssuer+"wsfed/signin", nil)
-	}
 	values := func(wresult string) url.Values {
 		if wresult == "" {
 			return url.Values{}
 		}
 		return url.Values{ParamWresult: {wresult}}
 	}
-	if err := verifying.verifyIncomingToken(request(""), values("")); err != nil {
+	if err := verifying.verifyIncomingToken(context.Background(), values("")); err != nil {
 		t.Fatalf("empty wresult: %v", err)
 	}
-	if err := verifying.verifyIncomingToken(request(""), values("<broken")); err == nil {
+	if err := verifying.verifyIncomingToken(context.Background(), values("<broken")); err == nil {
 		t.Fatal("malformed wresult accepted")
 	}
 	signOut := marshalCollection(t, NewSignOutCollection("ctx"))
-	if err := verifying.verifyIncomingToken(request(signOut), values(signOut)); !errors.Is(err, ErrInvalidSignature) {
+	if err := verifying.verifyIncomingToken(context.Background(), values(signOut)); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("tokenless wresult err = %v", err)
 	}
 	jwtCollection := &RequestSecurityTokenResponseCollection{Responses: []RequestSecurityTokenResponse{{
 		RequestedSecurityToken: &RequestedSecurityToken{InnerXML: "a.b.c"},
 	}}}
 	jwtMarshaled := marshalCollection(t, jwtCollection)
-	if err := verifying.verifyIncomingToken(request(jwtMarshaled), values(jwtMarshaled)); !errors.Is(err, ErrUnsupported) {
+	if err := verifying.verifyIncomingToken(context.Background(), values(jwtMarshaled)); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("JWT wresult err = %v", err)
 	}
 	unsignedSTS := newTestSTS(t, &stubAuthenticator{principal: testPrincipal()}, nil)
 	unsignedCollection, _ := issueTestToken(t, unsignedSTS, testPrincipal(), testRealm, testReply, "ctx", testNow, testNow.Add(5*time.Minute))
 	unsigned := marshalCollection(t, unsignedCollection)
-	if err := verifying.verifyIncomingToken(request(unsigned), values(unsigned)); !errors.Is(err, ErrInvalidSignature) {
+	if err := verifying.verifyIncomingToken(context.Background(), values(unsigned)); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("unsigned wresult err = %v", err)
 	}
 	signed := marshalCollection(t, mustIssue(t, signedSTS(t, testRealm)))
-	if err := verifying.verifyIncomingToken(request(signed), values(signed)); err != nil {
+	if err := verifying.verifyIncomingToken(context.Background(), values(signed)); err != nil {
 		t.Fatalf("signed wresult: %v", err)
 	}
 }
@@ -377,10 +372,7 @@ func TestCheckTokenType(t *testing.T) {
 
 // TestAdapterNilFunctions exercises nil adapter fallbacks. | TestAdapterNilFunctions 覆盖空适配器回退。
 func TestAdapterNilFunctions(t *testing.T) {
-	if AdaptAuthenticator(nil) != nil {
-		t.Fatal("nil authenticator adapted")
-	}
-	if _, err := (AuthenticatorFunc(nil)).Authenticate(context.Background(), nil, nil, nil); !errors.Is(err, ErrLoginRequired) {
+	if _, err := (AuthenticatorFunc(nil)).Authenticate(context.Background(), nil); !errors.Is(err, ErrLoginRequired) {
 		t.Fatalf("nil authenticator err = %v", err)
 	}
 	if reply, err := (RealmResolverFunc(nil)).ResolveRealm(context.Background(), "realm", "reply"); err != nil || reply != "reply" {
@@ -391,23 +383,6 @@ func TestAdapterNilFunctions(t *testing.T) {
 	}
 	if _, _, _, err := (JWTVerifierFunc(nil)).VerifyJWT(context.Background(), "", ""); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("nil verifier err = %v", err)
-	}
-}
-
-// TestJoinPathVariants joins mount prefixes and endpoint paths. | TestJoinPathVariants 连接挂载前缀与端点路径。
-func TestJoinPathVariants(t *testing.T) {
-	cases := [][3]string{
-		{"", "/x", "/x"},
-		{"/", "/x", "/x"},
-		{"/", "x", "/x"},
-		{"/base/", "", "/base"},
-		{"/base", "x", "/base/x"},
-		{"/base", "/x", "/base/x"},
-	}
-	for _, c := range cases {
-		if got := joinPath(c[0], c[1]); got != c[2] {
-			t.Fatalf("joinPath(%q, %q) = %q, want %q", c[0], c[1], got, c[2])
-		}
 	}
 }
 

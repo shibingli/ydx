@@ -2,15 +2,11 @@ package oauth2
 
 import (
 	"context"
-	"errors"
-	"net/http"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/errs"
-	"github.com/shibingli/ydx/json"
 )
 
 // DPoPNonceHeader is the RFC 9449 response header carrying a server nonce. | DPoPNonceHeader 是
@@ -21,15 +17,22 @@ const DPoPNonceHeader = "DPoP-Nonce"
 // ErrorUseDPoPNonce 是 RFC 9449 要求客户端使用新 nonce 重试的错误码。
 const ErrorUseDPoPNonce = "use_dpop_nonce"
 
-// defaultDPoPNonceTTL is the lifetime of a challenged nonce. | defaultDPoPNonceTTL 是挑战 nonce 的寿命。
-const defaultDPoPNonceTTL = 5 * time.Minute
+// DefaultDPoPNonceTTL is the lifetime of a challenged nonce. | DefaultDPoPNonceTTL 是挑战 nonce 的寿命。
+const DefaultDPoPNonceTTL = 5 * time.Minute
 
-// memoryDPoPNonceCapacity bounds the nonce map so a flood of proofs cannot grow it without limit. |
-// memoryDPoPNonceCapacity 限定 nonce 映射大小，避免证明洪泛使其无限增长。
-const memoryDPoPNonceCapacity = 8192
+// MemoryDPoPNonceCapacity bounds the nonce map so a flood of proofs cannot grow it without limit. |
+// MemoryDPoPNonceCapacity 限定 nonce 映射大小，避免证明洪泛使其无限增长。
+const MemoryDPoPNonceCapacity = 8192
 
-// maxDPoPNonceLength bounds an accepted nonce string. | maxDPoPNonceLength 限定可接受的 nonce 长度。
-const maxDPoPNonceLength = 512
+// MaxDPoPNonceLength bounds an accepted nonce string. | MaxDPoPNonceLength 限定可接受的 nonce 长度。
+const MaxDPoPNonceLength = 512
+
+// Legacy aliases. | 兼容别名。
+const (
+	defaultDPoPNonceTTL     = DefaultDPoPNonceTTL
+	memoryDPoPNonceCapacity = MemoryDPoPNonceCapacity
+	maxDPoPNonceLength      = MaxDPoPNonceLength
+)
 
 // ErrDPoPNonceRequired reports that a DPoP proof must carry a fresh server nonce. | ErrDPoPNonceRequired
 // 表示 DPoP 证明必须携带新的服务器 nonce。
@@ -128,6 +131,29 @@ func (s *MemoryDPoPNonceStore) Accept(_ context.Context, nonce string, now time.
 	return true, nil
 }
 
+// Len returns the number of stored nonces, including entries not yet pruned. | Len 返回已存储 nonce
+// 数量，包含尚未剪除的条目。
+func (s *MemoryDPoPNonceStore) Len() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.nonces)
+}
+
+// Has reports whether nonce is currently stored, including an expired entry not yet pruned. | Has
+// 报告 nonce 当前是否已存储，包含尚未剪除的过期条目。
+func (s *MemoryDPoPNonceStore) Has(nonce string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.nonces[nonce]
+	return ok
+}
+
 // Prune removes expired nonces. | Prune 删除过期 nonce。
 func (s *MemoryDPoPNonceStore) Prune(now time.Time) {
 	if s == nil {
@@ -189,57 +215,6 @@ type dpopNoncePruner interface {
 	PruneDPoPNonces(now time.Time)
 }
 
-// WriteDPoPChallenge writes an RFC 9449 challenge for err and reports whether it handled the error.
-// | WriteDPoPChallenge 为 err 写出 RFC 9449 挑战并报告是否已处理该错误。
-//
-// A DPoPNonceRequiredError produces HTTP 401 with a WWW-Authenticate DPoP error="use_dpop_nonce"
-// challenge and a fresh DPoP-Nonce header; any other invalid proof produces HTTP 401 with
-// error="invalid_dpop_proof". Resource servers should call it instead of writing their own
-// challenge, because the nonce must come from the verifier that rejected the proof. Callers must
-// only use it for token-authentication failures, never after a response has been written. |
-// DPoPNonceRequiredError 生成 HTTP 401、WWW-Authenticate DPoP error="use_dpop_nonce" 挑战与新的
-// DPoP-Nonce 响应头；其他无效证明生成 HTTP 401 与 error="invalid_dpop_proof"。资源服务器应调用它
-// 而不是自行写挑战，因为 nonce 必须来自拒绝该证明的校验器。调用方只能把它用于令牌认证失败，绝不能
-// 在响应已写出后使用。
-func WriteDPoPChallenge(w http.ResponseWriter, err error) bool {
-	if w == nil || err == nil {
-		return false
-	}
-	var nonceErr *DPoPNonceRequiredError
-	if errors.As(err, &nonceErr) {
-		if nonceErr.Nonce != "" {
-			w.Header().Set(DPoPNonceHeader, nonceErr.Nonce)
-		}
-		w.Header().Set("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
-		writeJSON(w, http.StatusUnauthorized, NewError(ErrorUseDPoPNonce, "a fresh DPoP nonce is required | 需要新的 DPoP nonce"))
-		return true
-	}
-	if errors.Is(err, ErrInvalidDPoPProof) {
-		w.Header().Set("WWW-Authenticate", `DPoP error="invalid_dpop_proof"`)
-		writeJSON(w, http.StatusUnauthorized, NewError(ErrorInvalidDPoPProof, "invalid DPoP proof | DPoP 证明无效"))
-		return true
-	}
-	return false
-}
-
-// isUseDPoPNonceResponse reports whether an HTTP response carries the RFC 9449 use_dpop_nonce
-// challenge in a JSON error body or a WWW-Authenticate header. | isUseDPoPNonceResponse 报告 HTTP
-// 响应是否在 JSON 错误正文或 WWW-Authenticate 头中携带 RFC 9449 use_dpop_nonce 挑战。
-func isUseDPoPNonceResponse(status int, header http.Header, body []byte) bool {
-	if status != http.StatusBadRequest && status != http.StatusUnauthorized {
-		return false
-	}
-	if header != nil {
-		challenge := strings.ToLower(header.Get("WWW-Authenticate"))
-		if strings.Contains(challenge, `error="use_dpop_nonce"`) {
-			return true
-		}
-	}
-	var payload struct {
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(body, &payload); err == nil && payload.Error == ErrorUseDPoPNonce {
-		return true
-	}
-	return false
-}
+// The RFC 9449 challenge response and use_dpop_nonce detection are HTTP concerns; they live in
+// auth/router/protocol/oauth2. | RFC 9449 挑战响应与 use_dpop_nonce 检测属于 HTTP 关注点，位于
+// auth/router/protocol/oauth2。

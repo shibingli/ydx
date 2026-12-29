@@ -3,8 +3,6 @@ package oidc
 import (
 	"context"
 	"crypto/subtle"
-	htmlstd "html"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -235,45 +233,66 @@ func (p *Provider) NotifyBackchannelLogout(ctx context.Context, client *oauth2.C
 	if err != nil {
 		return err
 	}
+	if p.fetcher == nil {
+		return errs.Detail(ErrInvalidConfig, "back-channel logout delivery needs a configured Fetcher | 后端登出投递需要配置 Fetcher")
+	}
 	form := url.Values{"logout_token": {token}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.BackchannelLogoutURI, strings.NewReader(form.Encode()))
+	response, err := p.fetcher.Fetch(ctx, &oauth2.FetchRequest{
+		Method: "POST",
+		URL:    client.BackchannelLogoutURI,
+		Header: map[string][]string{
+			"Content-Type": {"application/x-www-form-urlencoded"},
+		},
+		Body: []byte(form.Encode()),
+	})
 	if err != nil {
 		return errs.Wrap(err, ErrLogoutFailed)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return errs.Wrap(err, ErrLogoutFailed)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return errs.Detail(ErrLogoutFailed, "back-channel logout returned HTTP %[1]d | 后端登出返回 HTTP %[1]d", resp.StatusCode)
+	if response.Status < 200 || response.Status >= 300 {
+		return errs.Detail(ErrLogoutFailed, "back-channel logout returned HTTP %[1]d | 后端登出返回 HTTP %[1]d", response.Status)
 	}
 	return nil
 }
 
-// EndSession is the RP-initiated logout endpoint. | EndSession 是 RP 发起登出端点。
-func (p *Provider) EndSession(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
+// EndSessionInput carries the parameters of an RP-initiated logout request. | EndSessionInput 携带
+// RP 发起登出请求的参数。
+type EndSessionInput struct {
+	// IDTokenHint is the id_token_hint parameter. | IDTokenHint 是 id_token_hint 参数。
+	IDTokenHint string
+	// ClientID is the client_id parameter. | ClientID 是 client_id 参数。
+	ClientID string
+	// PostLogoutRedirectURI is the post_logout_redirect_uri parameter. | PostLogoutRedirectURI 是
+	// post_logout_redirect_uri 参数。
+	PostLogoutRedirectURI string
+	// State is the state parameter. | State 是 state 参数。
+	State string
+}
+
+// EndSessionResult is the transport-neutral result of the RP-initiated logout endpoint. |
+// EndSessionResult 是 RP 发起登出端点的与传输无关结果。
+type EndSessionResult struct {
+	// RedirectURI is the validated post-logout redirect target, empty when the adapter should
+	// render a logged-out page. | RedirectURI 是已校验的登出后重定向目标；为空时适配包应渲染已登出页面。
+	RedirectURI string
+}
+
+// EndSession validates and applies RP-initiated logout. It revokes local sessions and delivers
+// back-channel logout tokens per configuration. | EndSession 校验并应用 RP 发起登出。它按配置撤销
+// 本地会话并投递后端登出令牌。
+func (p *Provider) EndSession(ctx context.Context, input EndSessionInput) (*EndSessionResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if err := r.ParseForm(); err != nil {
-		badRequest(w, "invalid form | 表单非法")
-		return
-	}
-	idTokenHint := r.Form.Get("id_token_hint")
-	clientID := r.Form.Get("client_id")
+	idTokenHint := input.IDTokenHint
+	clientID := input.ClientID
 	subject := ""
 	sid := ""
-	var client *oauth2.Client
 	if idTokenHint != "" {
 		// A logout hint is a bearer-style capability: reject an expired token so an old,
 		// leaked ID token cannot repeatedly force logouts or trigger back-channel delivery. |
 		// 登出 hint 是一种承载式凭据：拒绝过期令牌，避免旧的泄露 ID 令牌反复强制登出或触发
 		// 后端登出投递。
-		verified, verifyErr := jose.VerifyContext(r.Context(), idTokenHint, p.keys.Resolver(), jose.VerifyOptions{
+		verified, verifyErr := jose.VerifyContext(ctx, idTokenHint, p.keys.Resolver(), jose.VerifyOptions{
 			ValidateClaims: true,
 			Issuer:         p.config.Issuer,
 			RequireExp:     true,
@@ -281,198 +300,142 @@ func (p *Provider) EndSession(w http.ResponseWriter, r *http.Request) {
 			Now:            p.now,
 		})
 		if verifyErr != nil || !verified.IsJSON() {
-			badRequest(w, "id_token_hint is invalid | id_token_hint 无效")
-			return
+			return nil, errs.Detail(ErrInvalidRequest, "id_token_hint is invalid | id_token_hint 无效")
 		}
 		var claims Claims
 		if err := json.Unmarshal(verified.Claims, &claims); err != nil {
-			badRequest(w, "id_token_hint is invalid | id_token_hint 无效")
-			return
+			return nil, errs.Detail(ErrInvalidRequest, "id_token_hint is invalid | id_token_hint 无效")
 		}
 		if claims.Issuer != p.config.Issuer {
-			badRequest(w, "id_token_hint issuer mismatch | id_token_hint 签发方不匹配")
-			return
+			return nil, errs.Detail(ErrInvalidRequest, "id_token_hint issuer mismatch | id_token_hint 签发方不匹配")
 		}
 		if clientID == "" {
 			if len(claims.Audience) != 1 {
-				badRequest(w, "client_id is required with a multi-audience id_token_hint | 多受众 id_token_hint 必须提供 client_id")
-				return
+				return nil, errs.Detail(ErrInvalidRequest, "client_id is required with a multi-audience id_token_hint | 多受众 id_token_hint 必须提供 client_id")
 			}
 			clientID = claims.Audience[0]
 		} else if !claims.Audience.Contains(clientID) {
-			badRequest(w, "id_token_hint audience mismatch | id_token_hint 受众不匹配")
-			return
+			return nil, errs.Detail(ErrInvalidRequest, "id_token_hint audience mismatch | id_token_hint 受众不匹配")
 		}
 		subject = claims.Subject
 		sid = claims.SID
 	}
 	if clientID == "" {
-		badRequest(w, "client_id or id_token_hint is required | 需要 client_id 或 id_token_hint")
-		return
+		return nil, errs.Detail(ErrInvalidRequest, "client_id or id_token_hint is required | 需要 client_id 或 id_token_hint")
 	}
-	client, err := p.oauth.Config().Clients.GetClient(r.Context(), clientID)
+	client, err := p.oauth.Config().Clients.GetClient(ctx, clientID)
 	if err != nil {
-		badRequest(w, "unknown client | 未知客户端")
-		return
+		return nil, errs.Detail(ErrInvalidRequest, "unknown client | 未知客户端")
 	}
-	redirectURI := r.Form.Get("post_logout_redirect_uri")
+	redirectURI := input.PostLogoutRedirectURI
 	if redirectURI != "" && !client.AllowsPostLogoutRedirect(redirectURI) {
-		badRequest(w, "post_logout_redirect_uri is not registered | post_logout_redirect_uri 未注册")
-		return
+		return nil, errs.Detail(ErrInvalidRequest, "post_logout_redirect_uri is not registered | post_logout_redirect_uri 未注册")
 	}
 	if p.config.Sessions != nil {
 		if sid != "" {
-			_ = p.config.Sessions.Revoke(r.Context(), sid, "rp_initiated_logout")
+			_ = p.config.Sessions.Revoke(ctx, sid, "rp_initiated_logout")
 		} else if subject != "" {
-			_, _ = p.config.Sessions.RevokeUser(r.Context(), subject, "rp_initiated_logout")
+			_, _ = p.config.Sessions.RevokeUser(ctx, subject, "rp_initiated_logout")
 		}
 	}
 	if p.config.BackchannelLogout && (subject != "" || sid != "") {
-		_ = p.NotifyBackchannelLogout(r.Context(), client, subject, sid)
+		_ = p.NotifyBackchannelLogout(ctx, client, subject, sid)
 	}
-	if redirectURI != "" {
-		location, err := url.Parse(redirectURI)
-		if err != nil {
-			badRequest(w, "invalid post_logout_redirect_uri | 登出重定向 URI 无效")
-			return
-		}
-		if state := r.Form.Get("state"); state != "" {
-			query := location.Query()
-			query.Set("state", state)
-			location.RawQuery = query.Encode()
-		}
-		http.Redirect(w, r, location.String(), http.StatusFound)
-		return
+	if redirectURI == "" {
+		return &EndSessionResult{}, nil
 	}
-	writeLoggedOut(w)
+	location, err := url.Parse(redirectURI)
+	if err != nil {
+		return nil, errs.Detail(ErrInvalidRequest, "invalid post_logout_redirect_uri | 登出重定向 URI 无效")
+	}
+	if input.State != "" {
+		query := location.Query()
+		query.Set("state", input.State)
+		location.RawQuery = query.Encode()
+	}
+	return &EndSessionResult{RedirectURI: location.String()}, nil
 }
 
-// BackchannelLogout receives a back-channel logout token. The receiver acts as an RP and validates
-// that the token iss equals ProviderConfig.BackchannelLogoutIssuer (defaulting to this provider's
-// issuer) and that aud contains ProviderConfig.BackchannelLogoutClientID; tokens issued by another
-// issuer or for another RP are rejected. Verification keys come from the configured back-channel
-// key source. Without a configured client ID the endpoint fails closed instead of revoking
-// sessions for any well-formed token. | BackchannelLogout 接收后端登出令牌。接收端以 RP 身份校验
-// 令牌 iss 等于 ProviderConfig.BackchannelLogoutIssuer（默认使用本提供方签发方），且 aud 包含
-// ProviderConfig.BackchannelLogoutClientID；由其他签发方签发或面向其他 RP 的令牌会被拒绝。
-// 校验密钥来自配置的后端登出密钥来源。未配置 client ID 时端点按失败关闭处理，而不是为任何格式
-// 正确的令牌撤销会话。
-func (p *Provider) BackchannelLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
-	}
+// BackchannelLogout processes a received back-channel logout token. The receiver acts as an RP and
+// validates that the token iss equals ProviderConfig.BackchannelLogoutIssuer (defaulting to this
+// provider's issuer) and that aud contains ProviderConfig.BackchannelLogoutClientID; tokens issued
+// by another issuer or for another RP are rejected. Without a configured client ID the endpoint
+// fails closed. | BackchannelLogout 处理收到的后端登出令牌。接收端以 RP 身份校验令牌 iss 等于
+// ProviderConfig.BackchannelLogoutIssuer（默认使用本提供方签发方），且 aud 包含
+// ProviderConfig.BackchannelLogoutClientID；由其他签发方签发或面向其他 RP 的令牌会被拒绝。未配置
+// client ID 时端点按失败关闭处理。
+func (p *Provider) BackchannelLogout(ctx context.Context, logoutToken string) error {
 	clientID := strings.TrimSpace(p.config.BackchannelLogoutClientID)
 	if clientID == "" {
-		writeError(w, http.StatusInternalServerError, "server_error", "back-channel logout receiver has no client_id | 后端登出接收端未配置 client_id")
-		return
+		return errs.Detail(ErrInvalidConfig, "back-channel logout receiver has no client_id | 后端登出接收端未配置 client_id")
 	}
-	if err := r.ParseForm(); err != nil {
-		badRequest(w, "invalid form | 表单非法")
-		return
-	}
-	raw := r.Form.Get("logout_token")
-	if raw == "" {
-		badRequest(w, "logout_token is required | 必须提供 logout_token")
-		return
+	if logoutToken == "" {
+		return errs.Detail(ErrInvalidRequest, "logout_token is required | 必须提供 logout_token")
 	}
 	issuer := p.backchannelIssuer
 	if issuer == "" {
 		issuer = p.config.Issuer
 	}
-	claims, err := p.ValidateLogoutToken(r.Context(), raw, issuer, clientID)
+	claims, err := p.ValidateLogoutToken(ctx, logoutToken, issuer, clientID)
 	if err != nil {
-		badRequest(w, "logout_token is invalid | logout_token 无效")
-		return
+		return errs.Wrap(err, ErrInvalidRequest)
 	}
 	if p.config.Sessions != nil {
 		if claims.SID != "" {
-			_ = p.config.Sessions.Revoke(r.Context(), claims.SID, "backchannel_logout")
+			_ = p.config.Sessions.Revoke(ctx, claims.SID, "backchannel_logout")
 		} else if claims.Subject != "" {
-			_, _ = p.config.Sessions.RevokeUser(r.Context(), claims.Subject, "backchannel_logout")
+			_, _ = p.config.Sessions.RevokeUser(ctx, claims.Subject, "backchannel_logout")
 		}
 	}
-	w.WriteHeader(http.StatusOK)
+	return nil
 }
 
-// FrontchannelLogout renders the front-channel logout page for an RP. It requires GET, an iss
-// that identifies this provider, and at least one of sid or sub. When the request carries a
-// client_id or aud parameter, the handler requires it to identify
-// ProviderConfig.FrontchannelLogoutClientID and rejects requests for another client; without a
-// configured client ID the endpoint fails closed. OIDC Front-Channel Logout 1.0 defines neither a
-// client_id nor an aud parameter, so a request without one is accepted because the registered
-// frontchannel_logout_uri already binds it to this client. After every check passes,
-// ProviderConfig.FrontchannelLogoutHandler, when set, receives the validated parameters and maps
-// sid or sub to local sessions and revokes them; its error makes the endpoint answer HTTP 500
-// instead of reporting success. Without a handler the endpoint keeps the historical behaviour of
-// rendering the logout page without revoking anything, and mapping the identifier remains the
-// caller's responsibility. | FrontchannelLogout 为 RP 渲染前端登出页面。它要求 GET、iss 标识本
-// 提供方，且 sid 或 sub 至少出现一个。请求携带 client_id 或 aud 参数时，处理器要求其标识
-// ProviderConfig.FrontchannelLogoutClientID，并拒绝面向其他客户端的请求；未配置 client ID 时
-// 端点按失败关闭处理。OIDC 前端登出 1.0 未定义 client_id 与 aud 参数，因此不带这些参数的请求会被
-// 接受，因为已注册的 frontchannel_logout_uri 已将其绑定到此客户端。所有检查通过后，
-// ProviderConfig.FrontchannelLogoutHandler 若已设置会收到已校验参数，把 sid 或 sub 映射到本地
-// 会话并撤销；其错误会让端点回复 HTTP 500，而不是报告成功。未设置处理器时端点保持历史行为，
-// 只渲染登出页面而不撤销，标识符映射仍由调用方负责。
-func (p *Provider) FrontchannelLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
-	}
+// ValidateFrontchannelLogout checks an OIDC Front-Channel Logout 1.0 query. It requires an iss
+// that identifies this provider and at least one of sid or sub. When the request carries a
+// client_id or aud parameter, it must identify ProviderConfig.FrontchannelLogoutClientID; without
+// a configured client ID the check fails closed. | ValidateFrontchannelLogout 校验 OIDC 前端登出
+// 1.0 查询。它要求 iss 标识本提供方，且 sid 或 sub 至少出现一个。请求携带 client_id 或 aud 参数
+// 时，其必须标识 ProviderConfig.FrontchannelLogoutClientID；未配置 client ID 时按失败关闭处理。
+func (p *Provider) ValidateFrontchannelLogout(query url.Values) (FrontchannelLogoutRequest, error) {
 	clientID := strings.TrimSpace(p.config.FrontchannelLogoutClientID)
 	if clientID == "" {
-		writeError(w, http.StatusInternalServerError, "server_error", "front-channel logout receiver has no client_id | 前端登出接收端未配置 client_id")
-		return
+		return FrontchannelLogoutRequest{}, errs.Detail(ErrInvalidConfig, "front-channel logout receiver has no client_id | 前端登出接收端未配置 client_id")
 	}
-	query := r.URL.Query()
 	issuer := query.Get("iss")
 	sid := query.Get("sid")
 	sub := query.Get("sub")
 	if issuer == "" {
-		badRequest(w, "iss is required | 必须提供 iss")
-		return
+		return FrontchannelLogoutRequest{}, errs.Detail(ErrInvalidRequest, "iss is required | 必须提供 iss")
 	}
 	if issuer != p.config.Issuer {
-		badRequest(w, "iss is not this provider | iss 不是本提供方")
-		return
+		return FrontchannelLogoutRequest{}, errs.Detail(ErrInvalidRequest, "iss is not this provider | iss 不是本提供方")
 	}
 	if requested := strings.TrimSpace(query.Get("client_id")); requested != "" && requested != clientID {
-		badRequest(w, "client_id is not this receiver | client_id 不是本接收端")
-		return
+		return FrontchannelLogoutRequest{}, errs.Detail(ErrInvalidRequest, "client_id is not this receiver | client_id 不是本接收端")
 	}
 	if audience := query.Get("aud"); audience != "" && !frontchannelAudienceMatches(audience, clientID) {
-		badRequest(w, "aud does not contain this receiver | aud 不包含本接收端")
-		return
+		return FrontchannelLogoutRequest{}, errs.Detail(ErrInvalidRequest, "aud does not contain this receiver | aud 不包含本接收端")
 	}
 	if sid == "" && sub == "" {
-		badRequest(w, "sid or sub is required | 必须提供 sid 或 sub")
-		return
+		return FrontchannelLogoutRequest{}, errs.Detail(ErrInvalidRequest, "sid or sub is required | 必须提供 sid 或 sub")
 	}
-	if handler := p.config.FrontchannelLogoutHandler; handler != nil {
-		err := handler.FrontchannelLogout(r.Context(), FrontchannelLogoutRequest{
-			Issuer:   issuer,
-			ClientID: clientID,
-			SID:      sid,
-			Subject:  sub,
-		})
-		if err != nil {
-			if p.config.Logger != nil {
-				p.config.Logger.Warn("oidc: front-channel logout handler failed | oidc：前端登出处理器失败", log.Err(err))
-			}
-			writeError(w, http.StatusInternalServerError, "server_error", "front-channel logout failed | 前端登出失败")
-			return
+	return FrontchannelLogoutRequest{Issuer: issuer, ClientID: clientID, SID: sid, Subject: sub}, nil
+}
+
+// ApplyFrontchannelLogout invokes the configured front-channel logout handler. |
+// ApplyFrontchannelLogout 调用已配置的前端登出处理器。
+func (p *Provider) ApplyFrontchannelLogout(ctx context.Context, request FrontchannelLogoutRequest) error {
+	handler := p.config.FrontchannelLogoutHandler
+	if handler == nil {
+		return nil
+	}
+	if err := handler.FrontchannelLogout(ctx, request); err != nil {
+		if p.config.Logger != nil {
+			p.config.Logger.Warn("oidc: front-channel logout handler failed | oidc：前端登出处理器失败", log.Err(err))
 		}
+		return errs.Wrap(err, ErrLogoutFailed)
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>Logout</title></head><body>" +
-		"<p>Logged out | 已登出</p><script>window.location.replace(" +
-		quoteJS(issuer) + ");</script><p>iss=" + htmlstd.EscapeString(issuer) +
-		" sid=" + htmlstd.EscapeString(sid) +
-		" sub=" + htmlstd.EscapeString(sub) + "</p></body></html>"))
+	return nil
 }
 
 // frontchannelAudienceMatches reports whether a space- or comma-separated aud parameter contains
@@ -486,46 +449,6 @@ func frontchannelAudienceMatches(raw, clientID string) bool {
 		}
 	}
 	return false
-}
-
-// quoteJS quotes a string for a JavaScript literal without importing encoding/json. | quoteJS 把字符串
-// 引用为 JavaScript 字面量而不导入 encoding/json。
-func quoteJS(value string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range value {
-		switch r {
-		case '\\', '"':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '<', '>', '&':
-			// Escaping these characters keeps </script> from terminating the surrounding
-			// element. | 转义这些字符可防止 </script> 提前结束所在元素。
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case 0x2028, 0x2029:
-			// Line and paragraph separators terminate JavaScript string literals. | 行分隔符与
-			// 段分隔符会终止 JavaScript 字符串字面量。
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
-}
-
-// writeLoggedOut writes a minimal logged-out page. | writeLoggedOut 写入最小登出页面。
-func writeLoggedOut(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>Logged out</title></head><body><p>Logged out | 已登出</p></body></html>"))
 }
 
 // EndSessionURL builds an RP-initiated logout URL. | EndSessionURL 构建 RP 发起登出 URL。

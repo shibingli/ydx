@@ -90,7 +90,7 @@ func TestRPSignedAssertionWithoutVerifierIsRejected(t *testing.T) {
 	sts := signedSTS(t, testRealm)
 	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, "ctx-1", testNow, testNow.Add(5*time.Minute))
 	rp := newTestRP(t, nil)
-	if _, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx-1")); !errors.Is(err, ErrInvalidSignature) {
+	if _, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx-1")); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("error = %v, want ErrInvalidSignature", err)
 	}
 }
@@ -105,7 +105,7 @@ func TestRPRequireSignedSemantics(t *testing.T) {
 			config.RequireSigned = true
 			config.SignatureVerifier = testVerifier()
 		})
-		if _, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx")); err != nil {
+		if _, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx")); err != nil {
 			t.Fatalf("signed assertion: %v", err)
 		}
 	})
@@ -116,7 +116,7 @@ func TestRPRequireSignedSemantics(t *testing.T) {
 			config.RequireSigned = true
 			config.SignatureVerifier = testVerifier()
 		})
-		if _, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx")); !errors.Is(err, ErrInvalidSignature) {
+		if _, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx")); !errors.Is(err, ErrInvalidSignature) {
 			t.Fatalf("error = %v, want ErrInvalidSignature", err)
 		}
 	})
@@ -142,7 +142,7 @@ func TestRPIssuerPinning(t *testing.T) {
 	}
 	parse := func(t *testing.T, rp *RelyingParty, collection *RequestSecurityTokenResponseCollection) error {
 		t.Helper()
-		_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+		_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 		return err
 	}
 
@@ -226,17 +226,17 @@ func TestRPRejectsStatusWithoutCode(t *testing.T) {
 	collection := &RequestSecurityTokenResponseCollection{Responses: []RequestSecurityTokenResponse{{
 		Status: &ResponseStatus{},
 	}}}
-	if _, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx")); !errors.Is(err, ErrStatusFailure) {
+	if _, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx")); !errors.Is(err, ErrStatusFailure) {
 		t.Fatalf("sign-in error = %v, want ErrStatusFailure", err)
 	}
 	const namespace = `xmlns:trust="http://docs.oasis-open.org/ws-sx/ws-trust/200512"`
 	failure := `<trust:RequestSecurityTokenResponseCollection ` + namespace + `><trust:RequestSecurityTokenResponse><trust:Status></trust:Status></trust:RequestSecurityTokenResponse></trust:RequestSecurityTokenResponseCollection>`
-	if err := rp.ParseSignOutResponse(postWResult(t, testReply, failure, "ctx")); !errors.Is(err, ErrStatusFailure) {
+	if err := rp.ParseSignOutResponse(wresultValues(failure, "ctx")); !errors.Is(err, ErrStatusFailure) {
 		t.Fatalf("sign-out error = %v, want ErrStatusFailure", err)
 	}
 	success := `<trust:RequestSecurityTokenResponseCollection ` + namespace + `><trust:RequestSecurityTokenResponse><trust:Status><trust:Code>` +
 		StatusSuccess + `</trust:Code></trust:Status></trust:RequestSecurityTokenResponse></trust:RequestSecurityTokenResponseCollection>`
-	if err := rp.ParseSignOutResponse(postWResult(t, testReply, success, "ctx")); err != nil {
+	if err := rp.ParseSignOutResponse(wresultValues(success, "ctx")); err != nil {
 		t.Fatalf("successful sign-out: %v", err)
 	}
 }

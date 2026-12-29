@@ -1,7 +1,6 @@
 package oauth2
 
 import (
-	"net/http"
 	"net/url"
 	"time"
 
@@ -10,7 +9,7 @@ import (
 )
 
 // grantAuthorizationCode redeems an authorization code. | grantAuthorizationCode 兑换授权码。
-func (s *Server) grantAuthorizationCode(r *http.Request, client *Client, form url.Values) (*TokenResponse, error) {
+func (s *Server) grantAuthorizationCode(request grantRequest, client *Client, form url.Values) (*TokenResponse, error) {
 	if len(client.GrantTypes) > 0 && !client.AllowsGrant(GrantAuthorizationCode) {
 		return nil, errs.Detail(ErrUnauthorizedClient, "client cannot use the authorization-code grant | 客户端不能使用授权码授权")
 	}
@@ -26,19 +25,19 @@ func (s *Server) grantAuthorizationCode(r *http.Request, client *Client, form ur
 		// Validate everything before consuming the single-use code; a request
 		// with the wrong client, redirect URI or PKCE verifier must not burn it. |
 		// 先校验再消费一次性授权码；错误的客户端、redirect_uri 或 PKCE 不得烧掉它。
-		record, err = peeker.PeekAuthorizationCode(r.Context(), codeHash, now)
+		record, err = peeker.PeekAuthorizationCode(request.context(), codeHash, now)
 		if err != nil {
 			return nil, err
 		}
 		if err := s.validateAuthorizationCode(record, client, form); err != nil {
 			return nil, err
 		}
-		record, err = s.config.Store.ConsumeAuthorizationCode(r.Context(), codeHash, now)
+		record, err = s.config.Store.ConsumeAuthorizationCode(request.context(), codeHash, now)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		record, err = s.config.Store.ConsumeAuthorizationCode(r.Context(), codeHash, now)
+		record, err = s.config.Store.ConsumeAuthorizationCode(request.context(), codeHash, now)
 		if err != nil {
 			return nil, err
 		}
@@ -46,7 +45,7 @@ func (s *Server) grantAuthorizationCode(r *http.Request, client *Client, form ur
 			return nil, err
 		}
 	}
-	jkt, err := s.dpopForTokenRequest(r.Context(), r, record.DPoPJKT, "")
+	jkt, err := s.dpopForTokenRequest(request.context(), request.dpop, record.DPoPJKT, "")
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +73,7 @@ func (s *Server) grantAuthorizationCode(r *http.Request, client *Client, form ur
 	}
 	cert := record.CertThumbprint
 	if cert == "" {
-		cert = certThumbprint(r)
+		cert = request.certThumbprint()
 	}
 	principal := record.Principal.Clone()
 	if principal == nil {
@@ -109,7 +108,7 @@ func (s *Server) grantAuthorizationCode(r *http.Request, client *Client, form ur
 	if grant.AuthTime.IsZero() {
 		grant.AuthTime = s.Now()
 	}
-	return s.issueTokens(r.Context(), grant, s.shouldIssueRefresh(grant))
+	return s.issueTokens(request.context(), grant, s.shouldIssueRefresh(grant))
 }
 
 // isSubset reports whether every value in want appears in allowed. | isSubset 报告 want 中每个值是否都出现在 allowed。

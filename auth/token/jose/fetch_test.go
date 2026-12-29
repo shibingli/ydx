@@ -3,9 +3,8 @@ package jose
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,23 +24,24 @@ func testJWKSBody(t *testing.T, kid string) []byte {
 
 func TestFetcherConditionalRequests(t *testing.T) {
 	body := testJWKSBody(t, "k1")
-	var served, notModified int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("If-None-Match") == `"v1"` {
-			atomic.AddInt32(&notModified, 1)
-			w.WriteHeader(http.StatusNotModified)
-			return
+	var mu sync.Mutex
+	var requests []FetchRequest
+	served, notModified := 0, 0
+	fetch := func(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
+		mu.Lock()
+		requests = append(requests, req)
+		mu.Unlock()
+		if req.ETag == `"v1"` {
+			notModified++
+			return &FetchResponse{StatusCode: statusNotModified}, nil
 		}
-		atomic.AddInt32(&served, 1)
-		w.Header().Set("ETag", `"v1"`)
-		w.Header().Set("Content-Type", "application/jwk-set+json")
-		_, _ = w.Write(body)
-	}))
-	defer server.Close()
+		served++
+		return &FetchResponse{StatusCode: statusOK, Body: body, ETag: `"v1"`, LastModified: "lm1"}, nil
+	}
 
 	now := time.Unix(1700000000, 0)
-	f, err := NewFetcher(server.URL, FetcherOptions{
-		Client:             server.Client(),
+	f, err := NewFetcher("https://op.example/.well-known/jwks.json", FetcherOptions{
+		Fetch:              fetch,
 		CacheTTL:           time.Minute,
 		MinRefreshInterval: time.Minute,
 		Now:                func() time.Time { return now },
@@ -49,7 +49,7 @@ func TestFetcherConditionalRequests(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFetcher failed: %v", err)
 	}
-	if f.URL() != server.URL || f.Cache() == nil {
+	if f.URL() != "https://op.example/.well-known/jwks.json" || f.Cache() == nil {
 		t.Fatalf("URL/Cache = %q/%v", f.URL(), f.Cache())
 	}
 	ctx := context.Background()
@@ -61,14 +61,24 @@ func TestFetcherConditionalRequests(t *testing.T) {
 	if len(set.Keys) != 1 || set.Keys[0].Kid != "k1" {
 		t.Fatalf("fetched set = %+v", set)
 	}
-	if got := atomic.LoadInt32(&served); got != 1 {
-		t.Fatalf("served = %d, want 1", got)
+	if served != 1 {
+		t.Fatalf("served = %d, want 1", served)
 	}
+	mu.Lock()
+	first := requests[0]
+	mu.Unlock()
+	if first.URL != f.URL() || first.ETag != "" || first.LastModified != "" {
+		t.Fatalf("first request = %+v", first)
+	}
+	if first.MaxBodySize != DefaultJWKSMaxBodySize {
+		t.Fatalf("MaxBodySize = %d, want %d", first.MaxBodySize, int64(DefaultJWKSMaxBodySize))
+	}
+
 	if _, err := f.Fetch(ctx); err != nil {
 		t.Fatalf("cached Fetch failed: %v", err)
 	}
-	if got := atomic.LoadInt32(&served); got != 1 {
-		t.Fatalf("fresh cache caused a fetch: served = %d", got)
+	if served != 1 {
+		t.Fatalf("fresh cache caused a fetch: served = %d", served)
 	}
 
 	now = now.Add(2 * time.Minute)
@@ -79,14 +89,20 @@ func TestFetcherConditionalRequests(t *testing.T) {
 	if len(set.Keys) != 1 {
 		t.Fatalf("revalidated set = %+v", set)
 	}
-	if got := atomic.LoadInt32(&notModified); got != 1 {
-		t.Fatalf("notModified = %d, want 1", got)
+	if notModified != 1 {
+		t.Fatalf("notModified = %d, want 1", notModified)
+	}
+	mu.Lock()
+	second := requests[1]
+	mu.Unlock()
+	if second.ETag != `"v1"` || second.LastModified != "lm1" {
+		t.Fatalf("revalidation request = %+v, want cached validators", second)
 	}
 	if _, err := f.ForceRefresh(ctx); err != nil {
 		t.Fatalf("ForceRefresh failed: %v", err)
 	}
-	if got := atomic.LoadInt32(&notModified); got != 2 {
-		t.Fatalf("notModified after ForceRefresh = %d, want 2", got)
+	if notModified != 2 {
+		t.Fatalf("notModified after ForceRefresh = %d, want 2", notModified)
 	}
 
 	now = now.Add(10 * time.Minute)
@@ -97,24 +113,24 @@ func TestFetcherConditionalRequests(t *testing.T) {
 	if key.Kid != "k1" {
 		t.Fatalf("key kid = %q", key.Kid)
 	}
-	if got := atomic.LoadInt32(&notModified); got != 3 {
-		t.Fatalf("stale known kid did not revalidate: notModified = %d", got)
+	if notModified != 3 {
+		t.Fatalf("stale known kid did not revalidate: notModified = %d", notModified)
 	}
 	if _, err := f.Key(ctx, "missing"); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("Key(missing) error = %v, want ErrKeyNotFound", err)
 	}
-	if got := atomic.LoadInt32(&notModified); got != 3 {
-		t.Fatalf("rate limit did not hold: notModified = %d", got)
+	if notModified != 3 {
+		t.Fatalf("rate limit did not hold: notModified = %d", notModified)
 	}
 	now = now.Add(2 * time.Minute)
 	if _, err := f.Key(ctx, "missing"); !errors.Is(err, ErrKeyNotFound) {
 		t.Fatalf("Key(missing) error = %v, want ErrKeyNotFound", err)
 	}
-	if got := atomic.LoadInt32(&notModified); got != 4 {
-		t.Fatalf("unknown kid did not refresh: notModified = %d", got)
+	if notModified != 4 {
+		t.Fatalf("unknown kid did not refresh: notModified = %d", notModified)
 	}
-	if got := atomic.LoadInt32(&served); got != 1 {
-		t.Fatalf("server served %d bodies, want 1", got)
+	if served != 1 {
+		t.Fatalf("transport served %d bodies, want 1", served)
 	}
 
 	header := Header{"kid": "k1"}
@@ -128,15 +144,15 @@ func TestFetcherConditionalRequests(t *testing.T) {
 }
 
 func TestFetcherRotation(t *testing.T) {
-	var body atomic.Value
-	body.Store(testJWKSBody(t, "old"))
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("ETag", `"rotating"`)
-		_, _ = w.Write(body.Load().([]byte))
-	}))
-	defer server.Close()
+	var mu sync.Mutex
+	body := testJWKSBody(t, "old")
+	fetch := func(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return &FetchResponse{StatusCode: statusOK, Body: body, ETag: `"rotating"`}, nil
+	}
 
-	f, err := NewFetcher(server.URL, FetcherOptions{Client: server.Client()})
+	f, err := NewFetcher("https://op.example/jwks", FetcherOptions{Fetch: fetch})
 	if err != nil {
 		t.Fatalf("NewFetcher failed: %v", err)
 	}
@@ -147,7 +163,9 @@ func TestFetcherRotation(t *testing.T) {
 	if _, err := f.Cache().Get("old"); err != nil {
 		t.Fatalf("Get(old) failed: %v", err)
 	}
-	body.Store(testJWKSBody(t, "new"))
+	mu.Lock()
+	body = testJWKSBody(t, "new")
+	mu.Unlock()
 	if _, err := f.ForceRefresh(ctx); err != nil {
 		t.Fatalf("ForceRefresh failed: %v", err)
 	}
@@ -166,52 +184,110 @@ func TestFetcherErrors(t *testing.T) {
 	if _, err := NewFetcher("not a url", FetcherOptions{}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("relative URL error = %v, want ErrInvalidConfig", err)
 	}
+	if _, err := NewFetcher("https://op.example/jwks", FetcherOptions{}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("nil transport error = %v, want ErrInvalidConfig", err)
+	}
 
-	tooLarge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(strings.Repeat("x", 1024)))
-	}))
-	defer tooLarge.Close()
-	f, err := NewFetcher(tooLarge.URL, FetcherOptions{Client: tooLarge.Client(), MaxBodySize: 128})
+	ok := func(body []byte) FetchFunc {
+		return func(context.Context, FetchRequest) (*FetchResponse, error) {
+			return &FetchResponse{StatusCode: statusOK, Body: body}, nil
+		}
+	}
+
+	tooLarge, err := NewFetcher("https://op.example/jwks", FetcherOptions{
+		Fetch:       ok([]byte(strings.Repeat("x", 1024))),
+		MaxBodySize: 128,
+	})
 	if err != nil {
 		t.Fatalf("NewFetcher failed: %v", err)
 	}
-	if _, err := f.Fetch(context.Background()); !errors.Is(err, ErrResponseTooLarge) {
+	if _, err := tooLarge.Fetch(context.Background()); !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("oversized body error = %v, want ErrResponseTooLarge", err)
 	}
 
-	badBody := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte("not json"))
-	}))
-	defer badBody.Close()
-	f, err = NewFetcher(badBody.URL, FetcherOptions{Client: badBody.Client()})
+	badBody, err := NewFetcher("https://op.example/jwks", FetcherOptions{Fetch: ok([]byte("not json"))})
 	if err != nil {
 		t.Fatalf("NewFetcher failed: %v", err)
 	}
-	if _, err := f.Fetch(context.Background()); !errors.Is(err, ErrFetchFailed) {
+	if _, err := badBody.Fetch(context.Background()); !errors.Is(err, ErrFetchFailed) {
 		t.Fatalf("invalid body error = %v, want ErrFetchFailed", err)
 	}
 
-	always304 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNotModified)
-	}))
-	defer always304.Close()
-	f, err = NewFetcher(always304.URL, FetcherOptions{Client: always304.Client()})
+	always304, err := NewFetcher("https://op.example/jwks", FetcherOptions{
+		Fetch: func(context.Context, FetchRequest) (*FetchResponse, error) {
+			return &FetchResponse{StatusCode: statusNotModified}, nil
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewFetcher failed: %v", err)
 	}
-	if _, err := f.Fetch(context.Background()); !errors.Is(err, ErrFetchFailed) {
+	if _, err := always304.Fetch(context.Background()); !errors.Is(err, ErrFetchFailed) {
 		t.Fatalf("304 without cache error = %v, want ErrFetchFailed", err)
 	}
 
-	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer failing.Close()
-	f, err = NewFetcher(failing.URL, FetcherOptions{Client: failing.Client()})
+	failing, err := NewFetcher("https://op.example/jwks", FetcherOptions{
+		Fetch: func(context.Context, FetchRequest) (*FetchResponse, error) {
+			return &FetchResponse{StatusCode: 500}, nil
+		},
+	})
 	if err != nil {
 		t.Fatalf("NewFetcher failed: %v", err)
 	}
-	if _, err := f.Fetch(context.Background()); !errors.Is(err, ErrFetchFailed) {
+	if _, err := failing.Fetch(context.Background()); !errors.Is(err, ErrFetchFailed) {
 		t.Fatalf("500 error = %v, want ErrFetchFailed", err)
+	}
+
+	empty, err := NewFetcher("https://op.example/jwks", FetcherOptions{
+		Fetch: func(context.Context, FetchRequest) (*FetchResponse, error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewFetcher failed: %v", err)
+	}
+	if _, err := empty.Fetch(context.Background()); !errors.Is(err, ErrFetchFailed) {
+		t.Fatalf("nil response error = %v, want ErrFetchFailed", err)
+	}
+
+	boom := errors.New("transport down")
+	broken, err := NewFetcher("https://op.example/jwks", FetcherOptions{
+		Fetch: func(context.Context, FetchRequest) (*FetchResponse, error) { return nil, boom },
+	})
+	if err != nil {
+		t.Fatalf("NewFetcher failed: %v", err)
+	}
+	if _, err := broken.Fetch(context.Background()); !errors.Is(err, boom) || !errors.Is(err, ErrFetchFailed) {
+		t.Fatalf("transport error = %v, want boom and ErrFetchFailed", err)
+	}
+}
+
+func TestFetcherRefreshFailureKeepsCachedKey(t *testing.T) {
+	body := testJWKSBody(t, "k1")
+	var fail atomic.Bool
+	fetch := func(ctx context.Context, req FetchRequest) (*FetchResponse, error) {
+		if fail.Load() {
+			return nil, errors.New("outage")
+		}
+		return &FetchResponse{StatusCode: statusOK, Body: body}, nil
+	}
+	now := time.Unix(1700000000, 0)
+	f, err := NewFetcher("https://op.example/jwks", FetcherOptions{
+		Fetch:    fetch,
+		CacheTTL: time.Minute,
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewFetcher failed: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := f.Fetch(ctx); err != nil {
+		t.Fatalf("Fetch failed: %v", err)
+	}
+	fail.Store(true)
+	now = now.Add(2 * time.Minute)
+	key, err := f.Key(ctx, "k1")
+	if err != nil {
+		t.Fatalf("Key(k1) after refresh failure = %v, want the cached key", err)
+	}
+	if key.Kid != "k1" {
+		t.Fatalf("key kid = %q", key.Kid)
 	}
 }

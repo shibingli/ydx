@@ -1,10 +1,6 @@
 package oauth2
 
-import (
-	"net/http"
-
-	"github.com/shibingli/ydx/errs"
-)
+import "github.com/shibingli/ydx/json"
 
 // MetadataDocument builds the RFC 8414 metadata for the server. | MetadataDocument 构建服务器的 RFC 8414 元数据。
 func (s *Server) MetadataDocument() *ServerMetadata {
@@ -104,12 +100,8 @@ func (s *Server) scopeList() []string {
 	return s.config.Scopes.List()
 }
 
-// Metadata serves the RFC 8414 metadata document. | Metadata 提供 RFC 8414 元数据文档。
-func (s *Server) Metadata(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "method %[1]s not allowed | 不允许方法 %[1]s", r.Method))
-		return
-	}
-	writeJSON(w, http.StatusOK, s.MetadataDocument())
+// MetadataDocumentJSON returns the RFC 8414 metadata document encoded as JSON. | MetadataDocumentJSON
+// 返回编码为 JSON 的 RFC 8414 元数据文档。
+func (s *Server) MetadataDocumentJSON() ([]byte, error) {
+	return json.Marshal(s.MetadataDocument())
 }

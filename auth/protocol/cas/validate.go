@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -16,153 +15,117 @@ import (
 // pgtCallbackTimeout bounds a single pgtUrl callback. | pgtCallbackTimeout 限定单次 pgtUrl 回调。
 const pgtCallbackTimeout = 10 * time.Second
 
-// validationOptions selects the dialect and accepted ticket types of a validation endpoint. |
-// validationOptions 选择校验端点的方言与可接受票据类型。
-type validationOptions struct {
-	// proxy accepts PT in addition to ST. | proxy 除 ST 外还接受 PT。
-	proxy bool
-	// cas3 renders attributes in the CAS 3.0 name/value form. | cas3 以 CAS 3.0 名称/值形式渲染属性。
-	cas3 bool
-	// cas1 answers with the CAS 1.0 plain-text protocol. | cas1 以 CAS 1.0 纯文本协议回答。
-	cas1 bool
-	// format is the per-request response dialect. | format 是每请求的响应方言。
-	format validationFormat
-}
-
-// ServiceValidate serves GET /serviceValidate (CAS 2.0). | ServiceValidate 提供 GET /serviceValidate（CAS 2.0）。
-func (s *Server) ServiceValidate(w http.ResponseWriter, r *http.Request) {
-	s.handleValidation(w, r, validationOptions{})
-}
-
-// P3ServiceValidate serves GET /p3/serviceValidate (CAS 3.0). | P3ServiceValidate 提供 GET
-// /p3/serviceValidate（CAS 3.0）。
-func (s *Server) P3ServiceValidate(w http.ResponseWriter, r *http.Request) {
-	s.handleValidation(w, r, validationOptions{cas3: true})
-}
-
-// ProxyValidate serves GET /proxyValidate (CAS 2.0), which accepts ST and PT. | ProxyValidate 提供
-// GET /proxyValidate（CAS 2.0），接受 ST 与 PT。
-func (s *Server) ProxyValidate(w http.ResponseWriter, r *http.Request) {
-	s.handleValidation(w, r, validationOptions{proxy: true})
-}
-
-// P3ProxyValidate serves GET /p3/proxyValidate (CAS 3.0). | P3ProxyValidate 提供 GET
-// /p3/proxyValidate（CAS 3.0）。
-func (s *Server) P3ProxyValidate(w http.ResponseWriter, r *http.Request) {
-	s.handleValidation(w, r, validationOptions{proxy: true, cas3: true})
-}
-
-// Validate serves GET /validate, the CAS 1.0 yes/no plain-text protocol. | Validate 提供 GET /validate，
-// 即 CAS 1.0 的 yes/no 纯文本协议。
-func (s *Server) Validate(w http.ResponseWriter, r *http.Request) {
-	s.handleValidation(w, r, validationOptions{cas1: true})
-}
-
-// handleValidation implements every validation endpoint. | handleValidation 实现全部校验端点。
-func (s *Server) handleValidation(w http.ResponseWriter, r *http.Request, opts validationOptions) {
-	if !s.methodAllowed(w, r, http.MethodGet) {
-		return
-	}
-	opts.format = validationResponseFormat(r, opts.cas1)
-	query := r.URL.Query()
-	ticketID := strings.TrimSpace(query.Get("ticket"))
-	service := strings.TrimSpace(query.Get("service"))
-	renew := parseBoolParam(query.Get("renew"))
-	pgtURL := strings.TrimSpace(query.Get("pgtUrl"))
-
-	if ticketID == "" {
-		s.failValidation(w, opts, ErrorCodeInvalidRequest, "The ticket parameter is required | 缺少 ticket 参数")
-		return
-	}
-	if service == "" {
-		s.failValidation(w, opts, ErrorCodeInvalidRequest, "The service parameter is required | 缺少 service 参数")
-		return
-	}
-	if !s.allowsService(r.Context(), service) {
-		s.failValidation(w, opts, ErrorCodeInvalidService, "The service is not registered | 服务未注册")
-		return
-	}
-	ticket, err := s.store.Get(r.Context(), ticketID)
-	if err != nil {
-		s.failValidation(w, opts, validationCode(err), validationMessage(err))
-		return
-	}
-	if !opts.accepts(ticket.Type) {
-		s.failValidation(w, opts, ErrorCodeInvalidTicket, "The ticket type is not accepted here | 此端点不接受该票据类型")
-		return
-	}
-	if !ticket.ActiveWithSkew(s.expiryNow(), 0) {
-		// A consumed ticket is reported exactly like an expired one so replay attempts reveal
-		// nothing about prior use. | 已消费票据与过期票据报告一致，使重放尝试无法推断先前的使用。
-		s.failValidation(w, opts, ErrorCodeInvalidTicket, "The ticket is not valid | 票据无效")
-		return
-	}
-	if renew && !ticket.Renewal {
-		// CAS 1.0 also defines renew: a ticket from a reused session must not satisfy it. | CAS 1.0
-		// 同样定义了 renew：来自复用会话的票据不能满足该要求。
-		s.failValidation(w, opts, ErrorCodeInvalidTicket, "The ticket was not issued by a fresh authentication | 票据并非来自重新认证")
-		return
-	}
-	if !s.servicesMatch(ticket.Service, service) {
-		s.failValidation(w, opts, ErrorCodeInvalidService, "The service does not match the ticket | 服务与票据不匹配")
-		return
-	}
-	consumed, err := s.store.Consume(r.Context(), ticket.ID, ticket.Type, s.expiryNow())
-	if err != nil {
-		s.failValidation(w, opts, validationCode(err), validationMessage(err))
-		return
-	}
-	principal, err := s.principalFor(r.Context(), consumed)
-	if err != nil {
-		s.logWarn("cas: principal refresh failed | cas：主体刷新失败", err)
-		s.failValidation(w, opts, ErrorCodeInternalError, "The authentication principal is unavailable | 认证主体不可用")
-		return
-	}
-	result := &validationResult{
-		User:       userIdentifier(principal),
-		Attributes: attributeValues(principal.Attributes),
-		Proxies:    append([]string(nil), consumed.ProxyChain...),
-	}
-	if pgtURL != "" && !opts.cas1 {
-		pgt, _, err := s.issueProxyGrantingTicket(r.Context(), consumed, pgtURL)
-		if err != nil {
-			s.failValidation(w, opts, validationCode(err), validationMessage(err))
-			return
-		}
-		result.ProxyGrantingTicket = pgt.ID
-	}
-	if opts.format == validationFormatJSON {
-		writeValidationSuccessJSON(w, result)
-		return
-	}
-	if opts.cas1 {
-		writeCAS10Validation(w, true, result.User)
-		return
-	}
-	writeValidationSuccess(w, result, opts.cas3)
+// ValidationOptions selects the dialect and accepted ticket types of a validation endpoint. |
+// ValidationOptions 选择校验端点的方言与可接受票据类型。
+type ValidationOptions struct {
+	// Proxy accepts PT in addition to ST. | Proxy 除 ST 外还接受 PT。
+	Proxy bool
+	// CAS3 renders attributes in the CAS 3.0 name/value form. | CAS3 以 CAS 3.0 名称/值形式渲染属性。
+	CAS3 bool
+	// CAS1 answers with the CAS 1.0 plain-text protocol. | CAS1 以 CAS 1.0 纯文本协议回答。
+	CAS1 bool
 }
 
 // accepts reports whether t may be validated by the endpoint. | accepts 报告端点是否可校验 t。
-func (o validationOptions) accepts(t TicketType) bool {
-	if o.cas1 || !o.proxy {
+func (o ValidationOptions) accepts(t TicketType) bool {
+	if o.CAS1 || !o.Proxy {
 		return t == TicketST
 	}
 	return t == TicketST || t == TicketPT
 }
 
-// failValidation writes a protocol failure in the dialect of opts. A CAS 1.0 failure is always the
-// same "no" answer, regardless of cause. | failValidation 以 opts 的方言写出协议失败。CAS 1.0 失败
-// 无论原因如何都是相同的 "no" 回答。
-func (s *Server) failValidation(w http.ResponseWriter, opts validationOptions, code, message string) {
-	if opts.format == validationFormatJSON {
-		writeValidationFailureJSON(w, code, message)
-		return
+// ValidationResult is the outcome of a ticket validation. Success reports a successful validation;
+// otherwise Code and Message describe the protocol failure. | ValidationResult 是票据校验的结果。
+// Success 表示校验成功；否则 Code 与 Message 描述协议失败。
+type ValidationResult struct {
+	// Attributes are the released user attributes. | Attributes 是发布的用户属性。
+	Attributes map[string][]string
+	// User is the protocol user identifier. | User 是协议用户标识。
+	User string
+	// ProxyGrantingTicket is the PGT identifier sent to the service, if any. | ProxyGrantingTicket 是
+	// 发送给服务的 PGT 标识（如有）。
+	ProxyGrantingTicket string
+	// Code is the CAS protocol error code, empty on success. | Code 是 CAS 协议错误码，成功时为空。
+	Code string
+	// Message is the human-readable failure message, empty on success. | Message 是人类可读的失败
+	// 消息，成功时为空。
+	Message string
+	// Proxies lists the pgtUrl of every proxy traversed by the ticket. | Proxies 列出票据经过的每个
+	// 代理 pgtUrl。
+	Proxies []string
+	// Success reports a successful validation. | Success 表示校验成功。
+	Success bool
+}
+
+// Validate implements every validation endpoint over already-decoded protocol values. Protocol
+// failures are carried in the result; the returned error is reserved for programming errors. |
+// Validate 从已解码的协议值实现全部校验端点。协议失败由结果承载；返回的 error 仅用于编程错误。
+func (s *Server) Validate(ctx context.Context, opts ValidationOptions, values url.Values) *ValidationResult {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if opts.cas1 {
-		writeCAS10Validation(w, false, "")
-		return
+	ticketID := strings.TrimSpace(values.Get("ticket"))
+	service := strings.TrimSpace(values.Get("service"))
+	renew := parseBoolParam(values.Get("renew"))
+	pgtURL := strings.TrimSpace(values.Get("pgtUrl"))
+
+	if ticketID == "" {
+		return validationFailure(ErrorCodeInvalidRequest, "The ticket parameter is required | 缺少 ticket 参数")
 	}
-	writeValidationFailure(w, code, message)
+	if service == "" {
+		return validationFailure(ErrorCodeInvalidRequest, "The service parameter is required | 缺少 service 参数")
+	}
+	if !s.allowsService(ctx, service) {
+		return validationFailure(ErrorCodeInvalidService, "The service is not registered | 服务未注册")
+	}
+	ticket, err := s.store.Get(ctx, ticketID)
+	if err != nil {
+		return validationFailure(validationCode(err), validationMessage(err))
+	}
+	if !opts.accepts(ticket.Type) {
+		return validationFailure(ErrorCodeInvalidTicket, "The ticket type is not accepted here | 此端点不接受该票据类型")
+	}
+	if !ticket.ActiveWithSkew(s.expiryNow(), 0) {
+		// A consumed ticket is reported exactly like an expired one so replay attempts reveal
+		// nothing about prior use. | 已消费票据与过期票据报告一致，使重放尝试无法推断先前的使用。
+		return validationFailure(ErrorCodeInvalidTicket, "The ticket is not valid | 票据无效")
+	}
+	if renew && !ticket.Renewal {
+		// CAS 1.0 also defines renew: a ticket from a reused session must not satisfy it. | CAS 1.0
+		// 同样定义了 renew：来自复用会话的票据不能满足该要求。
+		return validationFailure(ErrorCodeInvalidTicket, "The ticket was not issued by a fresh authentication | 票据并非来自重新认证")
+	}
+	if !s.servicesMatch(ticket.Service, service) {
+		return validationFailure(ErrorCodeInvalidService, "The service does not match the ticket | 服务与票据不匹配")
+	}
+	consumed, err := s.store.Consume(ctx, ticket.ID, ticket.Type, s.expiryNow())
+	if err != nil {
+		return validationFailure(validationCode(err), validationMessage(err))
+	}
+	principal, err := s.principalFor(ctx, consumed)
+	if err != nil {
+		s.logWarn("cas: principal refresh failed | cas：主体刷新失败", err)
+		return validationFailure(ErrorCodeInternalError, "The authentication principal is unavailable | 认证主体不可用")
+	}
+	result := &ValidationResult{
+		User:       userIdentifier(principal),
+		Attributes: attributeValues(principal.Attributes),
+		Proxies:    append([]string(nil), consumed.ProxyChain...),
+		Success:    true,
+	}
+	if pgtURL != "" && !opts.CAS1 {
+		pgt, _, err := s.issueProxyGrantingTicket(ctx, consumed, pgtURL)
+		if err != nil {
+			return validationFailure(validationCode(err), validationMessage(err))
+		}
+		result.ProxyGrantingTicket = pgt.ID
+	}
+	return result
+}
+
+// validationFailure returns a failed protocol result. | validationFailure 返回协议失败结果。
+func validationFailure(code, message string) *ValidationResult {
+	return &ValidationResult{Code: code, Message: message}
 }
 
 // validationCode maps a store or protocol error to a CAS error code. | validationCode 把存储或协议
@@ -307,18 +270,20 @@ func (s *Server) callbackProxyGrantingTicket(ctx context.Context, pgtURL, pgtID,
 	parsed.RawQuery = query.Encode()
 	callbackCtx, cancel := context.WithTimeout(ctx, pgtCallbackTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(callbackCtx, http.MethodGet, parsed.String(), nil)
+	request := &HTTPRequest{Method: "GET", URL: parsed.String()}
+	response, err := s.httpDoer.Do(callbackCtx, request)
 	if err != nil {
 		return errs.Wrap(err, ErrInvalidProxyCallback)
 	}
-	response, err := s.httpClient.Do(request)
-	if err != nil {
-		return errs.Wrap(err, ErrInvalidProxyCallback)
+	if response == nil {
+		return errs.Detail(ErrInvalidProxyCallback, "pgtUrl returned no response | pgtUrl 未返回响应")
 	}
-	defer func() {
-		_ = response.Body.Close()
-	}()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	if response.Body != nil {
+		defer func() {
+			_ = response.Body.Close()
+		}()
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return errs.Detail(ErrInvalidProxyCallback, "pgtUrl answered with status %[1]d | pgtUrl 返回状态 %[1]d", response.StatusCode)
 	}

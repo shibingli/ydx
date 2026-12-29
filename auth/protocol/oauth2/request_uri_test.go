@@ -3,8 +3,6 @@ package oauth2
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -22,70 +20,27 @@ func requireFetchError(t *testing.T, err error, code string) {
 	}
 }
 
-// objectHandler serves a fixed request object and counts fetches. | objectHandler 提供固定请求对象并
+// fakeURIFetcher serves a fixed request object and counts fetches. | fakeURIFetcher 提供固定请求对象并
 // 统计抓取次数。
-func objectHandler(body *string, fetches *int32, contentType string, status int) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(fetches, 1)
-		if contentType != "" {
-			w.Header().Set("Content-Type", contentType)
-		}
-		w.WriteHeader(status)
-		if body != nil {
-			_, _ = w.Write([]byte(*body))
-		}
-	}
+type fakeURIFetcher struct {
+	body        string
+	contentType string
+	status      int
+	err         error
+	fetches     int32
 }
 
-func TestRequestURIExternalFetch(t *testing.T) {
-	var fetches int32
-	var body string
-	server := httptest.NewServer(objectHandler(&body, &fetches, "application/oauth-authz-req+jwt", http.StatusOK))
-	defer server.Close()
-	objectURI := server.URL + "/object"
-
-	key, _ := newTestJWTKey(t)
-	verifier, _ := pkcePair(t)
-	claims := requestObjectClaims("web", codeAuthorizationValues(flowClient(), verifier), flowNow)
-	body = signRequestObject(t, key, claims)
-
-	authServer, client, _ := requestObjectServer(t, func(config *ServerConfig, client *Client) {
-		client.JWKS = publicJWKS(t, key)
-		client.RequestURIs = []string{objectURI}
-		config.RequestURIs = RequestURIConfig{
-			Enabled:             true,
-			RequireRegistration: true,
-			AllowLoopback:       true,
-			Timeout:             2 * time.Second,
-			CacheTTL:            time.Minute,
-		}
-	})
-	resp := authorize(t, authServer, url.Values{
-		"client_id":   {client.ID},
-		"request_uri": {objectURI},
-	})
-	if resp.StatusCode != http.StatusFound {
-		t.Fatalf("authorize status = %d", resp.StatusCode)
+// Fetch implements Fetcher. | Fetch 实现 Fetcher。
+func (f *fakeURIFetcher) Fetch(context.Context, *FetchRequest) (*FetchResult, error) {
+	atomic.AddInt32(&f.fetches, 1)
+	if f.err != nil {
+		return nil, f.err
 	}
-	values := locationValues(t, resp)
-	if values.Get("code") == "" || values.Get("state") != "state-1" {
-		t.Fatalf("response = %v", values)
+	header := map[string][]string{}
+	if f.contentType != "" {
+		header["Content-Type"] = []string{f.contentType}
 	}
-	if got := atomic.LoadInt32(&fetches); got != 1 {
-		t.Fatalf("fetches = %d want 1", got)
-	}
-}
-
-func TestRequestURIDisabled(t *testing.T) {
-	authServer, client, _ := requestObjectServer(t, func(config *ServerConfig, client *Client) {
-		client.RequestURIs = []string{"https://client.example/object"}
-		config.RequestURIs = RequestURIConfig{Enabled: false, RequireRegistration: true}
-	})
-	w := doRequest(t, authServer.Authorize, http.MethodGet, "/authorize?"+url.Values{
-		"client_id":   {client.ID},
-		"request_uri": {"https://client.example/object"},
-	}.Encode(), nil, nil)
-	requireErrorCode(t, w, http.StatusBadRequest, ErrorRequestURINotSupported)
+	return &FetchResult{Status: f.status, Header: header, Body: []byte(f.body)}, nil
 }
 
 func TestRequestURIFetchErrors(t *testing.T) {
@@ -104,21 +59,21 @@ func TestRequestURIFetchErrors(t *testing.T) {
 			name:        "bad content type",
 			body:        object,
 			contentType: "text/html",
-			status:      http.StatusOK,
+			status:      200,
 			want:        ErrorInvalidRequestURI,
 		},
 		{
 			name:        "non 200",
 			body:        object,
 			contentType: "application/jwt",
-			status:      http.StatusInternalServerError,
+			status:      500,
 			want:        ErrorInvalidRequestURI,
 		},
 		{
 			name:        "oversized",
 			body:        object,
 			contentType: "application/jwt",
-			status:      http.StatusOK,
+			status:      200,
 			maxSize:     8,
 			want:        ErrorInvalidRequestURI,
 		},
@@ -126,70 +81,49 @@ func TestRequestURIFetchErrors(t *testing.T) {
 			name:        "empty",
 			body:        "",
 			contentType: "application/jwt",
-			status:      http.StatusOK,
+			status:      200,
 			want:        ErrorInvalidRequestURI,
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body := tc.body
-			var fetches int32
-			server := httptest.NewServer(objectHandler(&body, &fetches, tc.contentType, tc.status))
-			defer server.Close()
+			fetcher := &fakeURIFetcher{body: tc.body, contentType: tc.contentType, status: tc.status}
 			client := flowClient()
-			client.RequestURIs = []string{server.URL + "/object"}
+			client.RequestURIs = []string{"https://client.example/object"}
 			cache := newRequestURICache(RequestURIConfig{
 				Enabled:             true,
 				RequireRegistration: true,
-				AllowLoopback:       true,
 				MaxSize:             tc.maxSize,
-			}, func() time.Time { return flowNow })
-			_, err := cache.Fetch(context.Background(), client, server.URL+"/object")
+			}, fetcher, func() time.Time { return flowNow })
+			_, err := cache.Fetch(context.Background(), client, "https://client.example/object")
 			requireFetchError(t, err, tc.want)
 		})
 	}
 }
 
-func TestRequestURIRedirectRefused(t *testing.T) {
-	var fetches int32
-	var body string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&fetches, 1)
-		if r.URL.Path == "/object" {
-			http.Redirect(w, r, "/other", http.StatusFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/jwt")
-		_, _ = w.Write([]byte(body))
-	}))
-	defer server.Close()
+func TestRequestURIFetchFailure(t *testing.T) {
+	fetcher := &fakeURIFetcher{err: errors.New("network down")}
 	cache := newRequestURICache(RequestURIConfig{
 		Enabled:             true,
 		RequireRegistration: true,
-		AllowLoopback:       true,
-	}, func() time.Time { return flowNow })
+	}, fetcher, func() time.Time { return flowNow })
 	client := flowClient()
-	client.RequestURIs = []string{server.URL + "/object"}
-	_, err := cache.Fetch(context.Background(), client, server.URL+"/object")
+	client.RequestURIs = []string{"https://client.example/object"}
+	_, err := cache.Fetch(context.Background(), client, "https://client.example/object")
 	requireFetchError(t, err, ErrorInvalidRequestURI)
-	if got := atomic.LoadInt32(&fetches); got != 1 {
-		t.Fatalf("redirect was followed, fetches = %d", got)
-	}
 }
 
-func TestRequestURIFetchFailure(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	objectURI := server.URL + "/object"
-	server.Close()
+func TestRequestURIMissingFetcher(t *testing.T) {
 	cache := newRequestURICache(RequestURIConfig{
 		Enabled:             true,
 		RequireRegistration: true,
-		AllowLoopback:       true,
-	}, func() time.Time { return flowNow })
+	}, nil, func() time.Time { return flowNow })
 	client := flowClient()
-	client.RequestURIs = []string{objectURI}
-	_, err := cache.Fetch(context.Background(), client, objectURI)
-	requireFetchError(t, err, ErrorInvalidRequestURI)
+	client.RequestURIs = []string{"https://client.example/object"}
+	_, err := cache.Fetch(context.Background(), client, "https://client.example/object")
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("error = %v, want ErrInvalidConfig | 错误 = %v，期望 ErrInvalidConfig", err, err)
+	}
 }
 
 func TestRequestURIValidationRules(t *testing.T) {
@@ -202,16 +136,16 @@ func TestRequestURIValidationRules(t *testing.T) {
 		"registration": newRequestURICache(RequestURIConfig{
 			Enabled:             true,
 			RequireRegistration: true,
-		}, func() time.Time { return flowNow }),
+		}, nil, func() time.Time { return flowNow }),
 		"hosts": newRequestURICache(RequestURIConfig{
 			Enabled:      true,
 			AllowedHosts: []string{"client.example", "https://api.example:9443"},
-		}, func() time.Time { return flowNow }),
+		}, nil, func() time.Time { return flowNow }),
 		"loopback": newRequestURICache(RequestURIConfig{
 			Enabled:       true,
 			AllowLoopback: true,
 			AllowedHosts:  []string{"127.0.0.1:8080"},
-		}, func() time.Time { return flowNow }),
+		}, nil, func() time.Time { return flowNow }),
 	}
 	cases := []struct {
 		name    string
@@ -255,11 +189,8 @@ func TestRequestURIValidationRules(t *testing.T) {
 }
 
 func TestRequestURICacheAndSingleUse(t *testing.T) {
-	var body string
-	var fetches int32
-	server := httptest.NewServer(objectHandler(&body, &fetches, "application/jwt", http.StatusOK))
-	defer server.Close()
-	objectURI := server.URL + "/object"
+	fetcher := &fakeURIFetcher{body: "signed-object", contentType: "application/jwt", status: 200}
+	objectURI := "https://client.example/object"
 	client := flowClient()
 	client.RequestURIs = []string{objectURI}
 
@@ -268,24 +199,22 @@ func TestRequestURICacheAndSingleUse(t *testing.T) {
 	cache := newRequestURICache(RequestURIConfig{
 		Enabled:             true,
 		RequireRegistration: true,
-		AllowLoopback:       true,
 		CacheTTL:            time.Minute,
-	}, clock)
-	body = "signed-object"
+	}, fetcher, clock)
 	for i := 0; i < 2; i++ {
 		got, err := cache.Fetch(context.Background(), client, objectURI)
-		if err != nil || got != body {
+		if err != nil || got != fetcher.body {
 			t.Fatalf("fetch %d = %q err=%v", i, got, err)
 		}
 	}
-	if got := atomic.LoadInt32(&fetches); got != 1 {
+	if got := atomic.LoadInt32(&fetcher.fetches); got != 1 {
 		t.Fatalf("cached fetches = %d want 1", got)
 	}
 	now = now.Add(2 * time.Minute)
 	if _, err := cache.Fetch(context.Background(), client, objectURI); err != nil {
 		t.Fatalf("refetch: %v", err)
 	}
-	if got := atomic.LoadInt32(&fetches); got != 2 {
+	if got := atomic.LoadInt32(&fetcher.fetches); got != 2 {
 		t.Fatalf("refetches = %d want 2", got)
 	}
 
@@ -293,10 +222,9 @@ func TestRequestURICacheAndSingleUse(t *testing.T) {
 	single := newRequestURICache(RequestURIConfig{
 		Enabled:             true,
 		RequireRegistration: true,
-		AllowLoopback:       true,
 		CacheTTL:            time.Minute,
 		SingleUse:           true,
-	}, clock)
+	}, fetcher, clock)
 	if _, err := single.Fetch(context.Background(), client, objectURI); err != nil {
 		t.Fatalf("first single-use fetch: %v", err)
 	}
@@ -311,17 +239,16 @@ func TestRequestURICacheAndSingleUse(t *testing.T) {
 	noCache := newRequestURICache(RequestURIConfig{
 		Enabled:             true,
 		RequireRegistration: true,
-		AllowLoopback:       true,
 		CacheTTL:            -1,
-	}, clock)
-	before := atomic.LoadInt32(&fetches)
+	}, fetcher, clock)
+	before := atomic.LoadInt32(&fetcher.fetches)
 	if _, err := noCache.Fetch(context.Background(), client, objectURI); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := noCache.Fetch(context.Background(), client, objectURI); err != nil {
 		t.Fatal(err)
 	}
-	if got := atomic.LoadInt32(&fetches); got != before+2 {
+	if got := atomic.LoadInt32(&fetcher.fetches); got != before+2 {
 		t.Fatalf("no-cache fetches = %d want %d", got, before+2)
 	}
 }
@@ -331,7 +258,7 @@ func TestRequestURICacheCapacity(t *testing.T) {
 		Enabled:      true,
 		AllowedHosts: []string{"client.example"},
 		CacheTTL:     time.Minute,
-	}, func() time.Time { return flowNow })
+	}, nil, func() time.Time { return flowNow })
 	for i := 0; i < requestObjectCacheCapacity+8; i++ {
 		cache.store("https://client.example/object?i="+strconv.Itoa(i), "body")
 	}
@@ -345,7 +272,7 @@ func TestRequestURISingleUseCapacity(t *testing.T) {
 		Enabled:   true,
 		CacheTTL:  time.Minute,
 		SingleUse: true,
-	}, func() time.Time { return flowNow })
+	}, nil, func() time.Time { return flowNow })
 	for i := 0; i < requestURISingleUseCapacity+8; i++ {
 		if !cache.beginUse("https://client.example/object?i=" + strconv.Itoa(i)) {
 			t.Fatalf("beginUse(%d) reported a duplicate", i)

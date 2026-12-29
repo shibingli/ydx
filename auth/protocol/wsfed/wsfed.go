@@ -11,6 +11,12 @@
 // wresult 中携带的 WS-Trust RequestSecurityTokenResponseCollection、SAML 1.1 与 SAML 2.0 断言、
 // 可选 JWT 令牌、重放保护、受众、接收方、生命周期与签名校验，以及最小化的联合元数据文档。
 //
+// The package is transport-agnostic: SignIn and SignOut take decoded protocol values and return
+// the response fields for the transport to render. HTTP handlers, cookies, redirects, status codes
+// and the auto-submitting form live in auth/router/protocol/wsfed. | 本包与传输无关：SignIn 与 SignOut
+// 接收已解码的协议值并返回供传输层渲染的响应字段。HTTP 处理器、Cookie、重定向、状态码与自动提交
+// 表单位于 auth/router/protocol/wsfed。
+//
 // # YD router usage | YD 路由用法
 //
 //	sts, _ := wsfed.NewSecurityTokenService(wsfed.STSConfig{
@@ -23,18 +29,17 @@
 //
 // # Native net/http usage | 原生 net/http 用法
 //
+//	handler := wsfedrouter.NewHandler(sts, wsfedrouter.HandlerOptions{})
 //	mux := http.NewServeMux()
-//	mux.Handle("/adfs/", sts.HTTPHandler("/adfs"))
+//	mux.Handle("/adfs/", handler.HTTPHandler("/adfs"))
 //	http.ListenAndServe(":8080", mux)
 //
 // Relying parties follow the same shape with wsfedrouter.RegisterRP and
-// RelyingParty.HTTPHandler. | 依赖方使用相同形式，通过 wsfedrouter.RegisterRP 与
-// RelyingParty.HTTPHandler 挂载。
+// wsfedrouter.NewReplyHandler. | 依赖方使用相同形式，通过 wsfedrouter.RegisterRP 与
+// wsfedrouter.NewReplyHandler 挂载。
 package wsfed
 
 import (
-	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 
@@ -228,13 +233,9 @@ type SignOutRequest struct {
 	Wctx string
 }
 
-// ParseSignInRequest parses a sign-in request from the query string or a form body. | ParseSignInRequest
-// 从查询串或表单正文解析登录请求。
-func ParseSignInRequest(r *http.Request) (*SignInRequest, error) {
-	values, err := requestValues(r)
-	if err != nil {
-		return nil, err
-	}
+// ParseSignInValues parses a sign-in request from already-decoded protocol values. | ParseSignInValues
+// 从已解码的协议值解析登录请求。
+func ParseSignInValues(values url.Values) (*SignInRequest, error) {
 	return signInRequestFromValues(values)
 }
 
@@ -264,13 +265,9 @@ func signInRequestFromValues(values url.Values) (*SignInRequest, error) {
 	return request, nil
 }
 
-// ParseSignOutRequest parses a sign-out or sign-out cleanup request from the query string or a form
-// body. | ParseSignOutRequest 从查询串或表单正文解析登出或登出清理请求。
-func ParseSignOutRequest(r *http.Request) (*SignOutRequest, error) {
-	values, err := requestValues(r)
-	if err != nil {
-		return nil, err
-	}
+// ParseSignOutValues parses a sign-out or sign-out cleanup request from already-decoded protocol
+// values. | ParseSignOutValues 从已解码的协议值解析登出或登出清理请求。
+func ParseSignOutValues(values url.Values) (*SignOutRequest, error) {
 	return signOutRequestFromValues(values)
 }
 
@@ -354,107 +351,4 @@ func appendQuery(base string, values url.Values) (string, error) {
 	}
 	location.RawQuery = query.Encode()
 	return location.String(), nil
-}
-
-// requestValues reads the query string and a form body, preferring body values. | requestValues 读取
-// 查询串与表单正文，正文值优先。
-func requestValues(r *http.Request) (url.Values, error) {
-	if r == nil {
-		return nil, errs.Detail(ErrInvalidRequest, "request is nil | 请求为空")
-	}
-	values := make(url.Values)
-	for key, list := range r.URL.Query() {
-		values[key] = append(values[key], list...)
-	}
-	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		return values, nil
-	}
-	if r.ContentLength > MaxRequestBytes {
-		return nil, errs.Detail(ErrRequestTooLarge, "content length %[1]d | 正文长度 %[1]d", r.ContentLength)
-	}
-	if r.Body != nil {
-		r.Body = http.MaxBytesReader(nil, r.Body, MaxRequestBytes)
-	}
-	if err := r.ParseForm(); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return nil, errs.Detail(ErrRequestTooLarge, "body exceeds %[1]d bytes | 正文超过 %[1]d 字节", MaxRequestBytes)
-		}
-		return nil, errs.Wrap(err, ErrInvalidRequest)
-	}
-	for key, list := range r.PostForm {
-		values[key] = append([]string(nil), list...)
-	}
-	return values, nil
-}
-
-// postForm writes an auto-submitting HTML form carrying fields to action. | postForm 写入携带 fields
-// 并自动提交到 action 的 HTML 表单。
-func postForm(w http.ResponseWriter, action string, fields [][2]string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(postFormHTML(action, fields)))
-}
-
-// postFormHTML returns the auto-submitting form markup. | postFormHTML 返回自动提交表单标记。
-func postFormHTML(action string, fields [][2]string) string {
-	var b strings.Builder
-	b.WriteString("<!doctype html><html><head><meta charset=\"utf-8\"><title>Continue</title></head><body>")
-	b.WriteString("<form id=\"wsfed\" method=\"post\" action=\"")
-	b.WriteString(escapeHTML(action))
-	b.WriteString("\">")
-	for _, field := range fields {
-		b.WriteString("<input type=\"hidden\" name=\"")
-		b.WriteString(escapeHTML(field[0]))
-		b.WriteString("\" value=\"")
-		b.WriteString(escapeHTML(field[1]))
-		b.WriteString("\">")
-	}
-	b.WriteString("</form><script>document.getElementById('wsfed').submit()</script></body></html>")
-	return b.String()
-}
-
-// escapeHTML escapes value for HTML text and attribute context. | escapeHTML 为 HTML 文本与属性上下文转义 value。
-func escapeHTML(value string) string {
-	var b strings.Builder
-	b.Grow(len(value))
-	for _, r := range value {
-		switch r {
-		case '&':
-			b.WriteString("&amp;")
-		case '<':
-			b.WriteString("&lt;")
-		case '>':
-			b.WriteString("&gt;")
-		case '"':
-			b.WriteString("&#34;")
-		case '\'':
-			b.WriteString("&#39;")
-		default:
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
-}
-
-// joinPath joins a mount prefix and an endpoint path. | joinPath 连接挂载前缀与端点路径。
-func joinPath(prefix, path string) string {
-	if prefix == "" {
-		return path
-	}
-	if prefix == "/" {
-		if strings.HasPrefix(path, "/") {
-			return path
-		}
-		return "/" + path
-	}
-	prefix = strings.TrimRight(prefix, "/")
-	if path == "" {
-		return prefix
-	}
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
-	}
-	return prefix + path
 }

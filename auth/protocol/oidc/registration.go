@@ -1,8 +1,6 @@
 package oidc
 
 import (
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
 
@@ -109,180 +107,9 @@ type RegistrationResponse struct {
 	ClientMetadata
 }
 
-// RegisterClient handles RFC 7591 dynamic client registration. | RegisterClient 处理 RFC 7591 动态客户端注册。
-func (p *Provider) RegisterClient(w http.ResponseWriter, r *http.Request) {
-	if !p.config.EnableRegistration {
-		writeError(w, http.StatusNotFound, "invalid_request", "registration is disabled | 注册已禁用")
-		return
-	}
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
-	}
-	if p.config.RegistrationInitialAccessToken != "" {
-		token, err := bearerToken(r)
-		if err != nil || !auth.SecureEqual(token, p.config.RegistrationInitialAccessToken) {
-			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-			writeError(w, http.StatusUnauthorized, "invalid_token", "initial access token is invalid | 初始访问令牌无效")
-			return
-		}
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		badRequest(w, "cannot read registration body | 无法读取注册正文")
-		return
-	}
-	var metadata ClientMetadata
-	if err := json.Unmarshal(body, &metadata); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_client_metadata", "metadata is not valid JSON | 元数据不是合法 JSON")
-		return
-	}
-	if err := validateClientMetadataFor(&metadata, p.oauth); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
-		return
-	}
-	client := &oauth2.Client{
-		ID:        auth.NewID("client"),
-		CreatedAt: p.Now(),
-		UpdatedAt: p.Now(),
-	}
-	secret, err := applyClientMetadata(client, &metadata, true)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
-		return
-	}
-	registrationToken, err := auth.RandomToken(32)
-	if err != nil {
-		invalidConfig(w, err)
-		return
-	}
-	client.RegistrationAccessTokenHash = auth.HashToken(registrationToken)
-	client.RegistrationClientURI = p.Endpoint(p.config.RegistrationPath) + "/" + url.PathEscape(client.ID)
-	if err := p.oauth.Config().Clients.CreateClient(r.Context(), client); err != nil {
-		invalidConfig(w, err)
-		return
-	}
-	if secret != "" && client.TokenEndpointAuthMethod == oauth2.ClientSecretJWT {
-		if err := p.oauth.RegisterClientSecret(r.Context(), client.ID, secret); err != nil {
-			// The client row is useless without a resolver-visible secret, so undo it instead of
-			// leaving a registration that can never authenticate. | 缺少解析器可见密钥的客户端记录
-			// 无法认证，因此回滚，而不是留下一条永远无法认证的注册。
-			_ = p.oauth.Config().Clients.DeleteClient(r.Context(), client.ID)
-			invalidConfig(w, err)
-			return
-		}
-	}
-	response := RegistrationResponse{
-		ClientID:                client.ID,
-		ClientSecret:            secret,
-		ClientIDIssuedAt:        client.CreatedAt.Unix(),
-		ClientSecretExpiresAt:   0,
-		RegistrationAccessToken: registrationToken,
-		RegistrationClientURI:   client.RegistrationClientURI,
-		ClientMetadata:          metadataFromClient(client),
-	}
-	writeJSON(w, http.StatusCreated, response)
-}
-
-// ClientConfiguration handles RFC 7592 read, update and delete. | ClientConfiguration 处理 RFC 7592 读取、更新与删除。
-func (p *Provider) ClientConfiguration(w http.ResponseWriter, r *http.Request) {
-	if !p.config.EnableRegistration {
-		writeError(w, http.StatusNotFound, "invalid_request", "registration is disabled | 注册已禁用")
-		return
-	}
-	clientID := clientIDFromPath(r.URL.Path, p.Path(p.config.RegistrationPath))
-	if clientID == "" {
-		badRequest(w, "client_id is missing | 缺少 client_id")
-		return
-	}
-	client, err := p.oauth.Config().Clients.GetClient(r.Context(), clientID)
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "invalid_token", "client is unknown | 客户端未知")
-		return
-	}
-	token, err := bearerToken(r)
-	if err != nil || client.RegistrationAccessTokenHash == "" || !auth.TokenHashMatches(client.RegistrationAccessTokenHash, token) {
-		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-		writeError(w, http.StatusUnauthorized, "invalid_token", "registration access token is invalid | 注册访问令牌无效")
-		return
-	}
-	switch r.Method {
-	case http.MethodGet:
-		writeJSON(w, http.StatusOK, RegistrationResponse{
-			ClientID:              client.ID,
-			ClientIDIssuedAt:      client.CreatedAt.Unix(),
-			RegistrationClientURI: client.RegistrationClientURI,
-			ClientMetadata:        metadataFromClient(client),
-		})
-	case http.MethodPut:
-		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if err != nil {
-			badRequest(w, "cannot read registration body | 无法读取注册正文")
-			return
-		}
-		var metadata ClientMetadata
-		if err := json.Unmarshal(body, &metadata); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_client_metadata", "metadata is not valid JSON | 元数据不是合法 JSON")
-			return
-		}
-		if metadata.ClientID == "" {
-			writeError(w, http.StatusBadRequest, "invalid_client_metadata", "client_id is required | client_id 必填")
-			return
-		}
-		if metadata.ClientID != clientID {
-			writeError(w, http.StatusBadRequest, "invalid_client_metadata", "client_id does not match the path | client_id 与路径不匹配")
-			return
-		}
-		if err := validateClientMetadataFor(&metadata, p.oauth); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
-			return
-		}
-		updated := cloneOIDCClient(client)
-		updated.UpdatedAt = p.Now()
-		method := metadata.TokenEndpointAuthMethod
-		if method == "" {
-			method = oauth2.ClientSecretBasic
-		}
-		// Switching to client_secret_jwt needs a fresh registrar-persisted secret because a
-		// previously issued shared secret may be unknown to the deployment resolver. | 切换到
-		// client_secret_jwt 需要新的、由注册器保存的密钥，因为部署解析器可能不知道此前签发的共享密钥。
-		issueSecret := method == oauth2.ClientSecretJWT && (client.TokenEndpointAuthMethod != oauth2.ClientSecretJWT || client.SecretHash == "")
-		secret, err := applyClientMetadata(updated, &metadata, issueSecret)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_client_metadata", err.Error())
-			return
-		}
-		updated.RegistrationAccessTokenHash = client.RegistrationAccessTokenHash
-		updated.RegistrationClientURI = client.RegistrationClientURI
-		if err := p.oauth.Config().Clients.UpdateClient(r.Context(), updated); err != nil {
-			invalidConfig(w, err)
-			return
-		}
-		if secret != "" && updated.TokenEndpointAuthMethod == oauth2.ClientSecretJWT {
-			if err := p.oauth.RegisterClientSecret(r.Context(), updated.ID, secret); err != nil {
-				_ = p.oauth.Config().Clients.UpdateClient(r.Context(), client)
-				invalidConfig(w, err)
-				return
-			}
-		}
-		writeJSON(w, http.StatusOK, RegistrationResponse{
-			ClientID:              updated.ID,
-			ClientSecret:          secret,
-			ClientIDIssuedAt:      updated.CreatedAt.Unix(),
-			RegistrationClientURI: updated.RegistrationClientURI,
-			ClientMetadata:        metadataFromClient(updated),
-		})
-	case http.MethodDelete:
-		if err := p.oauth.Config().Clients.DeleteClient(r.Context(), client.ID); err != nil {
-			invalidConfig(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		w.Header().Set("Allow", "GET, PUT, DELETE")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-	}
+// ClientIDFromPath extracts the identifier after prefix. | ClientIDFromPath 提取前缀后的标识。
+func ClientIDFromPath(path, prefix string) string {
+	return clientIDFromPath(path, prefix)
 }
 
 // clientIDFromPath extracts the identifier after prefix. | clientIDFromPath 提取前缀后的标识。
@@ -297,6 +124,19 @@ func clientIDFromPath(path, prefix string) string {
 	}
 	return path
 }
+
+// ValidateClientMetadata validates registration metadata with client_secret_jwt disabled. |
+// ValidateClientMetadata 在 client_secret_jwt 禁用时校验注册元数据。
+func ValidateClientMetadata(metadata *ClientMetadata) error { return validateClientMetadata(metadata) }
+
+// ValidateRedirectURI validates an absolute redirect URI. | ValidateRedirectURI 校验绝对重定向 URI。
+func ValidateRedirectURI(raw string, allowFragment bool) error {
+	return validateRedirectURI(raw, allowFragment)
+}
+
+// MetadataFromClient projects a registered client into metadata. | MetadataFromClient 把已注册客户端
+// 投影为元数据。
+func MetadataFromClient(client *oauth2.Client) ClientMetadata { return metadataFromClient(client) }
 
 // validateClientMetadata validates registration metadata with client_secret_jwt disabled. Servers
 // that enable the method must call validateClientMetadataFor with their OAuth server. |
@@ -420,6 +260,16 @@ func validateClientMetadataFor(metadata *ClientMetadata, server *oauth2.Server) 
 		}
 	}
 	return nil
+}
+
+// ValidateSecureURL requires an absolute HTTPS URL without userinfo or fragment. | ValidateSecureURL
+// 要求不带用户信息与片段的绝对 HTTPS URL。
+func ValidateSecureURL(raw string) error { return validateSecureURL(raw) }
+
+// ValidateSectorIdentifier checks the OIDC pairwise sector URI and its host constraint. |
+// ValidateSectorIdentifier 校验 OIDC 假名扇区 URI 及其主机约束。
+func ValidateSectorIdentifier(raw string, redirectURIs []string) error {
+	return validateSectorIdentifier(raw, redirectURIs)
 }
 
 // validateSecureURL requires an absolute HTTPS URL without userinfo or fragment. | validateSecureURL
@@ -673,6 +523,9 @@ func metadataFromClient(client *oauth2.Client) ClientMetadata {
 	}
 	return out
 }
+
+// CloneOIDCClient returns a deep copy of client. | CloneOIDCClient 返回客户端深拷贝。
+func CloneOIDCClient(client *oauth2.Client) *oauth2.Client { return cloneOIDCClient(client) }
 
 // CloneForOIDC returns a deep copy of client. | CloneForOIDC 返回客户端深拷贝。
 func cloneOIDCClient(c *oauth2.Client) *oauth2.Client {

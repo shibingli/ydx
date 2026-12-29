@@ -46,6 +46,7 @@ func assertNoPresetSecret(t *testing.T, err error) {
 // 覆盖 applyPreset 的每个配置覆盖分支。
 func TestApplyPresetOverrides(t *testing.T) {
 	client := &http.Client{Timeout: 2 * time.Second}
+	wrapped := testHTTPClient(client)
 	p := Google(ProviderConfig{
 		Name:            " custom-google ",
 		DisplayName:     "Custom Google",
@@ -64,7 +65,7 @@ func TestApplyPresetOverrides(t *testing.T) {
 		Nonce:           true,
 		AuthStyle:       AuthStyleBasic,
 		PrivateKey:      "test-private-key",
-		HTTPClient:      client,
+		HTTPClient:      wrapped,
 		Extra:           map[string]string{"custom": "value"},
 		AuthParams:      map[string]string{"prompt": "consent"},
 		TokenParams:     map[string]string{"audience": "api"},
@@ -97,7 +98,7 @@ func TestApplyPresetOverrides(t *testing.T) {
 	if !p.UseOIDC || !p.PKCE || !p.Nonce {
 		t.Fatalf("flags = oidc:%v pkce:%v nonce:%v | 标志 = oidc:%v pkce:%v nonce:%v", p.UseOIDC, p.PKCE, p.Nonce, p.UseOIDC, p.PKCE, p.Nonce)
 	}
-	if p.HTTPClient != client {
+	if p.HTTPClient != wrapped {
 		t.Fatal("HTTPClient override was not applied | HTTPClient 覆盖未生效")
 	}
 	if p.AuthParams["prompt"] != "consent" || p.TokenParams["audience"] != "api" || p.UserInfoHeaders["X-Preset"] != "1" {
@@ -270,7 +271,7 @@ func TestFacebookUserInfoHook(t *testing.T) {
 			_, _ = io.WriteString(w, `{"id":"fb-1","name":"FB User","email":"fb@example.com","email_verified":true,"username":"fbuser","picture":{"data":{"url":"https://example.com/fb.png"}}}`)
 		})
 		p := Facebook(ProviderConfig{ClientID: "fb-client", ClientSecret: "fb-secret", UserInfoURL: server.URL + "/me"})
-		identity, err := facebookUserInfo(context.Background(), p, server.Client(), &Token{AccessToken: "fb-access"})
+		identity, err := facebookUserInfo(context.Background(), p, testHTTPClient(server.Client()), &Token{AccessToken: "fb-access"})
 		if err != nil {
 			t.Fatalf("facebookUserInfo: %v", err)
 		}
@@ -301,7 +302,7 @@ func TestFacebookUserInfoHook(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server := presetErrorServer(t, tc.status, tc.body)
 			p := Facebook(ProviderConfig{ClientID: "fb-client", UserInfoURL: server.URL + "/me"})
-			_, err := facebookUserInfo(context.Background(), p, server.Client(), &Token{AccessToken: "fb-access"})
+			_, err := facebookUserInfo(context.Background(), p, testHTTPClient(server.Client()), &Token{AccessToken: "fb-access"})
 			assertErrorIs(t, err, tc.want...)
 			assertErrorMentions(t, err, tc.mention)
 			assertNoSecrets(t, err)

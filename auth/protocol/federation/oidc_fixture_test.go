@@ -201,7 +201,7 @@ func (f *oidcFixture) provider(name string, options ...ProviderOption) *Provider
 		Issuer:       f.issuer,
 		UseOIDC:      true,
 		Nonce:        true,
-		HTTPClient:   f.server.Client(),
+		HTTPClient:   testHTTPClient(f.server.Client()),
 	})
 	applyOptions(p, options)
 	return p
@@ -218,7 +218,7 @@ func (f *oidcFixture) discoveryProvider(name string, options ...ProviderOption) 
 		Issuer:       f.issuer,
 		UseOIDC:      true,
 		Nonce:        true,
-		HTTPClient:   f.server.Client(),
+		HTTPClient:   testHTTPClient(f.server.Client()),
 	})
 	applyOptions(p, options)
 	return p

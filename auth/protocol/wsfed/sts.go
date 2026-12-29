@@ -3,7 +3,6 @@ package wsfed
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -23,38 +22,25 @@ const (
 
 // Authenticator resolves the browser user for a sign-in request. request is nil during sign-out. |
 // Authenticator 为登录请求解析浏览器用户。登出期间 request 为 nil。
+//
+// The interface is transport-agnostic. HTTP adapters in auth/router/protocol/wsfed supply the
+// request and response to authenticators that need them. | 该接口与传输无关。需要请求与响应的认证器由
+// auth/router/protocol/wsfed 中的 HTTP 适配器提供。
 type Authenticator interface {
 	// Authenticate returns the current principal or ErrLoginRequired. | Authenticate 返回当前主体或
 	// ErrLoginRequired。
-	Authenticate(ctx context.Context, w http.ResponseWriter, r *http.Request, request *SignInRequest) (*auth.Principal, error)
+	Authenticate(ctx context.Context, request *SignInRequest) (*auth.Principal, error)
 }
 
 // AuthenticatorFunc adapts a function to Authenticator. | AuthenticatorFunc 把函数适配为 Authenticator。
-type AuthenticatorFunc func(ctx context.Context, w http.ResponseWriter, r *http.Request, request *SignInRequest) (*auth.Principal, error)
+type AuthenticatorFunc func(ctx context.Context, request *SignInRequest) (*auth.Principal, error)
 
 // Authenticate calls f. | Authenticate 调用 f。
-func (f AuthenticatorFunc) Authenticate(ctx context.Context, w http.ResponseWriter, r *http.Request, request *SignInRequest) (*auth.Principal, error) {
+func (f AuthenticatorFunc) Authenticate(ctx context.Context, request *SignInRequest) (*auth.Principal, error) {
 	if f == nil {
 		return nil, ErrLoginRequired
 	}
-	return f(ctx, w, r, request)
-}
-
-// AdaptAuthenticator adapts a saml.Authenticator by mapping the sign-in request to a minimal SAML
-// AuthnRequest. | AdaptAuthenticator 把 saml.Authenticator 适配为本地接口，将登录请求映射为最小
-// SAML AuthnRequest。
-func AdaptAuthenticator(authenticator saml.Authenticator) Authenticator {
-	if authenticator == nil {
-		return nil
-	}
-	return AuthenticatorFunc(func(ctx context.Context, w http.ResponseWriter, r *http.Request, request *SignInRequest) (*auth.Principal, error) {
-		authnRequest := &saml.AuthnRequest{}
-		if request != nil {
-			authnRequest.Issuer = &saml.Issuer{Value: request.Wtrealm}
-			authnRequest.AssertionConsumerServiceURL = request.Wreply
-		}
-		return authenticator.Authenticate(ctx, w, r, authnRequest)
-	})
+	return f(ctx, request)
 }
 
 // RealmResolver validates a relying party realm and may return a canonical reply URL. | RealmResolver
@@ -95,14 +81,6 @@ func (f JWTIssuerFunc) IssueJWT(ctx context.Context, principal *auth.Principal, 
 
 // STSConfig configures a WS-Federation security token service. | STSConfig 配置 WS-Federation 安全令牌服务。
 type STSConfig struct {
-	// Issuer is the token service entity ID and issuer. | Issuer 是令牌服务实体标识与签发方。
-	Issuer string
-	// SignInPath is the sign-in endpoint path or absolute URL. | SignInPath 是登录端点路径或绝对 URL。
-	SignInPath string
-	// SignOutPath is the sign-out endpoint path or absolute URL. | SignOutPath 是登出端点路径或绝对 URL。
-	SignOutPath string
-	// MetadataPath is the metadata endpoint path or absolute URL. | MetadataPath 是元数据端点路径或绝对 URL。
-	MetadataPath string
 	// Authenticator resolves the current browser user. | Authenticator 解析当前浏览器用户。
 	Authenticator Authenticator
 	// AttributeMapper maps the principal to assertion attributes. | AttributeMapper 把主体映射为断言属性。
@@ -115,54 +93,54 @@ type STSConfig struct {
 	// SignatureVerifier verifies signed wresult values supplied to the STS. | SignatureVerifier 校验
 	// 提供给 STS 的已签名 wresult 取值。
 	SignatureVerifier saml.SignatureVerifier
-	// AllowedRealms is the relying party realm allow-list; empty allows every realm. | AllowedRealms 是
-	// 依赖方领域允许列表；为空时允许所有领域。
-	AllowedRealms []string
 	// RealmResolver provides dynamic realm validation and reply URL resolution. | RealmResolver 提供
 	// 动态领域校验与回复 URL 解析。
 	RealmResolver RealmResolver
+	// JWTIssuer issues JWT tokens when TokenType is JWT. | TokenType 为 JWT 时 JWTIssuer 签发 JWT 令牌。
+	JWTIssuer JWTIssuer
+	// Now overrides the clock. | Now 替换时钟。
+	Now func() time.Time
+	// Issuer is the token service entity ID and issuer. | Issuer 是令牌服务实体标识与签发方。
+	Issuer string
+	// SignInPath is the sign-in endpoint path or absolute URL. | SignInPath 是登录端点路径或绝对 URL。
+	SignInPath string
+	// SignOutPath is the sign-out endpoint path or absolute URL. | SignOutPath 是登出端点路径或绝对 URL。
+	SignOutPath string
+	// MetadataPath is the metadata endpoint path or absolute URL. | MetadataPath 是元数据端点路径或绝对 URL。
+	MetadataPath string
 	// TokenType is the issued token type; zero means SAML 2.0. | TokenType 是已签发令牌类型；零值表示
 	// SAML 2.0。
 	TokenType string
+	// NameIDFormat is the issued NameID format. | NameIDFormat 是已签发 NameID 格式。
+	NameIDFormat string
+	// AllowedRealms is the relying party realm allow-list; empty allows every realm. | AllowedRealms 是
+	// 依赖方领域允许列表；为空时允许所有领域。
+	AllowedRealms []string
 	// TokenTTL is the assertion lifetime. | TokenTTL 是断言寿命。
 	TokenTTL time.Duration
 	// SessionTTL is the IdP session lifetime. | SessionTTL 是 IdP 会话寿命。
 	SessionTTL time.Duration
 	// ClockSkew is the tolerated clock difference. | ClockSkew 是容忍的时钟差。
 	ClockSkew time.Duration
-	// NameIDFormat is the issued NameID format. | NameIDFormat 是已签发 NameID 格式。
-	NameIDFormat string
 	// SignResponse signs the WS-Trust response collection in addition to the assertion. | SignResponse
 	// 除断言外还签名 WS-Trust 响应集合。
 	SignResponse bool
-	// JWTIssuer issues JWT tokens when TokenType is JWT. | TokenType 为 JWT 时 JWTIssuer 签发 JWT 令牌。
-	JWTIssuer JWTIssuer
-	// Now overrides the clock. | Now 替换时钟。
-	Now func() time.Time
-	// LoginURL receives unauthenticated browsers. | LoginURL 接收未认证浏览器。
-	LoginURL string
-	// LoginHandler renders a login page instead of redirecting. | LoginHandler 渲染登录页而不是重定向。
-	LoginHandler http.HandlerFunc
-	// ErrorHandler renders failures; nil writes a WS-Federation fault. | ErrorHandler 渲染失败；空值写入
-	// WS-Federation 故障。
-	ErrorHandler func(w http.ResponseWriter, r *http.Request, err error)
 }
 
 // SecurityTokenService is a WS-Federation passive security token service. | SecurityTokenService 是
 // WS-Federation 被动安全令牌服务。
 type SecurityTokenService struct {
-	config      STSConfig
 	store       saml.Store
 	now         func() time.Time
 	signInURL   string
 	signOutURL  string
 	metadataURL string
+	config      STSConfig
 }
 
 // NewSecurityTokenService returns a security token service. | NewSecurityTokenService 返回安全令牌服务。
 func NewSecurityTokenService(config STSConfig) (*SecurityTokenService, error) {
 	config.Issuer = strings.TrimSpace(config.Issuer)
-	config.LoginURL = strings.TrimSpace(config.LoginURL)
 	if config.Issuer == "" {
 		return nil, errs.Detail(ErrInvalidConfig, "issuer is required | 需要 issuer")
 	}
@@ -237,71 +215,68 @@ func (sts *SecurityTokenService) SignOutURL() string { return sts.signOutURL }
 // MetadataURL returns the public metadata endpoint URL. | MetadataURL 返回公开元数据端点 URL。
 func (sts *SecurityTokenService) MetadataURL() string { return sts.metadataURL }
 
-// HandleSignIn handles wa=wsignin1.0. | HandleSignIn 处理 wa=wsignin1.0。
-func (sts *SecurityTokenService) HandleSignIn(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+// SignInOutcome is the transport-neutral result of a sign-in request: the adapter posts Fields to
+// ReplyURL. | SignInOutcome 是登录请求的传输无关结果：适配器把 Fields POST 到 ReplyURL。
+type SignInOutcome struct {
+	// ReplyURL receives the WS-Trust response. | ReplyURL 接收 WS-Trust 响应。
+	ReplyURL string
+	// Fields are the form fields of the auto-submitting response. | Fields 是自动提交响应的表单字段。
+	Fields [][2]string
+}
+
+// SignIn processes wa=wsignin1.0 from already-decoded protocol values. It returns ErrLoginRequired
+// when the browser must authenticate first. | SignIn 从已解码的协议值处理 wa=wsignin1.0。浏览器需要
+// 先认证时返回 ErrLoginRequired。
+func (sts *SecurityTokenService) SignIn(ctx context.Context, values url.Values) (*SignInOutcome, error) {
+	if sts == nil {
+		return nil, errs.Detail(ErrInvalidConfig, "token service is nil | 令牌服务为空")
 	}
-	values, err := requestValues(r)
-	if err != nil {
-		sts.fail(w, r, err)
-		return
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	request, err := signInRequestFromValues(values)
 	if err != nil {
-		sts.fail(w, r, err)
-		return
+		return nil, err
 	}
-	if err := sts.verifyIncomingToken(r, values); err != nil {
-		sts.fail(w, r, err)
-		return
+	if err := sts.verifyIncomingToken(ctx, values); err != nil {
+		return nil, err
 	}
-	replyURL, err := sts.resolveRealm(r, request.Wtrealm, request.Wreply)
+	replyURL, err := sts.resolveRealm(ctx, request.Wtrealm, request.Wreply)
 	if err != nil {
-		sts.fail(w, r, err)
-		return
+		return nil, err
 	}
 	if replyURL == "" {
-		sts.fail(w, r, errs.Detail(ErrInvalidRequest, "wreply is missing | 缺少 wreply"))
-		return
+		return nil, errs.Detail(ErrInvalidRequest, "wreply is missing | 缺少 wreply")
 	}
-	principal, err := sts.config.Authenticator.Authenticate(r.Context(), w, r, request)
+	principal, err := sts.config.Authenticator.Authenticate(ctx, request)
 	if err != nil {
 		if errors.Is(err, ErrLoginRequired) || errors.Is(err, saml.ErrLoginRequired) {
-			sts.login(w, r)
-			return
+			return nil, ErrLoginRequired
 		}
-		sts.fail(w, r, err)
-		return
+		return nil, err
 	}
 	if principal == nil {
-		sts.login(w, r)
-		return
+		return nil, ErrLoginRequired
 	}
 	now := sts.now().UTC()
 	expiresAt := now.Add(sts.config.TokenTTL)
-	assertionID, tokenXML, sessionID, sessionNameID, attributes, tokenExpiry, err := sts.issueToken(r.Context(), principal, request, replyURL, now, expiresAt)
+	assertionID, tokenXML, sessionID, sessionNameID, attributes, tokenExpiry, err := sts.issueToken(ctx, principal, request, replyURL, now, expiresAt)
 	if err != nil {
-		sts.fail(w, r, err)
-		return
+		return nil, err
 	}
-	if err := sts.saveSession(r.Context(), request.Wtrealm, sessionID, sessionNameID, attributes, now); err != nil {
-		sts.fail(w, r, err)
-		return
+	if err := sts.saveSession(ctx, request.Wtrealm, sessionID, sessionNameID, attributes, now); err != nil {
+		return nil, err
 	}
 	response := sts.tokenResponse(request, replyURL, assertionID, tokenXML, now, tokenExpiry)
 	data, err := sts.marshalCollection(response)
 	if err != nil {
-		sts.fail(w, r, err)
-		return
+		return nil, err
 	}
 	fields := [][2]string{{ParamWresult, string(data)}}
 	if request.Wctx != "" {
 		fields = append(fields, [2]string{ParamWctx, request.Wctx})
 	}
-	postForm(w, replyURL, fields)
+	return &SignInOutcome{ReplyURL: replyURL, Fields: fields}, nil
 }
 
 // issueToken builds the issued token, returning its reference ID, XML, session index, attributes and
@@ -530,62 +505,63 @@ func (sts *SecurityTokenService) saveSession(ctx context.Context, realm, session
 	return nil
 }
 
-// HandleSignOut handles wa=wsignout1.0 and wa=wsignoutcleanup1.0. | HandleSignOut 处理
-// wa=wsignout1.0 与 wa=wsignoutcleanup1.0。
-func (sts *SecurityTokenService) HandleSignOut(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+// SignOutOutcome is the transport-neutral result of a sign-out request. Completed reports that the
+// endpoint answered without a body; otherwise the adapter posts Fields to ReplyURL. | SignOutOutcome
+// 是登出请求的传输无关结果。Completed 表示端点无正文应答；否则适配器把 Fields POST 到 ReplyURL。
+type SignOutOutcome struct {
+	// ReplyURL receives the WS-Trust response. | ReplyURL 接收 WS-Trust 响应。
+	ReplyURL string
+	// Fields are the form fields of the auto-submitting response. | Fields 是自动提交响应的表单字段。
+	Fields [][2]string
+	// Completed reports a cleanup or wreply-less sign-out. | Completed 表示清理型或无 wreply 的登出。
+	Completed bool
+}
+
+// SignOut processes wa=wsignout1.0 and wa=wsignoutcleanup1.0 from already-decoded protocol values. |
+// SignOut 从已解码的协议值处理 wa=wsignout1.0 与 wa=wsignoutcleanup1.0。
+func (sts *SecurityTokenService) SignOut(ctx context.Context, values url.Values) (*SignOutOutcome, error) {
+	if sts == nil {
+		return nil, errs.Detail(ErrInvalidConfig, "token service is nil | 令牌服务为空")
 	}
-	values, err := requestValues(r)
-	if err != nil {
-		sts.fail(w, r, err)
-		return
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	request, err := signOutRequestFromValues(values)
 	if err != nil {
-		sts.fail(w, r, err)
-		return
+		return nil, err
 	}
-	if err := sts.verifyIncomingToken(r, values); err != nil {
-		sts.fail(w, r, err)
-		return
+	if err := sts.verifyIncomingToken(ctx, values); err != nil {
+		return nil, err
 	}
 	replyURL := request.Wreply
 	if request.Wtrealm != "" {
-		resolved, err := sts.resolveRealm(r, request.Wtrealm, request.Wreply)
+		resolved, err := sts.resolveRealm(ctx, request.Wtrealm, request.Wreply)
 		if err != nil {
-			sts.fail(w, r, err)
-			return
+			return nil, err
 		}
 		replyURL = resolved
 	} else if request.Wreply != "" {
 		// Sign-out without a realm has no binding to validate the reply URL against. |
 		// 没有领域的登出无法校验回复 URL 的绑定关系。
-		sts.fail(w, r, errs.Detail(ErrInvalidRealm, "wtrealm is required with wreply | wtreply 存在时需要 wtrealm"))
-		return
+		return nil, errs.Detail(ErrInvalidRealm, "wtrealm is required with wreply | wtreply 存在时需要 wtrealm")
 	}
-	if principal, authErr := sts.config.Authenticator.Authenticate(r.Context(), w, r, nil); authErr == nil && principal != nil {
-		sts.deleteSessions(r.Context(), principal)
+	if principal, authErr := sts.config.Authenticator.Authenticate(ctx, nil); authErr == nil && principal != nil {
+		sts.deleteSessions(ctx, principal)
 	}
 	if request.WA == ActionSignOutCleanup || request.Wreply == "" {
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		return
+		return &SignOutOutcome{Completed: true}, nil
 	}
 	collection := NewSignOutCollection(request.Wctx)
 	collection.ID = auth.NewID("rstrc")
 	data, err := sts.marshalCollection(collection)
 	if err != nil {
-		sts.fail(w, r, err)
-		return
+		return nil, err
 	}
 	fields := [][2]string{{ParamWresult, string(data)}}
 	if request.Wctx != "" {
 		fields = append(fields, [2]string{ParamWctx, request.Wctx})
 	}
-	postForm(w, replyURL, fields)
+	return &SignOutOutcome{ReplyURL: replyURL, Fields: fields}, nil
 }
 
 // deleteSessions removes every known session of principal. | deleteSessions 删除 principal 的所有已知会话。
@@ -622,7 +598,7 @@ func (sts *SecurityTokenService) deleteSessions(ctx context.Context, principal *
 
 // verifyIncomingToken verifies a signed wresult supplied to the STS when a verifier is configured. |
 // verifyIncomingToken 在配置校验器时校验提供给 STS 的已签名 wresult。
-func (sts *SecurityTokenService) verifyIncomingToken(r *http.Request, values url.Values) error {
+func (sts *SecurityTokenService) verifyIncomingToken(ctx context.Context, values url.Values) error {
 	if sts.config.SignatureVerifier == nil {
 		return nil
 	}
@@ -642,14 +618,14 @@ func (sts *SecurityTokenService) verifyIncomingToken(r *http.Request, values url
 	if err != nil {
 		return err
 	}
-	if err := sts.config.SignatureVerifier.VerifySignature(r.Context(), []byte(response.RequestedSecurityToken.Raw()), assertion.ID); err != nil {
+	if err := sts.config.SignatureVerifier.VerifySignature(ctx, []byte(response.RequestedSecurityToken.Raw()), assertion.ID); err != nil {
 		return errs.Wrap(err, ErrInvalidSignature)
 	}
 	return nil
 }
 
 // resolveRealm validates the realm and resolves the reply URL. | resolveRealm 校验领域并解析回复 URL。
-func (sts *SecurityTokenService) resolveRealm(r *http.Request, realm, replyURL string) (string, error) {
+func (sts *SecurityTokenService) resolveRealm(ctx context.Context, realm, replyURL string) (string, error) {
 	realm = strings.TrimSpace(realm)
 	if realm == "" {
 		return "", errs.Detail(ErrInvalidRequest, "wtrealm is missing | 缺少 wtrealm")
@@ -668,7 +644,7 @@ func (sts *SecurityTokenService) resolveRealm(r *http.Request, realm, replyURL s
 	}
 	resolved := strings.TrimSpace(replyURL)
 	if sts.config.RealmResolver != nil {
-		value, err := sts.config.RealmResolver.ResolveRealm(r.Context(), realm, resolved)
+		value, err := sts.config.RealmResolver.ResolveRealm(ctx, realm, resolved)
 		if err != nil {
 			return "", errs.WrapDetail(err, ErrInvalidRealm, "realm %[1]q | 领域 %[1]q", realm)
 		}
@@ -717,75 +693,6 @@ func sameOriginURL(raw, reply string) bool {
 	}
 	return strings.EqualFold(realmURL.Scheme, replyURL.Scheme) &&
 		strings.EqualFold(realmURL.Host, replyURL.Host)
-}
-
-// login redirects or renders a login page. | login 重定向或渲染登录页。
-func (sts *SecurityTokenService) login(w http.ResponseWriter, r *http.Request) {
-	if sts.config.LoginHandler != nil {
-		sts.config.LoginHandler(w, r)
-		return
-	}
-	if sts.config.LoginURL != "" {
-		location := sts.config.LoginURL + "?return_to=" + url.QueryEscape(r.URL.String())
-		http.Redirect(w, r, location, http.StatusFound)
-		return
-	}
-	sts.fail(w, r, ErrLoginRequired)
-}
-
-// fail renders a WS-Federation fault without leaking internal details. | fail 渲染不泄露内部细节的
-// WS-Federation 故障。
-func (sts *SecurityTokenService) fail(w http.ResponseWriter, r *http.Request, err error) {
-	if sts.config.ErrorHandler != nil {
-		sts.config.ErrorHandler(w, r, err)
-		return
-	}
-	code := FaultCodeServerError
-	status := http.StatusInternalServerError
-	switch {
-	case errors.Is(err, ErrInvalidRealm), errors.Is(err, saml.ErrInvalidAudience):
-		code, status = FaultCodeAccessDenied, http.StatusForbidden
-	case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrNoToken),
-		errors.Is(err, ErrUnsupported), errors.Is(err, saml.ErrInvalidRequest):
-		code, status = FaultCodeInvalidRequest, http.StatusBadRequest
-	case errors.Is(err, ErrLoginRequired), errors.Is(err, saml.ErrLoginRequired),
-		errors.Is(err, ErrInvalidSignature):
-		code, status = FaultCodeAuthenticationFailed, http.StatusUnauthorized
-	}
-	fault := Fault{FaultCode: code, FaultString: faultString(code)}
-	data, marshalErr := xml.Marshal(&fault)
-	if marshalErr != nil {
-		http.Error(w, "wsfed request rejected", status)
-		return
-	}
-	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
-}
-
-// faultString returns a generic description for code. | faultString 返回 code 的通用描述。
-func faultString(code string) string {
-	switch code {
-	case FaultCodeInvalidRequest:
-		return "The request is invalid. | 请求非法。"
-	case FaultCodeAuthenticationFailed:
-		return "Authentication is required. | 需要认证。"
-	case FaultCodeAccessDenied:
-		return "The relying party is not allowed. | 依赖方不被允许。"
-	default:
-		return "The token service failed. | 令牌服务失败。"
-	}
-}
-
-// HTTPHandler returns a net/http handler for the STS endpoints. | HTTPHandler 返回 STS 端点的
-// net/http 处理器。
-func (sts *SecurityTokenService) HTTPHandler(prefix string) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc(joinPath(prefix, sts.config.SignInPath), sts.HandleSignIn)
-	mux.HandleFunc(joinPath(prefix, sts.config.SignOutPath), sts.HandleSignOut)
-	mux.HandleFunc(joinPath(prefix, sts.config.MetadataPath), sts.MetadataHandler)
-	return mux
 }
 
 // endpointURL resolves an endpoint path against issuer. | endpointURL 相对 issuer 解析端点路径。

@@ -2,7 +2,6 @@ package wsfed
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -11,7 +10,6 @@ import (
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/auth/protocol/saml"
 	"github.com/shibingli/ydx/errs"
-	"github.com/shibingli/ydx/json"
 )
 
 // Defaults used by relying parties and token services. | 依赖方与令牌服务使用的默认值。
@@ -23,16 +21,16 @@ const (
 
 // RequestState records an outstanding sign-in request. | RequestState 记录未完成的登录请求。
 type RequestState struct {
+	// CreatedAt is the request creation time. | CreatedAt 是请求创建时间。
+	CreatedAt time.Time
+	// ExpiresAt is the request expiry time. | ExpiresAt 是请求过期时间。
+	ExpiresAt time.Time
 	// Wctx is the correlation context. | Wctx 是关联上下文。
 	Wctx string
 	// Realm is the relying party realm that started the request. | Realm 是发起请求的依赖方领域。
 	Realm string
 	// ReplyURL is the reply URL that started the request. | ReplyURL 是发起请求的回复 URL。
 	ReplyURL string
-	// CreatedAt is the request creation time. | CreatedAt 是请求创建时间。
-	CreatedAt time.Time
-	// ExpiresAt is the request expiry time. | ExpiresAt 是请求过期时间。
-	ExpiresAt time.Time
 }
 
 // RequestStore correlates sign-in responses with outstanding requests. | RequestStore 把登录响应与
@@ -48,8 +46,8 @@ type RequestStore interface {
 // MemoryRequestStore is a concurrency-safe in-memory RequestStore. | MemoryRequestStore 是并发安全的
 // 内存 RequestStore。
 type MemoryRequestStore struct {
-	mu       sync.Mutex
 	requests map[string]RequestState
+	mu       sync.Mutex
 }
 
 // NewMemoryRequestStore returns an empty in-memory request store. | NewMemoryRequestStore 返回空内存请求存储。
@@ -158,6 +156,20 @@ func (f JWTVerifierFunc) VerifyJWT(ctx context.Context, token, audience string) 
 // RelyingPartyConfig configures a WS-Federation relying party. | RelyingPartyConfig 配置
 // WS-Federation 依赖方。
 type RelyingPartyConfig struct {
+	// Store rejects replayed assertions and keeps sessions when used by an STS. | Store 拒绝重放
+	// 断言，并在作为 STS 使用时保存会话。
+	Store saml.Store
+	// SignatureVerifier verifies assertion signatures. When set, unsigned tokens are rejected. |
+	// SignatureVerifier 校验断言签名。设置后拒绝未签名令牌。
+	SignatureVerifier saml.SignatureVerifier
+	// RequestStore correlates sign-in responses; nil uses a MemoryRequestStore. | RequestStore 关联
+	// 登录响应；为空时使用 MemoryRequestStore。
+	RequestStore RequestStore
+	// JWTVerifier verifies JWT tokens; required when TokenType is JWT. | JWTVerifier 校验 JWT 令牌；
+	// TokenType 为 JWT 时必需。
+	JWTVerifier JWTVerifier
+	// Now overrides the clock. | Now 替换时钟。
+	Now func() time.Time
 	// Realm is the relying party realm sent as wtrealm and required as the assertion audience. |
 	// Realm 是作为 wtrealm 发送并作为断言受众要求的依赖方领域。
 	Realm string
@@ -177,12 +189,15 @@ type RelyingPartyConfig struct {
 	// TokenType is the expected token type; empty accepts SAML 2.0, SAML 1.1 and verified JWT. |
 	// TokenType 是期望的令牌类型；为空时接受 SAML 2.0、SAML 1.1 与已校验 JWT。
 	TokenType string
-	// Store rejects replayed assertions and keeps sessions when used by an STS. | Store 拒绝重放
-	// 断言，并在作为 STS 使用时保存会话。
-	Store saml.Store
-	// SignatureVerifier verifies assertion signatures. When set, unsigned tokens are rejected. |
-	// SignatureVerifier 校验断言签名。设置后拒绝未签名令牌。
-	SignatureVerifier saml.SignatureVerifier
+	// NameIDFormat restricts the accepted subject NameID format when non-empty. | NameIDFormat 非空时
+	// 限制接受的主体 NameID 格式。
+	NameIDFormat string
+	// ReplyPath is the local mount path for ReplyURL. | ReplyPath 是 ReplyURL 的本地挂载路径。
+	ReplyPath string
+	// ClockSkew is the tolerated clock difference. | ClockSkew 是容忍的时钟差。
+	ClockSkew time.Duration
+	// RequestTTL is the correlation lifetime. | RequestTTL 是关联寿命。
+	RequestTTL time.Duration
 	// RequireSigned requires a verifiable signature and therefore a SignatureVerifier. | RequireSigned
 	// 要求可校验签名，因此需要 SignatureVerifier。
 	RequireSigned bool
@@ -191,39 +206,17 @@ type RelyingPartyConfig struct {
 	// types are unaffected. | AllowUnsigned 显式接受未签名的 SAML 断言。零值失败关闭：SAML 令牌
 	// 未配置 SignatureVerifier 时构造 RP 会报错。仅使用 JWT 令牌类型不受影响。
 	AllowUnsigned bool
-	// ClockSkew is the tolerated clock difference. | ClockSkew 是容忍的时钟差。
-	ClockSkew time.Duration
 	// AllowUnsolicited accepts responses without a matching outstanding request. | AllowUnsolicited
 	// 接受没有匹配未完成请求的响应。
 	AllowUnsolicited bool
-	// NameIDFormat restricts the accepted subject NameID format when non-empty. | NameIDFormat 非空时
-	// 限制接受的主体 NameID 格式。
-	NameIDFormat string
-	// RequestStore correlates sign-in responses; nil uses a MemoryRequestStore. | RequestStore 关联
-	// 登录响应；为空时使用 MemoryRequestStore。
-	RequestStore RequestStore
-	// RequestTTL is the correlation lifetime. | RequestTTL 是关联寿命。
-	RequestTTL time.Duration
-	// JWTVerifier verifies JWT tokens; required when TokenType is JWT. | JWTVerifier 校验 JWT 令牌；
-	// TokenType 为 JWT 时必需。
-	JWTVerifier JWTVerifier
-	// Now overrides the clock. | Now 替换时钟。
-	Now func() time.Time
-	// SuccessHandler receives a validated result; nil writes a small JSON body. | SuccessHandler
-	// 接收已校验结果；空值写入小型 JSON 正文。
-	SuccessHandler func(w http.ResponseWriter, r *http.Request, result *SignInResult)
-	// ErrorHandler renders failures; nil writes a generic 400. | ErrorHandler 渲染失败；空值写入通用 400。
-	ErrorHandler func(w http.ResponseWriter, r *http.Request, err error)
-	// ReplyPath is the local mount path for ReplyURL. | ReplyPath 是 ReplyURL 的本地挂载路径。
-	ReplyPath string
 }
 
 // RelyingParty is a WS-Federation passive relying party. | RelyingParty 是 WS-Federation 被动依赖方。
 type RelyingParty struct {
-	config   RelyingPartyConfig
 	store    saml.Store
 	requests RequestStore
 	now      func() time.Time
+	config   RelyingPartyConfig
 }
 
 // SignInResult is a validated sign-in response. | SignInResult 是已校验的登录响应。
@@ -374,12 +367,11 @@ func (rp *RelyingParty) SignOutURL(wctx string) (string, error) {
 	return request.URL(base)
 }
 
-// ParseSignInResponse parses and validates a sign-in response from wresult. | ParseSignInResponse
-// 解析并校验 wresult 中的登录响应。
-func (rp *RelyingParty) ParseSignInResponse(r *http.Request) (*SignInResult, error) {
-	values, err := requestValues(r)
-	if err != nil {
-		return nil, err
+// ParseSignInResponse parses and validates a sign-in response from already-decoded wresult values. |
+// ParseSignInResponse 从已解码的 wresult 值解析并校验登录响应。
+func (rp *RelyingParty) ParseSignInResponse(ctx context.Context, values url.Values) (*SignInResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	wresult := strings.TrimSpace(values.Get(ParamWresult))
 	if wresult == "" {
@@ -407,7 +399,7 @@ func (rp *RelyingParty) ParseSignInResponse(r *http.Request) (*SignInResult, err
 		return nil, errs.Detail(ErrInvalidResponse, "wctx does not match the token response | wctx 与令牌响应不匹配")
 	}
 	if !rp.config.AllowUnsolicited {
-		state, ok, err := rp.requests.TakeRequest(r.Context(), wctx)
+		state, ok, err := rp.requests.TakeRequest(ctx, wctx)
 		if err != nil {
 			return nil, err
 		}
@@ -430,13 +422,13 @@ func (rp *RelyingParty) ParseSignInResponse(r *http.Request) (*SignInResult, err
 		return nil, err
 	}
 	if actualType == TokenTypeJWT {
-		return rp.parseJWTResponse(r, token, response, wctx)
+		return rp.parseJWTResponse(ctx, token, response, wctx)
 	}
 	assertion, err := token.Assertion()
 	if err != nil {
 		return nil, err
 	}
-	if err := rp.validateAssertion(r, token.Raw(), assertion, response, wctx); err != nil {
+	if err := rp.validateAssertion(ctx, token.Raw(), assertion, response); err != nil {
 		return nil, err
 	}
 	attributes := assertionAttributes(assertion)
@@ -468,7 +460,7 @@ func (rp *RelyingParty) checkTokenType(declared, actual string) error {
 }
 
 // parseJWTResponse validates a JWT token response. | parseJWTResponse 校验 JWT 令牌响应。
-func (rp *RelyingParty) parseJWTResponse(r *http.Request, token *RequestedSecurityToken, response *RequestSecurityTokenResponse, wctx string) (*SignInResult, error) {
+func (rp *RelyingParty) parseJWTResponse(ctx context.Context, token *RequestedSecurityToken, response *RequestSecurityTokenResponse, wctx string) (*SignInResult, error) {
 	raw, ok := token.JWT()
 	if !ok || raw == "" {
 		return nil, errs.Detail(ErrNoToken, "JWT token is empty | JWT 令牌为空")
@@ -476,7 +468,7 @@ func (rp *RelyingParty) parseJWTResponse(r *http.Request, token *RequestedSecuri
 	if rp.config.JWTVerifier == nil {
 		return nil, errs.Detail(ErrUnsupported, "JWT verification is not configured | 未配置 JWT 校验")
 	}
-	principal, attributes, expiresAt, err := rp.config.JWTVerifier.VerifyJWT(r.Context(), raw, rp.config.Realm)
+	principal, attributes, expiresAt, err := rp.config.JWTVerifier.VerifyJWT(ctx, raw, rp.config.Realm)
 	if err != nil {
 		return nil, errs.Wrap(err, ErrInvalidResponse)
 	}
@@ -520,7 +512,7 @@ func (rp *RelyingParty) parseJWTResponse(r *http.Request, token *RequestedSecuri
 
 // validateAssertion validates signature, audience, recipient, lifetime, issue instant and replay. |
 // validateAssertion 校验签名、受众、接收方、生命周期、签发时间与重放。
-func (rp *RelyingParty) validateAssertion(r *http.Request, raw string, assertion *saml.Assertion, response *RequestSecurityTokenResponse, wctx string) error {
+func (rp *RelyingParty) validateAssertion(ctx context.Context, raw string, assertion *saml.Assertion, response *RequestSecurityTokenResponse) error {
 	if assertion == nil {
 		return ErrNoToken
 	}
@@ -536,7 +528,7 @@ func (rp *RelyingParty) validateAssertion(r *http.Request, raw string, assertion
 		if assertion.Signature == nil {
 			return errs.Detail(ErrInvalidSignature, "assertion is not signed | 断言未签名")
 		}
-		if err := rp.config.SignatureVerifier.VerifySignature(r.Context(), []byte(raw), assertion.ID); err != nil {
+		if err := rp.config.SignatureVerifier.VerifySignature(ctx, []byte(raw), assertion.ID); err != nil {
 			return errs.WrapDetail(err, ErrInvalidSignature, "assertion %[1]q | 断言 %[1]q", assertion.ID)
 		}
 	} else if assertion.Signature != nil || rp.config.RequireSigned {
@@ -574,7 +566,7 @@ func (rp *RelyingParty) validateAssertion(r *http.Request, raw string, assertion
 	if !now.Add(-skew).Before(expiresAt) {
 		return errs.Detail(ErrResponseExpired, "assertion expired at %[1]s | 断言于 %[1]s 过期", saml.FormatTime(expiresAt))
 	}
-	fresh, err := rp.store.SaveAssertion(r.Context(), assertion.ID, expiresAt.Add(skew), now)
+	fresh, err := rp.store.SaveAssertion(ctx, assertion.ID, expiresAt.Add(skew), now)
 	if err != nil {
 		return errs.Wrap(err, ErrInvalidResponse)
 	}
@@ -610,13 +602,9 @@ func (rp *RelyingParty) assertionExpiry(assertion *saml.Assertion, response *Req
 	return expiry, nil
 }
 
-// ParseSignOutResponse validates a sign-out response from wresult. | ParseSignOutResponse 校验
-// wresult 中的登出响应。
-func (rp *RelyingParty) ParseSignOutResponse(r *http.Request) error {
-	values, err := requestValues(r)
-	if err != nil {
-		return err
-	}
+// ParseSignOutResponse validates a sign-out response from already-decoded wresult values. |
+// ParseSignOutResponse 从已解码的 wresult 值校验登出响应。
+func (rp *RelyingParty) ParseSignOutResponse(values url.Values) error {
 	wresult := strings.TrimSpace(values.Get(ParamWresult))
 	if wresult == "" {
 		return nil
@@ -629,48 +617,6 @@ func (rp *RelyingParty) ParseSignOutResponse(r *http.Request) error {
 		return err
 	}
 	return checkResponseStatuses(collection.Responses)
-}
-
-// ReplyHandler handles the wreply endpoint. | ReplyHandler 处理 wreply 端点。
-func (rp *RelyingParty) ReplyHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	result, err := rp.ParseSignInResponse(r)
-	if err != nil {
-		if rp.config.ErrorHandler != nil {
-			rp.config.ErrorHandler(w, r, err)
-			return
-		}
-		http.Error(w, "wsfed sign-in rejected", http.StatusBadRequest)
-		return
-	}
-	if rp.config.SuccessHandler != nil {
-		rp.config.SuccessHandler(w, r, result)
-		return
-	}
-	body, marshalErr := json.Marshal(map[string]string{
-		"subject": result.Principal.Subject,
-		"wctx":    result.Wctx,
-	})
-	if marshalErr != nil {
-		http.Error(w, "wsfed sign-in succeeded", http.StatusOK)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
-}
-
-// HTTPHandler returns a net/http handler for the reply endpoint. | HTTPHandler 返回回复端点的
-// net/http 处理器。
-func (rp *RelyingParty) HTTPHandler(prefix string) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc(joinPath(prefix, rp.config.ReplyPath), rp.ReplyHandler)
-	return mux
 }
 
 // validateEndpointURL validates an absolute HTTP endpoint URL. | validateEndpointURL 校验绝对 HTTP 端点 URL。

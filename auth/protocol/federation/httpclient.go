@@ -3,8 +3,6 @@ package federation
 import (
 	"bytes"
 	"context"
-	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -24,90 +22,93 @@ const (
 // errInvalidJSON reports a malformed provider JSON body. | errInvalidJSON 表示提供方 JSON 体格式非法。
 var errInvalidJSON = errs.New("federation: invalid JSON body | federation：JSON 体非法")
 
-// defaultHTTPClient returns the package HTTP client used when none is configured.
-// defaultHTTPClient 返回未配置时使用的包级 HTTP 客户端。
-func defaultHTTPClient() *http.Client {
-	return &http.Client{Timeout: 15 * time.Second}
-}
-
-// clientFor returns the provider client, then the broker fallback, then the default.
-// clientFor 依次返回提供方客户端、代理回退客户端与默认客户端。
-func clientFor(p *Provider, fallback *http.Client) *http.Client {
+// clientFor returns the provider client, then the broker fallback, then the package default.
+// clientFor 依次返回提供方客户端、代理回退客户端与包级默认客户端。
+func clientFor(p *Provider, fallback HTTPClient) HTTPClient {
 	if p != nil && p.HTTPClient != nil {
 		return p.HTTPClient
 	}
 	if fallback != nil {
 		return fallback
 	}
-	return defaultHTTPClient()
+	return DefaultHTTPClient()
+}
+
+// doRequestResponse sends one provider request and returns the complete response.
+// doRequestResponse 发送单个提供方请求并返回完整响应。
+func doRequestResponse(ctx context.Context, client HTTPClient, method, endpoint string, body []byte, contentType string, headers map[string]string) (*HTTPResponse, error) {
+	if client == nil {
+		client = DefaultHTTPClient()
+	}
+	if client == nil {
+		return nil, errs.Detail(ErrTransport, "no provider HTTP client configured | 未配置提供方 HTTP 客户端")
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return nil, errs.Detail(ErrTransport, "cannot build provider request | 无法构建提供方请求")
+	}
+	request := &HTTPRequest{
+		Method: method,
+		URL:    endpoint,
+		Header: Header{},
+		Body:   body,
+	}
+	request.Header.Set("User-Agent", defaultUserAgent)
+	request.Header.Set("Accept", "application/json")
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	for key, value := range headers {
+		if value != "" {
+			request.Header.Set(key, value)
+		}
+	}
+	response, err := client.Do(ctx, request)
+	if err != nil {
+		// The transport error may carry the endpoint, so it is never exposed. The
+		// context cause is safe to keep and lets callers detect cancellation. |
+		// 传输错误可能含有端点，因此绝不暴露；上下文原因可安全保留，使调用方能识别取消。
+		if cause := ctx.Err(); cause != nil {
+			return nil, errs.WrapDetail(cause, ErrTransport, "provider request failed | 提供方请求失败")
+		}
+		return nil, errs.Detail(ErrTransport, "provider request failed | 提供方请求失败")
+	}
+	if response == nil {
+		return nil, errs.Detail(ErrTransport, "provider returned no response | 提供方未返回响应")
+	}
+	if len(response.Body) > maxProviderResponse {
+		return nil, errs.Detail(ErrTransport, "provider response is too large | 提供方响应过大")
+	}
+	return response, nil
 }
 
 // doRequest sends one provider request without exposing the URL in transport errors.
 // doRequest 发送单个提供方请求，且不在传输错误中暴露 URL。
-func doRequest(ctx context.Context, client *http.Client, method, endpoint string, body []byte, contentType string, headers map[string]string) (int, []byte, error) {
-	if client == nil {
-		client = defaultHTTPClient()
-	}
-	var reader io.Reader
-	if len(body) > 0 {
-		reader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+func doRequest(ctx context.Context, client HTTPClient, method, endpoint string, body []byte, contentType string, headers map[string]string) (int, []byte, error) {
+	response, err := doRequestResponse(ctx, client, method, endpoint, body, contentType, headers)
 	if err != nil {
-		return 0, nil, errs.Detail(ErrTransport, "cannot build provider request | 无法构建提供方请求")
+		return 0, nil, err
 	}
-	req.Header.Set("User-Agent", defaultUserAgent)
-	req.Header.Set("Accept", "application/json")
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	for key, value := range headers {
-		if value != "" {
-			req.Header.Set(key, value)
-		}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		// The raw url.Error carries the endpoint, so it is never exposed. The
-		// context cause is safe to keep and lets callers detect cancellation. |
-		// 原始 url.Error 含有端点，因此绝不暴露；上下文原因可安全保留，使调用方能
-		// 识别取消。
-		if cause := ctx.Err(); cause != nil {
-			return 0, nil, errs.WrapDetail(cause, ErrTransport, "provider request failed | 提供方请求失败")
-		}
-		return 0, nil, errs.Detail(ErrTransport, "provider request failed | 提供方请求失败")
-	}
-	defer func() { _ = resp.Body.Close() }()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxProviderResponse+1))
-	if err != nil {
-		if cause := ctx.Err(); cause != nil {
-			return 0, nil, errs.WrapDetail(cause, ErrTransport, "cannot read provider response | 无法读取提供方响应")
-		}
-		return 0, nil, errs.Detail(ErrTransport, "cannot read provider response | 无法读取提供方响应")
-	}
-	if len(data) > maxProviderResponse {
-		return 0, nil, errs.Detail(ErrTransport, "provider response is too large | 提供方响应过大")
-	}
-	return resp.StatusCode, data, nil
+	return response.StatusCode, response.Body, nil
 }
 
 // getProvider sends a GET request. | getProvider 发送 GET 请求。
-func getProvider(ctx context.Context, client *http.Client, endpoint string, headers map[string]string) (int, []byte, error) {
-	return doRequest(ctx, client, http.MethodGet, endpoint, nil, "", headers)
+func getProvider(ctx context.Context, client HTTPClient, endpoint string, headers map[string]string) (int, []byte, error) {
+	return doRequest(ctx, client, methodGet, endpoint, nil, "", headers)
 }
 
 // postForm sends an application/x-www-form-urlencoded request. | postForm 发送 application/x-www-form-urlencoded 请求。
-func postForm(ctx context.Context, client *http.Client, endpoint string, values url.Values, headers map[string]string) (int, []byte, error) {
-	return doRequest(ctx, client, http.MethodPost, endpoint, []byte(values.Encode()), "application/x-www-form-urlencoded", headers)
+func postForm(ctx context.Context, client HTTPClient, endpoint string, values url.Values, headers map[string]string) (int, []byte, error) {
+	return doRequest(ctx, client, methodPost, endpoint, []byte(values.Encode()), "application/x-www-form-urlencoded", headers)
 }
 
 // postJSON sends an application/json request. | postJSON 发送 application/json 请求。
-func postJSON(ctx context.Context, client *http.Client, endpoint string, payload any, headers map[string]string) (int, []byte, error) {
+func postJSON(ctx context.Context, client HTTPClient, endpoint string, payload any, headers map[string]string) (int, []byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return 0, nil, errs.Detail(ErrTransport, "cannot encode provider request | 无法编码提供方请求")
 	}
-	return doRequest(ctx, client, http.MethodPost, endpoint, body, "application/json", headers)
+	return doRequest(ctx, client, methodPost, endpoint, body, "application/json", headers)
 }
 
 // parseJSONObject decodes a JSON object while preserving number text. | parseJSONObject

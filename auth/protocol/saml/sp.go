@@ -3,9 +3,7 @@ package saml
 import (
 	"context"
 	"crypto/x509"
-	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/shibingli/ydx/auth"
@@ -98,10 +96,11 @@ type ServiceProviderConfig struct {
 	// ArtifactResolutionTimeout bounds one SOAP artifact resolution round trip; zero means ten
 	// seconds. | ArtifactResolutionTimeout 约束单次 SOAP 工件解析往返；零值表示 10 秒。
 	ArtifactResolutionTimeout time.Duration
-	// ArtifactHTTPClient overrides the HTTP client used for artifact resolution. The zero client
-	// does not follow redirects and honors ArtifactResolutionTimeout. | ArtifactHTTPClient 替换用于
-	// 工件解析的 HTTP 客户端。零值客户端不跟随重定向并遵循 ArtifactResolutionTimeout。
-	ArtifactHTTPClient *http.Client
+	// ArtifactTransport performs outbound SOAP artifact resolution. The zero value leaves the
+	// HTTP-Artifact binding unavailable; auth/router/protocol/saml supplies an HTTP implementation. |
+	// ArtifactTransport 执行外发 SOAP 工件解析。零值使 HTTP-Artifact 绑定不可用；
+	// auth/router/protocol/saml 提供 HTTP 实现。
+	ArtifactTransport SOAPTransport
 	// ArtifactSOAPVersion selects the SOAP envelope version of outgoing ArtifactResolve messages;
 	// the zero value is SOAPVersion11. | ArtifactSOAPVersion 选择外发 ArtifactResolve 消息的 SOAP
 	// 信封版本；零值是 SOAPVersion11。
@@ -127,11 +126,6 @@ type ServiceProviderConfig struct {
 	RequireSignedArtifactResponse bool
 	// Now overrides the clock. | Now 替换时钟。
 	Now func() time.Time
-	// SuccessHandler receives a validated assertion; nil writes a small JSON body. | SuccessHandler
-	// 接收已校验断言；空值写入小型 JSON 正文。
-	SuccessHandler func(w http.ResponseWriter, r *http.Request, result *ValidationResult)
-	// ErrorHandler renders validation failures; nil writes a 400. | ErrorHandler 渲染校验失败；空值写入 400。
-	ErrorHandler func(w http.ResponseWriter, r *http.Request, err error)
 	// ACSPath is the local assertion consumer mount path. | ACSPath 是本地断言消费挂载路径。
 	ACSPath string
 	// SLOPath is the local single-logout mount path. | SLOPath 是本地单点登出挂载路径。
@@ -294,41 +288,71 @@ func (sp *ServiceProvider) AuthnRequestURL(relayState string) (string, error) {
 	return location.String(), nil
 }
 
-// ParseResponse decodes and validates a SAML Response from r. It accepts SAMLart through the
-// HTTP-Artifact binding as well as SAMLResponse through the POST and Redirect bindings. | ParseResponse
-// 从 r 解码并校验 SAML Response。除 POST 与 Redirect 绑定的 SAMLResponse 外，也接受 HTTP-Artifact
-// 绑定的 SAMLart。
-func (sp *ServiceProvider) ParseResponse(r *http.Request) (*ValidationResult, error) {
-	artifact, artifactRelayState, err := readArtifact(r)
-	if err != nil {
-		return nil, err
+// ACSRequest is one assertion consumer message received through an HTTP binding. | ACSRequest 是经
+// HTTP 绑定收到的一个断言消费消息。
+type ACSRequest struct {
+	// Artifact is the SAMLart value from the HTTP-Artifact binding. | Artifact 是 HTTP-Artifact 绑定
+	// 的 SAMLart 取值。
+	Artifact string
+	// Response is the SAMLResponse value from the POST or Redirect binding. | Response 是 POST 或
+	// Redirect 绑定的 SAMLResponse 取值。
+	Response string
+	// RelayState is the relay state carried by the binding. | RelayState 是绑定携带的转发状态。
+	RelayState string
+	// Redirect reports the HTTP-Redirect binding for Response. | Redirect 表示 Response 使用
+	// HTTP-Redirect 绑定。
+	Redirect bool
+}
+
+// ProcessResponse decodes and validates an assertion consumer message without writing HTTP. It
+// accepts SAMLart through the HTTP-Artifact binding as well as SAMLResponse through the POST and
+// Redirect bindings. | ProcessResponse 解码并校验断言消费消息，不写出 HTTP。除 POST 与 Redirect 绑定
+// 的 SAMLResponse 外，也接受 HTTP-Artifact 绑定的 SAMLart。
+func (sp *ServiceProvider) ProcessResponse(ctx context.Context, message *ACSRequest) (*ValidationResult, error) {
+	if message == nil {
+		return nil, errs.Detail(ErrInvalidRequest, "request is nil | 请求为空")
 	}
-	if artifact != "" {
-		raw, err := sp.resolveArtifact(r.Context(), artifact)
+	if message.Artifact != "" {
+		raw, err := sp.resolveArtifact(ctx, message.Artifact)
 		if err != nil {
 			return nil, err
 		}
-		result, err := sp.validateResponse(r.Context(), raw)
+		result, err := sp.validateResponse(ctx, raw)
 		if err != nil {
 			return nil, err
 		}
 		if result.RelayState == "" {
-			result.RelayState = artifactRelayState
+			result.RelayState = message.RelayState
 		}
 		return result, nil
 	}
-	raw, relayState, err := readSAMLResponse(r)
+	if message.Response == "" {
+		return nil, errs.Detail(ErrInvalidRequest, "SAMLResponse is missing | 缺少 SAMLResponse")
+	}
+	var raw []byte
+	var err error
+	if message.Redirect {
+		raw, err = DecodeRedirect(message.Response)
+	} else {
+		raw, err = DecodePost(message.Response)
+	}
 	if err != nil {
 		return nil, err
 	}
-	result, err := sp.validateResponse(r.Context(), raw)
+	result, err := sp.validateResponse(ctx, raw)
 	if err != nil {
 		return nil, err
 	}
 	if result.RelayState == "" {
-		result.RelayState = relayState
+		result.RelayState = message.RelayState
 	}
 	return result, nil
+}
+
+// ValidateResponseMessage validates an already-decoded SAML Response XML. | ValidateResponseMessage
+// 校验已解码的 SAML Response XML。
+func (sp *ServiceProvider) ValidateResponseMessage(ctx context.Context, raw []byte) (*ValidationResult, error) {
+	return sp.validateResponse(ctx, raw)
 }
 
 // validateResponse applies the configured response validation options. | validateResponse 应用配置的
@@ -357,84 +381,6 @@ func (sp *ServiceProvider) validateResponse(ctx context.Context, raw []byte) (*V
 		AllowedNameIDFormats:              allowedFormats,
 		Now:                               sp.now,
 	})
-}
-
-// readArtifact extracts a SAMLart and RelayState without requiring either. | readArtifact 提取
-// SAMLart 与 RelayState，两者均为可选。
-func readArtifact(r *http.Request) (string, string, error) {
-	if r == nil {
-		return "", "", errs.Detail(ErrInvalidRequest, "request is nil | 请求为空")
-	}
-	if r.Method == http.MethodPost {
-		if err := checkFormBody(r); err != nil {
-			return "", "", err
-		}
-		if err := r.ParseForm(); err != nil {
-			return "", "", formParseError(err)
-		}
-		return r.PostForm.Get(ArtifactParameter), r.PostForm.Get("RelayState"), nil
-	}
-	return r.URL.Query().Get(ArtifactParameter), r.URL.Query().Get("RelayState"), nil
-}
-
-// readSAMLResponse extracts the SAMLResponse and RelayState. | readSAMLResponse 提取 SAMLResponse 与 RelayState。
-func readSAMLResponse(r *http.Request) ([]byte, string, error) {
-	if r == nil {
-		return nil, "", errs.Detail(ErrInvalidRequest, "request is nil | 请求为空")
-	}
-	value := ""
-	relayState := ""
-	redirect := false
-	if err := checkFormBody(r); err != nil {
-		return nil, "", err
-	}
-	if r.Method == http.MethodPost {
-		if err := r.ParseForm(); err != nil {
-			return nil, "", formParseError(err)
-		}
-		value = r.PostForm.Get("SAMLResponse")
-		relayState = r.PostForm.Get("RelayState")
-	} else {
-		value = r.URL.Query().Get("SAMLResponse")
-		relayState = r.URL.Query().Get("RelayState")
-		redirect = true
-	}
-	if value == "" {
-		return nil, "", errs.Detail(ErrInvalidRequest, "SAMLResponse is missing | 缺少 SAMLResponse")
-	}
-	var decoded []byte
-	var err error
-	if redirect {
-		decoded, err = DecodeRedirect(value)
-	} else {
-		decoded, err = DecodePost(value)
-	}
-	if err != nil {
-		return nil, "", err
-	}
-	return decoded, relayState, nil
-}
-
-// ACS handles the assertion consumer service. | ACS 处理断言消费服务。
-func (sp *ServiceProvider) ACS(w http.ResponseWriter, r *http.Request) {
-	boundFormBody(w, r)
-	result, err := sp.ParseResponse(r)
-	if err != nil {
-		if sp.config.ErrorHandler != nil {
-			sp.config.ErrorHandler(w, r, err)
-			return
-		}
-		http.Error(w, "saml assertion rejected", http.StatusBadRequest)
-		return
-	}
-	if sp.config.SuccessHandler != nil {
-		sp.config.SuccessHandler(w, r, result)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"subject":"` + jsonEscape(result.Principal.Subject) + `","session_index":"` + jsonEscape(result.SessionIndex) + `"}`))
 }
 
 // Metadata returns the SP metadata. | Metadata 返回 SP 元数据。
@@ -478,33 +424,6 @@ func (sp *ServiceProvider) MetadataXML() ([]byte, error) {
 	return sp.Metadata().Marshal()
 }
 
-// MetadataHandler serves the SP metadata. | MetadataHandler 提供 SP 元数据。
-func (sp *ServiceProvider) MetadataHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	data, err := sp.MetadataXML()
-	if err != nil {
-		http.Error(w, "metadata error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/samlmetadata+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
-}
-
-// HTTPHandler returns a net/http handler for the SP endpoints. | HTTPHandler 返回 SP 端点的 net/http 处理器。
-func (sp *ServiceProvider) HTTPHandler(prefix string) http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc(prefix+sp.config.ACSPath, sp.ACS)
-	mux.HandleFunc(prefix+sp.config.MetadataPath, sp.MetadataHandler)
-	mux.HandleFunc(prefix+sp.config.SLOPath, sp.HandleSLO)
-	return mux
-}
-
 // keyDescriptors builds metadata key descriptors. | keyDescriptors 构建元数据密钥描述符。
 func keyDescriptors(signing, encryption []*x509.Certificate) []KeyDescriptor {
 	var out []KeyDescriptor
@@ -526,32 +445,4 @@ func keyInfoFor(certificates []*x509.Certificate) *KeyInfo {
 		}
 	}
 	return &KeyInfo{X509Data: []X509Data{data}}
-}
-
-// jsonEscape escapes a string for a JSON string literal. | jsonEscape 为 JSON 字符串字面量转义字符串。
-func jsonEscape(value string) string {
-	var b strings.Builder
-	for _, r := range value {
-		switch r {
-		case '\\', '"':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			if r < 0x20 {
-				b.WriteString(`\u00`)
-				const hex = "0123456789abcdef"
-				b.WriteByte(hex[(r>>4)&0xf])
-				b.WriteByte(hex[r&0xf])
-			} else {
-				b.WriteRune(r)
-			}
-		}
-	}
-	return b.String()
 }

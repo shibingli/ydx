@@ -3,7 +3,6 @@ package oauth2
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/errs"
-	"github.com/shibingli/ydx/json"
 	"github.com/shibingli/ydx/log"
 )
 
@@ -31,6 +29,22 @@ const (
 	defaultDeviceInterval       = 5 * time.Second
 	defaultPARTTL               = 60 * time.Second
 	defaultAuthorizationCodeTTL = 5 * time.Minute
+)
+
+// Exported default endpoint lifetimes. | 导出的默认端点寿命。
+const (
+	// DefaultAccessTokenTTL is the default access-token lifetime. | DefaultAccessTokenTTL 是默认访问令牌寿命。
+	DefaultAccessTokenTTL = defaultAccessTokenTTL
+	// DefaultRefreshTokenTTL is the default refresh-token lifetime. | DefaultRefreshTokenTTL 是默认刷新令牌寿命。
+	DefaultRefreshTokenTTL = defaultRefreshTokenTTL
+	// DefaultAuthorizationCodeTTL is the default authorization-code lifetime. | DefaultAuthorizationCodeTTL 是默认授权码寿命。
+	DefaultAuthorizationCodeTTL = defaultAuthorizationCodeTTL
+	// DefaultDeviceCodeTTL is the default device-code lifetime. | DefaultDeviceCodeTTL 是默认设备码寿命。
+	DefaultDeviceCodeTTL = defaultDeviceCodeTTL
+	// DefaultDeviceInterval is the default device polling interval. | DefaultDeviceInterval 是默认设备轮询间隔。
+	DefaultDeviceInterval = defaultDeviceInterval
+	// DefaultPARTTL is the default pushed-authorization-request lifetime. | DefaultPARTTL 是默认推送授权请求寿命。
+	DefaultPARTTL = defaultPARTTL
 )
 
 // AccessTokenClaims is the RFC 9068 JWT access-token claim set. | AccessTokenClaims 是 RFC 9068 JWT 访问令牌声明集。
@@ -203,14 +217,6 @@ type ServerConfig struct {
 	Store Store
 	// Scopes is the scope registry; nil uses DefaultScopes. | Scopes 是作用域注册表；空值使用 DefaultScopes。
 	Scopes ScopeRegistry
-	// Authenticator resolves the resource owner. | Authenticator 解析资源所有者。
-	Authenticator Authenticator
-	// Consent decides scope grants; nil grants the requested scopes automatically. | Consent 决定作用域授予；空值自动授予请求作用域。
-	Consent ConsentHandler
-	// LoginURL receives an unauthenticated browser with a return_to parameter. | LoginURL 接收带 return_to 参数的未认证浏览器。
-	LoginURL string
-	// LoginHandler can render a login page directly instead of redirecting. | LoginHandler 可直接渲染登录页而无需跳转。
-	LoginHandler http.HandlerFunc
 	// TokenFormat selects opaque or JWT access tokens. | TokenFormat 选择不透明或 JWT 访问令牌。
 	TokenFormat string
 	// AccessTokenTTL overrides the access-token lifetime. | AccessTokenTTL 覆盖访问令牌寿命。
@@ -291,8 +297,10 @@ type ServerConfig struct {
 	DefaultAudience []string
 	// AllowCrossClientIntrospection lets a client inspect tokens issued to other clients. | AllowCrossClientIntrospection 允许客户端自省签发给其他客户端的令牌。
 	AllowCrossClientIntrospection bool
-	// ErrorHandler renders unexpected handler failures. | ErrorHandler 渲染处理器意外失败。
-	ErrorHandler func(w http.ResponseWriter, r *http.Request, err error)
+	// Fetcher retrieves request objects, request_uri values and client key sets. Nil makes those
+	// features fail closed; HTTP adapters install their transport here. | Fetcher 抓取请求对象、
+	// request_uri 取值与客户端密钥集。空值使这些特性失败关闭；HTTP 适配包在此安装其传输实现。
+	Fetcher Fetcher
 	// Logger receives operational warnings. | Logger 接收运行告警。
 	Logger *log.Logger
 	// Clock overrides time for tests. | Clock 为测试替换时间。
@@ -409,8 +417,8 @@ func NewServer(config ServerConfig) (*Server, error) {
 	if server.now == nil {
 		server.now = time.Now
 	}
-	server.requestObjects = newRequestObjectVerifier(config.RequestObjects, nil, server.now)
-	server.requestURIs = newRequestURICache(config.RequestURIs, server.now)
+	server.requestObjects = newRequestObjectVerifier(config.RequestObjects, config.Fetcher, server.now)
+	server.requestURIs = newRequestURICache(config.RequestURIs, config.Fetcher, server.now)
 	return server, nil
 }
 
@@ -447,13 +455,46 @@ func (s *Server) SetAuthorizationEnricher(enricher AuthorizationEnricher) {
 	s.config.AuthorizationEnricher = enricher
 }
 
-// SetAuthenticator replaces the resource-owner authenticator. | SetAuthenticator 替换资源所有者认证器。
-func (s *Server) SetAuthenticator(authenticator Authenticator) {
-	s.config.Authenticator = authenticator
+// SetScopes replaces the scope registry. It must run before the server serves requests. | SetScopes
+// 替换作用域注册表。它必须在服务器开始处理请求前调用。
+func (s *Server) SetScopes(scopes ScopeRegistry) {
+	if s == nil {
+		return
+	}
+	s.config.Scopes = scopes
 }
 
-// SetConsentHandler replaces the consent handler. | SetConsentHandler 替换同意处理器。
-func (s *Server) SetConsentHandler(consent ConsentHandler) { s.config.Consent = consent }
+// SetClients replaces the client store. It must run before the server serves requests. | SetClients
+// 替换客户端存储。它必须在服务器开始处理请求前调用。
+func (s *Server) SetClients(clients ClientStore) {
+	if s == nil {
+		return
+	}
+	s.config.Clients = clients
+}
+
+// SetFetcher replaces the outbound resource fetcher. | SetFetcher 替换出站资源抓取器。
+func (s *Server) SetFetcher(fetcher Fetcher) {
+	if s == nil {
+		return
+	}
+	s.config.Fetcher = fetcher
+	if s.requestObjects != nil {
+		s.requestObjects = newRequestObjectVerifier(s.config.RequestObjects, fetcher, s.now)
+	}
+	if s.requestURIs != nil {
+		s.requestURIs = newRequestURICache(s.config.RequestURIs, fetcher, s.now)
+	}
+}
+
+// SetDeviceFlowDisabled enables or disables the RFC 8628 endpoints. It must run before the server
+// serves requests. | SetDeviceFlowDisabled 启用或禁用 RFC 8628 端点。它必须在服务器开始处理请求前调用。
+func (s *Server) SetDeviceFlowDisabled(disabled bool) {
+	if s == nil {
+		return
+	}
+	s.config.DisableDeviceFlow = disabled
+}
 
 // SetDPoPVerifier replaces the DPoP proof verifier. | SetDPoPVerifier 替换 DPoP 证明校验器。
 func (s *Server) SetDPoPVerifier(verifier DPoPVerifier) { s.config.DPoPVerifier = verifier }
@@ -493,6 +534,15 @@ func (s *Server) Path(p string) string {
 // 传入配置中的端点路径（例如 ServerConfig.TokenPath），且绝不能调用 Endpoint(Path(p))，否则前缀
 // 会被应用两次。
 func (s *Server) Endpoint(p string) string { return s.issuerOrigin + s.Path(p) }
+
+// ClientSecretJWTVerifier returns the configured client_secret_jwt verifier, or nil when the method
+// is disabled. | ClientSecretJWTVerifier 返回已配置的 client_secret_jwt 校验器；方法禁用时为空。
+func (s *Server) ClientSecretJWTVerifier() *ClientSecretJWTVerifier {
+	if s == nil {
+		return nil
+	}
+	return s.clientSecretJWT
+}
 
 // ClientSecretJWTEnabled reports whether RFC 7523 client_secret_jwt authentication is enabled. |
 // ClientSecretJWTEnabled 报告是否启用 RFC 7523 client_secret_jwt 认证。
@@ -537,81 +587,15 @@ func (s *Server) RegisterClientSecret(ctx context.Context, clientID, secret stri
 	return nil
 }
 
-// maxFormBodyBytes limits form-encoded endpoint bodies. | maxFormBodyBytes 限制表单编码的端点正文。
-const maxFormBodyBytes = 1 << 20
-
-// limitFormBody caps the request body before ParseForm reads it. | limitFormBody 在 ParseForm 读取之前
-// 限制请求正文大小。
-func limitFormBody(w http.ResponseWriter, r *http.Request) {
-	if r == nil || r.Body == nil {
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxFormBodyBytes)
-}
-
-// HTTPHandler returns a complete net/http handler for every endpoint. | HTTPHandler 返回包含所有端点的 net/http 处理器。
-func (s *Server) HTTPHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc(s.Path(s.config.AuthorizationPath), s.Authorize)
-	mux.HandleFunc(s.Path(s.config.TokenPath), s.Token)
-	mux.HandleFunc(s.Path(s.config.IntrospectionPath), s.Introspect)
-	mux.HandleFunc(s.Path(s.config.RevocationPath), s.Revoke)
-	mux.HandleFunc(s.Path(s.config.MetadataPath), s.Metadata)
-	if !s.config.DisableDeviceFlow {
-		mux.HandleFunc(s.Path(s.config.DeviceAuthorizationPath), s.DeviceAuthorization)
-		mux.HandleFunc(s.Path(s.config.DeviceVerificationPath), s.DeviceVerification)
-	}
-	mux.HandleFunc(s.Path(s.config.PARPath), s.PAR)
-	return mux
-}
-
-// writeJSON writes a no-store JSON response. | writeJSON 写入禁止缓存的 JSON 响应。
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"server_error"}`))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
-}
-
-// writeOAuthError renders an OAuth error. | writeOAuthError 渲染 OAuth 错误。
-func (s *Server) writeOAuthError(w http.ResponseWriter, r *http.Request, err error) {
-	var nonceErr *DPoPNonceRequiredError
-	if errors.As(err, &nonceErr) {
-		if nonceErr.Nonce != "" {
-			w.Header().Set(DPoPNonceHeader, nonceErr.Nonce)
-		}
-		w.Header().Set("WWW-Authenticate", `DPoP error="use_dpop_nonce"`)
-		writeJSON(w, http.StatusBadRequest, NewError(ErrorUseDPoPNonce, "a fresh DPoP nonce is required | 需要新的 DPoP nonce"))
-		return
-	}
-	if s.config.ErrorHandler != nil && !isOAuthError(err) {
-		s.config.ErrorHandler(w, r, err)
-		return
-	}
-	oauthErr := normalizeError(err)
-	if oauthErr.Code == ErrorInvalidClient {
-		w.Header().Set("WWW-Authenticate", `Basic realm="oauth2"`)
-	}
-	writeJSON(w, oauthErr.Status, oauthErr)
-}
-
-// isOAuthError reports whether err is an *Error. | isOAuthError 报告 err 是否为 *Error。
-func isOAuthError(err error) bool {
+// IsOAuthError reports whether err is an *Error. | IsOAuthError 报告 err 是否为 *Error。
+func IsOAuthError(err error) bool {
 	var target *Error
 	return errors.As(err, &target)
 }
 
-// normalizeError maps any error to an *Error without leaking internals. | normalizeError 把任意错误映射为不泄露内部细节的 *Error。
-func normalizeError(err error) *Error {
+// NormalizeError maps any error to an *Error without leaking internals. | NormalizeError 把任意错误
+// 映射为不泄露内部细节的 *Error。
+func NormalizeError(err error) *Error {
 	if err == nil {
 		return NewError(ErrorServerError, "server error | 服务器错误")
 	}
@@ -718,9 +702,11 @@ func cnfString(cnf map[string]any, key string) string {
 	return value
 }
 
-// ValidateAccessTokenRequest validates a token and its sender constraint from an HTTP request. | ValidateAccessTokenRequest
-// 校验令牌及其在 HTTP 请求中的发送方约束。
-func (s *Server) ValidateAccessTokenRequest(ctx context.Context, r *http.Request, raw string) (*AccessToken, error) {
+// ValidateAccessTokenProof validates a token and its DPoP sender constraint. proof is the DPoP
+// header value, method and target are the bound request method and absolute htu target. |
+// ValidateAccessTokenProof 校验令牌及其 DPoP 发送方约束。proof 是 DPoP 头部取值，method 与 target
+// 是绑定的请求方法和绝对 htu 目标。
+func (s *Server) ValidateAccessTokenProof(ctx context.Context, raw string, proof DPoPRequest) (*AccessToken, error) {
 	token, err := s.ValidateAccessToken(ctx, raw)
 	if err != nil {
 		return nil, err
@@ -729,14 +715,10 @@ func (s *Server) ValidateAccessTokenRequest(ctx context.Context, r *http.Request
 		if s.config.DPoPVerifier == nil {
 			return nil, ErrInvalidDPoPProof
 		}
-		proof := ""
-		if r != nil {
-			proof = r.Header.Get("DPoP")
-		}
-		if proof == "" {
+		if proof.Proof == "" {
 			return nil, ErrInvalidDPoPProof
 		}
-		jkt, err := s.config.DPoPVerifier.VerifyProof(ctx, proof, r.Method, requestTarget(r), raw)
+		jkt, err := s.config.DPoPVerifier.VerifyProof(ctx, proof.Proof, proof.Method, proof.Target, raw)
 		if err != nil {
 			return nil, errs.Wrap(err, ErrInvalidDPoPProof)
 		}
@@ -750,19 +732,10 @@ func (s *Server) ValidateAccessTokenRequest(ctx context.Context, r *http.Request
 	return token, nil
 }
 
-// requestTarget returns the normalized htu target of r. | requestTarget 返回 r 的规范化 htu 目标。
-func requestTarget(r *http.Request) string {
-	if r == nil || r.URL == nil {
-		return ""
-	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if forwarded := r.Header.Get("X-Forwarded-Proto"); forwarded != "" {
-		scheme = strings.TrimSpace(strings.Split(forwarded, ",")[0])
-	}
-	return scheme + "://" + r.Host + r.URL.EscapedPath()
+// IssueDPoPNonce returns a fresh nonce from the configured issuer, or an empty string when nonce
+// mode is disabled. | IssueDPoPNonce 从配置的签发器返回新 nonce；未启用 nonce 模式时返回空字符串。
+func (s *Server) IssueDPoPNonce(ctx context.Context) string {
+	return s.issueDPoPNonce(ctx)
 }
 
 // issueDPoPNonce returns a fresh nonce from the configured issuer, or an empty string when nonce

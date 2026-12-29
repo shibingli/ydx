@@ -3,9 +3,6 @@ package wsfed
 import (
 	"context"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -13,7 +10,6 @@ import (
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/auth/protocol/saml"
-	"github.com/shibingli/ydx/router"
 )
 
 // signedSTS returns an STS that signs assertions with a fake signer. | signedSTS 返回使用伪签名器签名
@@ -25,10 +21,10 @@ func signedSTS(t *testing.T, issuerRealm string) *SecurityTokenService {
 	})
 }
 
-// responseRequest builds a POST reply for a collection. | responseRequest 为集合构建 POST 回复。
-func responseRequest(t *testing.T, collection *RequestSecurityTokenResponseCollection, wctx string) *http.Request {
+// responseValues builds decoded reply values for a collection. | responseValues 为集合构建已解码回复值。
+func responseValues(t *testing.T, collection *RequestSecurityTokenResponseCollection, wctx string) url.Values {
 	t.Helper()
-	return postWResult(t, testReply, marshalCollection(t, collection), wctx)
+	return wresultValues(marshalCollection(t, collection), wctx)
 }
 
 // TestRPParseSignInResponse validates a signed response end to end. | TestRPParseSignInResponse 端到端
@@ -39,7 +35,7 @@ func TestRPParseSignInResponse(t *testing.T) {
 	rp := newTestRP(t, func(config *RelyingPartyConfig) {
 		config.SignatureVerifier = testVerifier()
 	})
-	result, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx-1"))
+	result, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx-1"))
 	if err != nil {
 		t.Fatalf("ParseSignInResponse: %v", err)
 	}
@@ -74,7 +70,7 @@ func TestRPRejectsUnsigned(t *testing.T) {
 	rp := newTestRP(t, func(config *RelyingPartyConfig) {
 		config.SignatureVerifier = testVerifier()
 	})
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("err = %v, want ErrInvalidSignature", err)
 	}
@@ -93,7 +89,7 @@ func TestRPRejectsBadSignature(t *testing.T) {
 			return errors.New("verification failed")
 		})
 	})
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("err = %v, want ErrInvalidSignature", err)
 	}
@@ -105,7 +101,7 @@ func TestRPRejectsWrongAudience(t *testing.T) {
 	sts := newTestSTS(t, &stubAuthenticator{principal: testPrincipal()}, nil)
 	collection, _ := issueTestToken(t, sts, testPrincipal(), "https://other.example.com/", testReply, "ctx", testNow, testNow.Add(5*time.Minute))
 	rp := newTestRP(t, nil)
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if !errors.Is(err, ErrInvalidAudience) {
 		t.Fatalf("err = %v, want ErrInvalidAudience", err)
 	}
@@ -117,7 +113,7 @@ func TestRPRejectsWrongRecipient(t *testing.T) {
 	sts := newTestSTS(t, &stubAuthenticator{principal: testPrincipal()}, nil)
 	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, "https://rp.example.com/other", "ctx", testNow, testNow.Add(5*time.Minute))
 	rp := newTestRP(t, nil)
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if !errors.Is(err, ErrInvalidRecipient) {
 		t.Fatalf("err = %v, want ErrInvalidRecipient", err)
 	}
@@ -173,7 +169,7 @@ func TestRPRejectsExpired(t *testing.T) {
 	expiredAt := testNow.Add(-5 * time.Minute)
 	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, "ctx", expiredAt.Add(-5*time.Minute), expiredAt)
 	rp := newTestRP(t, nil)
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if !errors.Is(err, ErrResponseExpired) {
 		t.Fatalf("err = %v, want ErrResponseExpired", err)
 	}
@@ -186,7 +182,7 @@ func TestRPRejectsNotYetValid(t *testing.T) {
 	future := testNow.Add(10 * time.Minute)
 	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, "ctx", future, future.Add(5*time.Minute))
 	rp := newTestRP(t, nil)
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if !errors.Is(err, ErrResponseNotYetValid) {
 		t.Fatalf("err = %v, want ErrResponseNotYetValid", err)
 	}
@@ -198,10 +194,10 @@ func TestRPRejectsReplay(t *testing.T) {
 	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, "ctx", testNow, testNow.Add(5*time.Minute))
 	wresult := marshalCollection(t, collection)
 	rp := newTestRP(t, nil)
-	if _, err := rp.ParseSignInResponse(postWResult(t, testReply, wresult, "ctx")); err != nil {
+	if _, err := rp.ParseSignInResponse(context.Background(), wresultValues(wresult, "ctx")); err != nil {
 		t.Fatalf("first response: %v", err)
 	}
-	_, err := rp.ParseSignInResponse(postWResult(t, testReply, wresult, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), wresultValues(wresult, "ctx"))
 	if !errors.Is(err, ErrReplay) {
 		t.Fatalf("err = %v, want ErrReplay", err)
 	}
@@ -215,7 +211,7 @@ func TestRPRejectsUnsolicited(t *testing.T) {
 	rp := newTestRP(t, func(config *RelyingPartyConfig) {
 		config.AllowUnsolicited = false
 	})
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if !errors.Is(err, ErrUnsolicited) {
 		t.Fatalf("err = %v, want ErrUnsolicited", err)
 	}
@@ -251,7 +247,7 @@ func TestRPRequestCorrelation(t *testing.T) {
 	sts := newTestSTS(t, &stubAuthenticator{principal: testPrincipal()}, nil)
 	now := time.Now().UTC()
 	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, wctx, now, now.Add(5*time.Minute))
-	result, err := rp.ParseSignInResponse(responseRequest(t, collection, wctx))
+	result, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, wctx))
 	if err != nil {
 		t.Fatalf("ParseSignInResponse: %v", err)
 	}
@@ -270,7 +266,7 @@ func TestRPRejectsWctxMismatch(t *testing.T) {
 	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, "ctx-a", testNow, testNow.Add(5*time.Minute))
 	collection.Responses[0].Wctx = "ctx-a"
 	rp := newTestRP(t, nil)
-	_, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx-b"))
+	_, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx-b"))
 	if !errors.Is(err, ErrInvalidResponse) {
 		t.Fatalf("err = %v, want ErrInvalidResponse", err)
 	}
@@ -288,7 +284,7 @@ func TestRPSAML11Token(t *testing.T) {
 	}
 	collection := sts.tokenResponse(request, testReply, tokenID, tokenXML, testNow, testNow.Add(5*time.Minute))
 	rp := newTestRP(t, nil)
-	result, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	result, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if err != nil {
 		t.Fatalf("ParseSignInResponse: %v", err)
 	}
@@ -316,7 +312,7 @@ func TestRPJWTResponse(t *testing.T) {
 		Lifetime:               &Lifetime{Created: saml.FormatTime(testNow), Expires: saml.FormatTime(testNow.Add(time.Minute))},
 		Status:                 &ResponseStatus{Code: StatusSuccess},
 	}}}
-	result, err := rp.ParseSignInResponse(responseRequest(t, collection, "ctx"))
+	result, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx"))
 	if err != nil {
 		t.Fatalf("ParseSignInResponse: %v", err)
 	}
@@ -338,7 +334,7 @@ func TestRPJWTResponse(t *testing.T) {
 			return nil, nil, time.Time{}, errors.New("invalid JWT")
 		})
 	})
-	if _, err := rpReject.ParseSignInResponse(responseRequest(t, collection, "ctx")); !errors.Is(err, ErrInvalidResponse) {
+	if _, err := rpReject.ParseSignInResponse(context.Background(), responseValues(t, collection, "ctx")); !errors.Is(err, ErrInvalidResponse) {
 		t.Fatalf("err = %v, want ErrInvalidResponse", err)
 	}
 }
@@ -361,11 +357,11 @@ func TestRPJWTRequiresExpiry(t *testing.T) {
 			return &auth.Principal{Subject: "user-1"}, nil, time.Time{}, nil
 		})
 	})
-	if _, err := rp.ParseSignInResponse(responseRequest(t, collection(nil), "ctx")); !errors.Is(err, ErrInvalidResponse) {
+	if _, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection(nil), "ctx")); !errors.Is(err, ErrInvalidResponse) {
 		t.Fatalf("expiry-less JWT error = %v, want ErrInvalidResponse", err)
 	}
 	lifetime := &Lifetime{Created: saml.FormatTime(testNow), Expires: saml.FormatTime(testNow.Add(time.Minute))}
-	result, err := rp.ParseSignInResponse(responseRequest(t, collection(lifetime), "ctx"))
+	result, err := rp.ParseSignInResponse(context.Background(), responseValues(t, collection(lifetime), "ctx"))
 	if err != nil || !result.ExpiresAt.Equal(testNow.Add(time.Minute)) {
 		t.Fatalf("JWT lifetime fallback = %+v, err = %v", result, err)
 	}
@@ -376,7 +372,7 @@ func TestRPJWTRequiresExpiry(t *testing.T) {
 			return &auth.Principal{Subject: "user-1"}, nil, testNow.Add(-5 * time.Minute), nil
 		})
 	})
-	if _, err := expired.ParseSignInResponse(responseRequest(t, collection(nil), "ctx")); !errors.Is(err, ErrResponseExpired) {
+	if _, err := expired.ParseSignInResponse(context.Background(), responseValues(t, collection(nil), "ctx")); !errors.Is(err, ErrResponseExpired) {
 		t.Fatalf("expired JWT error = %v, want ErrResponseExpired", err)
 	}
 }
@@ -426,102 +422,14 @@ func TestRPSignOutURL(t *testing.T) {
 func TestRPParseSignOutResponse(t *testing.T) {
 	rp := newTestRP(t, nil)
 	success := NewSignOutCollection("ctx")
-	if err := rp.ParseSignOutResponse(postWResult(t, testReply, marshalCollection(t, success), "ctx")); err != nil {
+	if err := rp.ParseSignOutResponse(wresultValues(marshalCollection(t, success), "ctx")); err != nil {
 		t.Fatalf("success sign-out: %v", err)
 	}
-	if err := rp.ParseSignOutResponse(postWResult(t, testReply, "", "")); err != nil {
+	if err := rp.ParseSignOutResponse(wresultValues("", "")); err != nil {
 		t.Fatalf("empty sign-out: %v", err)
 	}
 	failure := `<Fault><faultcode>` + FaultCodeAccessDenied + `</faultcode><faultstring>denied</faultstring></Fault>`
-	if err := rp.ParseSignOutResponse(postWResult(t, testReply, failure, "ctx")); !errors.Is(err, ErrStatusFailure) {
+	if err := rp.ParseSignOutResponse(wresultValues(failure, "ctx")); !errors.Is(err, ErrStatusFailure) {
 		t.Fatalf("failure sign-out err = %v, want ErrStatusFailure", err)
-	}
-}
-
-// TestRPRouterMount mounts the reply endpoint on a YD router. | TestRPRouterMount 在 YD 路由上挂载
-// 回复端点。
-func TestRPRouterMount(t *testing.T) {
-	sts := newTestSTS(t, &stubAuthenticator{principal: testPrincipal()}, nil)
-	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, "ctx", testNow, testNow.Add(5*time.Minute))
-	wresult := marshalCollection(t, collection)
-	rp := newTestRP(t, nil)
-	r := router.New()
-	r.HandleRaw(http.MethodGet, "/rp/wsfed/reply", rp.ReplyHandler)
-	r.HandleRaw(http.MethodPost, "/rp/wsfed/reply", rp.ReplyHandler)
-	recorder := httptest.NewRecorder()
-	r.ServeHTTP(recorder, postWResult(t, "/rp/wsfed/reply", wresult, "ctx"))
-	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"subject":"user-1"`) {
-		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
-	}
-}
-
-// TestRPHTTPHandlerMount mounts the reply endpoint with net/http. | TestRPHTTPHandlerMount 使用
-// net/http 挂载回复端点。
-func TestRPHTTPHandlerMount(t *testing.T) {
-	sts := newTestSTS(t, &stubAuthenticator{principal: testPrincipal()}, nil)
-	collection, _ := issueTestToken(t, sts, testPrincipal(), testRealm, testReply, "ctx", testNow, testNow.Add(5*time.Minute))
-	wresult := marshalCollection(t, collection)
-	success := make(chan *SignInResult, 1)
-	rp := newTestRP(t, func(config *RelyingPartyConfig) {
-		config.SuccessHandler = func(w http.ResponseWriter, _ *http.Request, result *SignInResult) {
-			success <- result
-			w.WriteHeader(http.StatusNoContent)
-		}
-	})
-	server := httptest.NewServer(rp.HTTPHandler("/rp"))
-	defer server.Close()
-	response, err := http.PostForm(server.URL+"/rp/wsfed/reply", url.Values{ParamWresult: {wresult}, ParamWctx: {"ctx"}})
-	if err != nil {
-		t.Fatalf("POST reply: %v", err)
-	}
-	defer func() { _ = response.Body.Close() }()
-	if _, err := io.ReadAll(response.Body); err != nil {
-		t.Fatalf("read reply: %v", err)
-	}
-	if response.StatusCode != http.StatusNoContent {
-		t.Fatalf("status = %d", response.StatusCode)
-	}
-	select {
-	case result := <-success:
-		if result.Principal.Subject != "user-1" {
-			t.Fatalf("unexpected result: %+v", result)
-		}
-	default:
-		t.Fatalf("success handler was not called")
-	}
-}
-
-// TestRPReplyHandlerErrors renders errors. | TestRPReplyHandlerErrors 渲染错误。
-func TestRPReplyHandlerErrors(t *testing.T) {
-	rp := newTestRP(t, nil)
-	recorder := httptest.NewRecorder()
-	rp.ReplyHandler(recorder, postWResult(t, testReply, "<invalid", ""))
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d", recorder.Code)
-	}
-	method := httptest.NewRecorder()
-	rp.ReplyHandler(method, httptest.NewRequest(http.MethodDelete, testReply, nil))
-	if method.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("status = %d", method.Code)
-	}
-	custom := make(chan error, 1)
-	rpCustom := newTestRP(t, func(config *RelyingPartyConfig) {
-		config.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-			custom <- err
-			w.WriteHeader(http.StatusTeapot)
-		}
-	})
-	recorder = httptest.NewRecorder()
-	rpCustom.ReplyHandler(recorder, postWResult(t, testReply, "<invalid", ""))
-	if recorder.Code != http.StatusTeapot {
-		t.Fatalf("status = %d", recorder.Code)
-	}
-	select {
-	case err := <-custom:
-		if err == nil {
-			t.Fatalf("custom handler got nil error")
-		}
-	default:
-		t.Fatalf("custom error handler was not called")
 	}
 }

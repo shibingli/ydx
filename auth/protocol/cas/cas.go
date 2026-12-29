@@ -3,23 +3,27 @@
 // 服务端与客户端协议。
 //
 // The server side issues Ticket Granting Tickets (TGT), Service Tickets (ST), Proxy Granting
-// Tickets (PGT) and Proxy Tickets (PT), and serves the login, logout, validate, serviceValidate,
-// proxyValidate, proxy and samlValidate endpoints. Every handler is an http.HandlerFunc, so it
-// mounts on net/http directly or on ydx/router through the auth/router/protocol/cas adapter. |
-// 服务端签发票据授予票据（TGT）、服务票据（ST）、代理授予票据（PGT）与代理票据（PT），并提供
-// login、logout、validate、serviceValidate、proxyValidate、proxy 与 samlValidate 端点。每个处理器
-// 都是 http.HandlerFunc，因此可直接用于 net/http，或经 auth/router/protocol/cas 适配到 ydx/router：
+// Tickets (PGT) and Proxy Tickets (PT) and exposes transport-neutral protocol operations for the
+// login, logout, validate, serviceValidate, proxyValidate, proxy and samlValidate endpoints. HTTP
+// parsing, cookies, redirects and response writing live in the auth/router/protocol/cas adapter,
+// which owns both the net/http handlers and the YD router registration. | 服务端签发票据授予票据
+// （TGT）、服务票据（ST）、代理授予票据（PGT）与代理票据（PT），并为 login、logout、validate、
+// serviceValidate、proxyValidate、proxy 与 samlValidate 端点提供与传输无关的协议操作。HTTP 解析、
+// Cookie、重定向与响应写出位于 auth/router/protocol/cas 适配包，由它提供 net/http 处理器与 YD 路由
+// 注册：
 //
 //	srv, err := cas.NewServer(cas.ServerConfig{
 //		Issuer:          "https://cas.example.com",
 //		Authenticator:   cas.NewServiceAuthenticator(svc),
 //		ServiceRegistry: cas.NewStaticServiceRegistry("https://app.example.com/*"),
+//		HTTPDoer:        casrouter.NewHTTPDoer(),
 //	})
 //	if err != nil { ... }
 //	casrouter.Register(r, srv, "/cas")
 //
-// The same methods are valid net/http handlers, and HTTPHandler returns a complete multiplexer. |
-// 同样的方法也是合法的 net/http 处理器，HTTPHandler 返回完整的多路复用器。
+// Outbound callbacks (PGT callbacks and back-channel logout) use the HTTPDoer seam so this package
+// never imports net/http. | 出站回调（PGT 回调与后端登出）使用 HTTPDoer 接缝，因此本包不 import
+// net/http。
 //
 // # Login | 登录
 //
@@ -173,12 +177,13 @@ const (
 	DefaultTicketStoreGCInterval = time.Minute
 )
 
-// maxProtocolBody limits the response body read by Client and the SAML request body read by
-// Server. | maxProtocolBody 限制 Client 读取的响应体大小与 Server 读取的 SAML 请求体大小。
-const maxProtocolBody = 1 << 20
+// MaxProtocolBody limits the response body read by Client and the request body read by HTTP
+// adapters. | MaxProtocolBody 限制 Client 读取的响应体大小与 HTTP 适配器读取的请求体大小。
+const MaxProtocolBody = 1 << 20
 
-// casNamespace is the XML namespace used by every CAS response. | casNamespace 是每个 CAS 响应使用的 XML 命名空间。
-const casNamespace = "http://www.yale.edu/tp/cas"
+// Namespace is the XML namespace used by every CAS response. | Namespace 是每个 CAS 响应使用的 XML
+// 命名空间。
+const Namespace = "http://www.yale.edu/tp/cas"
 
 // normalizePrefix canonicalizes a mount prefix: empty stays empty, otherwise it starts with "/" and
 // has no trailing "/". | normalizePrefix 规范化挂载前缀：空值保持为空，否则以 "/" 开头且不含结尾 "/"。

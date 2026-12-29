@@ -141,6 +141,9 @@ func (p *PARRequest) Clone() *PARRequest {
 }
 
 // cloneValues returns a deep copy of v. | cloneValues 返回 v 的深拷贝。
+// CloneValues copies url.Values. | CloneValues 复制 url.Values。
+func CloneValues(v url.Values) url.Values { return cloneValues(v) }
+
 func cloneValues(v url.Values) url.Values {
 	if len(v) == 0 {
 		return nil

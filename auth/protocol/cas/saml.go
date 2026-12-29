@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -52,76 +51,53 @@ type SAMLValidation struct {
 
 // SAMLResponseBuilder builds a complete SOAP-wrapped SAML 1.1 response. It is the place to add an
 // XML signature; the default implementation returns an unsigned assertion. | SAMLResponseBuilder
-// 构建完整的、以 SOAP 包装的 SAML 1.1 响应。它是添加 XML 签名的位置；默认实现返回未签名断言。
+// 构建完整的、以 SOAP 包装的 SAML 1.1 响应。它是添加 XML 签名的地方；默认实现返回未签名断言。
 type SAMLResponseBuilder func(ctx context.Context, validation *SAMLValidation) ([]byte, error)
 
-// SAMLValidate serves GET and POST /samlValidate, the SAML 1.1 artifact profile. | SAMLValidate
-// 提供 GET 与 POST /samlValidate，即 SAML 1.1 制品配置。
-//
-// The request carries a base64 SAMLRequest whose AssertionArtifact is an ST or PT, plus the target
-// service in the TARGET query parameter. The ticket is consumed exactly like proxyValidate. | 请求
-// 携带 base64 的 SAMLRequest，其 AssertionArtifact 为 ST 或 PT，并通过 TARGET 查询参数给出目标
-// 服务。票据的消费方式与 proxyValidate 完全一致。
-func (s *Server) SAMLValidate(w http.ResponseWriter, r *http.Request) {
-	if !s.methodAllowed(w, r, http.MethodGet, http.MethodPost) {
-		return
+// SAMLValidate implements the SAML 1.1 artifact profile. samlRequest is the base64 SAMLRequest
+// whose AssertionArtifact is an ST or PT, and target is the TARGET service URL. On success it
+// returns the SOAP response body; otherwise it returns the SOAP fault message for the adapter to
+// render. | SAMLValidate 实现 SAML 1.1 制品配置。samlRequest 是其 AssertionArtifact 为 ST 或 PT 的
+// base64 SAMLRequest，target 是 TARGET 服务 URL。成功时返回 SOAP 响应正文；否则返回供适配器渲染的
+// SOAP 错误消息。
+func (s *Server) SAMLValidate(ctx context.Context, target, samlRequest string) ([]byte, string) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	target := strings.TrimSpace(r.URL.Query().Get("TARGET"))
-	var samlRequest string
-	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, maxProtocolBody)
-		if err := r.ParseForm(); err != nil {
-			writeSAMLFault(w, "Cannot parse the SAML request | 无法解析 SAML 请求")
-			return
-		}
-		samlRequest = strings.TrimSpace(r.Form.Get("SAMLRequest"))
-		if target == "" {
-			target = strings.TrimSpace(r.Form.Get("TARGET"))
-		}
-	} else {
-		samlRequest = strings.TrimSpace(r.URL.Query().Get("SAMLRequest"))
-	}
+	target = strings.TrimSpace(target)
+	samlRequest = strings.TrimSpace(samlRequest)
 	if samlRequest == "" {
-		writeSAMLFault(w, "The SAMLRequest parameter is required | 缺少 SAMLRequest 参数")
-		return
+		return nil, "The SAMLRequest parameter is required | 缺少 SAMLRequest 参数"
 	}
 	decoded, err := base64.StdEncoding.DecodeString(samlRequest)
 	if err != nil {
-		writeSAMLFault(w, "The SAMLRequest is not valid base64 | SAMLRequest 不是合法的 base64")
-		return
+		return nil, "The SAMLRequest is not valid base64 | SAMLRequest 不是合法的 base64"
 	}
 	artifact, err := extractAssertionArtifact(decoded)
 	if err != nil {
-		writeSAMLFault(w, "The SAMLRequest has no assertion artifact | SAMLRequest 缺少断言制品")
-		return
+		return nil, "The SAMLRequest has no assertion artifact | SAMLRequest 缺少断言制品"
 	}
 	if target == "" {
-		writeSAMLFault(w, "The TARGET parameter is required | 缺少 TARGET 参数")
-		return
+		return nil, "The TARGET parameter is required | 缺少 TARGET 参数"
 	}
-	if !s.allowsService(r.Context(), target) {
-		writeSAMLFault(w, "The target service is not registered | 目标服务未注册")
-		return
+	if !s.allowsService(ctx, target) {
+		return nil, "The target service is not registered | 目标服务未注册"
 	}
-	ticket, err := s.store.Get(r.Context(), artifact)
+	ticket, err := s.store.Get(ctx, artifact)
 	if err != nil || (ticket.Type != TicketST && ticket.Type != TicketPT) || !ticket.ActiveWithSkew(s.expiryNow(), 0) {
-		writeSAMLFault(w, "The assertion artifact is not valid | 断言制品无效")
-		return
+		return nil, "The assertion artifact is not valid | 断言制品无效"
 	}
 	if !s.servicesMatch(ticket.Service, target) {
-		writeSAMLFault(w, "The target service does not match the ticket | 目标服务与票据不匹配")
-		return
+		return nil, "The target service does not match the ticket | 目标服务与票据不匹配"
 	}
-	consumed, err := s.store.Consume(r.Context(), ticket.ID, ticket.Type, s.expiryNow())
+	consumed, err := s.store.Consume(ctx, ticket.ID, ticket.Type, s.expiryNow())
 	if err != nil {
-		writeSAMLFault(w, "The assertion artifact is not valid | 断言制品无效")
-		return
+		return nil, "The assertion artifact is not valid | 断言制品无效"
 	}
-	principal, err := s.principalFor(r.Context(), consumed)
+	principal, err := s.principalFor(ctx, consumed)
 	if err != nil {
 		s.logWarn("cas: principal refresh failed | cas：主体刷新失败", err)
-		writeSAMLFault(w, "The authentication principal is unavailable | 认证主体不可用")
-		return
+		return nil, "The authentication principal is unavailable | 认证主体不可用"
 	}
 	validation := &SAMLValidation{
 		Service:      target,
@@ -132,18 +108,15 @@ func (s *Server) SAMLValidate(w http.ResponseWriter, r *http.Request) {
 		Issuer:       s.config.Issuer,
 		IssueInstant: s.nowTime(),
 	}
-	var body []byte
 	if s.config.SAMLResponseBuilder != nil {
-		body, err = s.config.SAMLResponseBuilder(r.Context(), validation)
+		body, err := s.config.SAMLResponseBuilder(ctx, validation)
 		if err != nil {
 			s.logWarn("cas: SAML response builder failed | cas：SAML 响应构建失败", err)
-			writeSAMLFault(w, "The SAML response could not be built | SAML 响应无法构建")
-			return
+			return nil, "The SAML response could not be built | SAML 响应无法构建"
 		}
-	} else {
-		body = defaultSAMLResponse(validation)
+		return body, ""
 	}
-	writeSAMLResponse(w, body)
+	return defaultSAMLResponse(validation), ""
 }
 
 // extractAssertionArtifact returns the AssertionArtifact text of a decoded SAML request. Name space
@@ -269,25 +242,28 @@ func writeSAMLAttributeStatement(b *strings.Builder, validation *SAMLValidation)
 	b.WriteString("</saml1:AttributeStatement>")
 }
 
-// writeSAMLFault writes a SOAP fault for a SAML request that cannot be answered with an assertion. |
-// writeSAMLFault 为无法以断言回答的 SAML 请求写出 SOAP 错误。
-func writeSAMLFault(w http.ResponseWriter, message string) {
-	var b strings.Builder
-	b.WriteString("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
-	b.WriteString("<SOAP-ENV:Envelope xmlns:SOAP-ENV=\"")
-	b.WriteString(samlSOAPNamespace)
-	b.WriteString("\"><SOAP-ENV:Header/><SOAP-ENV:Body><SOAP-ENV:Fault>")
-	b.WriteString("<faultcode>SOAP-ENV:Client</faultcode><faultstring>")
-	writeEscaped(&b, message)
-	b.WriteString("</faultstring></SOAP-ENV:Fault></SOAP-ENV:Body></SOAP-ENV:Envelope>")
-	writeSAMLResponse(w, []byte(b.String()))
+// writeEscaped writes s as escaped XML text. | writeEscaped 把 s 作为转义后的 XML 文本写出。
+func writeEscaped(b *strings.Builder, s string) {
+	if s == "" {
+		return
+	}
+	_ = xml.EscapeText(b, []byte(s))
 }
 
-// writeSAMLResponse writes a complete SAML SOAP response. | writeSAMLResponse 写出完整的 SAML SOAP 响应。
-func writeSAMLResponse(w http.ResponseWriter, body []byte) {
-	w.Header().Set("Content-Type", casContentType)
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+// validXMLName reports whether name is a conservative XML name suitable for a CAS 2.0 attribute
+// element. | validXMLName 报告 name 是否为适合 CAS 2.0 属性元素的保守 XML 名称。
+func validXMLName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_':
+		case i > 0 && (c >= '0' && c <= '9' || c == '-' || c == '.' || c == ':'):
+		default:
+			return false
+		}
+	}
+	return true
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -197,7 +196,7 @@ func decodeLogoutRequestValue(value string) ([]byte, error) {
 	if trimmed == "" {
 		return nil, errs.Detail(ErrInvalidLogoutRequest, "logoutRequest is empty | logoutRequest 为空")
 	}
-	if len(trimmed) > maxProtocolBody {
+	if len(trimmed) > MaxProtocolBody {
 		return nil, errs.Detail(ErrInvalidLogoutRequest, "logoutRequest is too large | logoutRequest 过大")
 	}
 	if strings.HasPrefix(trimmed, "<") {
@@ -226,7 +225,7 @@ func decodeLogoutRequestValue(value string) ([]byte, error) {
 			if err != nil || len(document) == 0 {
 				continue
 			}
-			if len(document) > maxProtocolBody {
+			if len(document) > MaxProtocolBody {
 				return nil, errs.Detail(ErrInvalidLogoutRequest, "logoutRequest is too large | logoutRequest 过大")
 			}
 			return document, nil
@@ -267,34 +266,6 @@ func parseSAMLTime(value string) time.Time {
 		return time.Time{}
 	}
 	return parsed.UTC()
-}
-
-// logoutRequestValue returns the logout request carried by r. A logoutRequest form field or query
-// parameter is recognized on both GET and POST. The boolean reports presence, so an empty value can be
-// rejected as malformed instead of being mistaken for an ordinary logout. | logoutRequestValue 返回 r
-// 携带的登出请求。GET 与 POST 都会识别 logoutRequest 表单字段或查询参数。布尔值报告是否存在，使空值
-// 能被当作格式错误拒绝，而不会被误认为普通登出。
-func logoutRequestValue(r *http.Request) (string, bool) {
-	if r == nil {
-		return "", false
-	}
-	if r.Method == http.MethodPost {
-		if values, ok := r.PostForm[logoutRequestParameter]; ok {
-			if len(values) == 0 {
-				return "", true
-			}
-			return values[0], true
-		}
-	}
-	if r.URL != nil {
-		if values, ok := r.URL.Query()[logoutRequestParameter]; ok {
-			if len(values) == 0 {
-				return "", true
-			}
-			return values[0], true
-		}
-	}
-	return "", false
 }
 
 // LogoutDeliveryResult records one back-channel logout delivery. | LogoutDeliveryResult 记录一次后端
@@ -394,62 +365,35 @@ func (s *Server) deliverLogoutRequest(ctx context.Context, session *ServiceSessi
 	}
 	deliveryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(deliveryCtx, http.MethodPost, session.Service, strings.NewReader(form.Encode()))
-	if err != nil {
-		result.Err = errs.WrapDetail(err, ErrLogoutDelivery, "cannot build logout request for %[1]q | 无法为 %[1]q 构建登出请求", session.Service)
-		return result
+	request := &HTTPRequest{
+		Method: "POST",
+		URL:    session.Service,
+		Header: map[string]string{
+			"Accept":       "text/plain, text/xml, application/xml",
+			"Content-Type": "application/x-www-form-urlencoded",
+		},
+		Body: []byte(form.Encode()),
 	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	request.Header.Set("Accept", "text/plain, text/xml, application/xml")
-	response, err := s.httpClient.Do(request)
+	response, err := s.httpDoer.Do(deliveryCtx, request)
 	if err != nil {
 		result.Err = errs.WrapDetail(err, ErrLogoutDelivery, "logout request to %[1]q failed | 向 %[1]q 发送登出请求失败", session.Service)
 		return result
 	}
-	defer func() {
-		_ = response.Body.Close()
-	}()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxLogoutResponseBody))
+	if response == nil {
+		result.Err = errs.Detail(ErrLogoutDelivery, "logout request to %[1]q returned no response | 向 %[1]q 发送登出请求未返回响应", session.Service)
+		return result
+	}
+	if response.Body != nil {
+		defer func() {
+			_ = response.Body.Close()
+		}()
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxLogoutResponseBody))
+	}
 	result.StatusCode = response.StatusCode
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		result.Err = errs.Detail(ErrLogoutDelivery, "%[1]q answered with status %[2]d | %[1]q 返回状态 %[2]d", session.Service, response.StatusCode)
 	}
 	return result
-}
-
-// handleLogoutRequest processes a SAML logout request carried by the logoutRequest parameter. A
-// syntactically valid and accepted request answers 200, even when its session was already revoked,
-// so retries and replays are harmless. Malformed, oversized, unsigned-when-required and
-// badly-signed requests are rejected before any state changes. | handleLogoutRequest 处理
-// logoutRequest 参数携带的 SAML 登出请求。语法合法且被接受的请求返回 200，即使其会话已被撤销，因此
-// 重试与重放无害。格式错误、超大、在要求签名时未签名以及签名错误的请求会在任何状态变更之前被拒绝。
-func (s *Server) handleLogoutRequest(w http.ResponseWriter, r *http.Request, value string) {
-	if len(value) > maxProtocolBody {
-		s.fail(w, r, http.StatusRequestEntityTooLarge, errs.Detail(ErrInvalidLogoutRequest, "logoutRequest is too large | logoutRequest 过大"))
-		return
-	}
-	// Decode once and parse the XML bytes directly so signature verification and parsing observe the
-	// same document; re-decoding could otherwise disagree with the exact signed octets. | 只解码一次并
-	// 直接解析 XML 字节，使签名校验与解析看到同一文档；重复解码可能与实际签名字节不一致。
-	document, err := decodeLogoutRequestValue(value)
-	if err != nil {
-		s.fail(w, r, http.StatusBadRequest, err)
-		return
-	}
-	request, err := ParseLogoutRequest(string(document))
-	if err != nil {
-		s.fail(w, r, http.StatusBadRequest, err)
-		return
-	}
-	if err := s.verifyLogoutRequestSignature(r.Context(), document, request); err != nil {
-		s.fail(w, r, http.StatusBadRequest, err)
-		return
-	}
-	sessions := s.revokeForLogoutRequest(r.Context(), request)
-	_ = s.DeliverLogoutRequests(r.Context(), sessions, request.SessionIndex)
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
 }
 
 // revokeForLogoutRequest performs the local revocation of a parsed logout request and returns the

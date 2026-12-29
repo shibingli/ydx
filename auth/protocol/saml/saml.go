@@ -15,8 +15,12 @@
 // 签名，重定向 SLO 消息必须携带可校验的查询签名。AllowUnsignedArtifactResolve 与
 // AllowUnsignedLogout 显式选择未签名兼容模式。
 //
-// The handlers are net/http handlers; mount them through auth/router/protocol/saml or directly. | 处理器
-// 是 net/http 处理器，可经 auth/router/protocol/saml 或直接挂载。
+// The package is transport-neutral: it parses and validates protocol messages, builds and signs
+// responses, and reports transport actions through ProcessAuthnRequest, ProcessResponse,
+// ProcessLogout and ProcessArtifactResolve. HTTP parsing, redirects, cookies and response writing
+// live in auth/router/protocol/saml. | 本包与传输无关：解析并校验协议消息、构建并签名响应，并通过
+// ProcessAuthnRequest、ProcessResponse、ProcessLogout 与 ProcessArtifactResolve 报告传输动作。
+// HTTP 解析、重定向、Cookie 与响应写出位于 auth/router/protocol/saml。
 package saml
 
 import (

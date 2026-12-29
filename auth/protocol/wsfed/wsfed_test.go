@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync"
@@ -50,7 +48,7 @@ type stubAuthenticator struct {
 
 // Authenticate records the request and returns the configured result. | Authenticate 记录请求并返回
 // 配置结果。
-func (a *stubAuthenticator) Authenticate(_ context.Context, _ http.ResponseWriter, _ *http.Request, request *SignInRequest) (*auth.Principal, error) {
+func (a *stubAuthenticator) Authenticate(_ context.Context, request *SignInRequest) (*auth.Principal, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.request = request
@@ -173,16 +171,13 @@ func marshalCollection(t *testing.T, collection *RequestSecurityTokenResponseCol
 	return string(data)
 }
 
-// postWResult builds a POST reply request. | postWResult 构建 POST 回复请求。
-func postWResult(t *testing.T, target, wresult, wctx string) *http.Request {
-	t.Helper()
-	form := url.Values{ParamWresult: {wresult}}
+// wresultValues builds decoded protocol values for a reply. | wresultValues 为回复构建已解码协议值。
+func wresultValues(wresult, wctx string) url.Values {
+	values := url.Values{ParamWresult: {wresult}}
 	if wctx != "" {
-		form.Set(ParamWctx, wctx)
+		values.Set(ParamWctx, wctx)
 	}
-	request := httptest.NewRequest(http.MethodPost, target, strings.NewReader(form.Encode()))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return request
+	return values
 }
 
 // TestParseSignInRequestGET parses a complete GET sign-in request. | TestParseSignInRequestGET 解析
@@ -191,36 +186,19 @@ func TestParseSignInRequestGET(t *testing.T) {
 	target := "/signin?wa=wsignin1.0&wtrealm=" + url.QueryEscape(testRealm) +
 		"&wreply=" + url.QueryEscape(testReply) + "&wctx=ctx-1&wct=2026-11-07T12:00:00Z" +
 		"&whr=contoso&wfresh=0&wauth=urn:oasis:names:tc:SAML:2.0:ac:classes:Password&wp=policy"
-	request := httptest.NewRequest(http.MethodGet, target, nil)
-	parsed, err := ParseSignInRequest(request)
+	targetURL, err := url.Parse(target)
 	if err != nil {
-		t.Fatalf("ParseSignInRequest: %v", err)
+		t.Fatalf("parse target: %v", err)
+	}
+	parsed, err := ParseSignInValues(targetURL.Query())
+	if err != nil {
+		t.Fatalf("ParseSignInValues: %v", err)
 	}
 	if parsed.WA != ActionSignIn || parsed.Wtrealm != testRealm || parsed.Wreply != testReply || parsed.Wctx != "ctx-1" {
 		t.Fatalf("unexpected request: %+v", parsed)
 	}
 	if parsed.Wct == "" || parsed.Whr != "contoso" || parsed.Wfresh != "0" || parsed.Wauth == "" || parsed.WP != "policy" {
 		t.Fatalf("optional parameters missing: %+v", parsed)
-	}
-}
-
-// TestParseSignInRequestPOST parses a form body and prefers it over query values. |
-// TestParseSignInRequestPOST 解析表单正文并让其优先于查询值。
-func TestParseSignInRequestPOST(t *testing.T) {
-	form := url.Values{
-		ParamWA:      {ActionSignIn},
-		ParamWtrealm: {testRealm},
-		ParamWreply:  {testReply},
-		ParamWctx:    {"from-body"},
-	}
-	request := httptest.NewRequest(http.MethodPost, "/signin?wctx=from-query", strings.NewReader(form.Encode()))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	parsed, err := ParseSignInRequest(request)
-	if err != nil {
-		t.Fatalf("ParseSignInRequest: %v", err)
-	}
-	if parsed.Wctx != "from-body" {
-		t.Fatalf("wctx = %q, want from-body", parsed.Wctx)
 	}
 }
 
@@ -236,8 +214,11 @@ func TestParseSignInRequestRejectsInvalid(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			_, err := ParseSignInRequest(httptest.NewRequest(http.MethodGet, testCase.target, nil))
-			if !errors.Is(err, ErrInvalidRequest) {
+			targetURL, err := url.Parse(testCase.target)
+			if err != nil {
+				t.Fatalf("parse target: %v", err)
+			}
+			if _, err := ParseSignInValues(targetURL.Query()); !errors.Is(err, ErrInvalidRequest) {
 				t.Fatalf("err = %v, want ErrInvalidRequest", err)
 			}
 		})
@@ -270,9 +251,13 @@ func TestSignInRequestURL(t *testing.T) {
 // TestSignOutRequestParsing 覆盖登出与清理解析及 URL。
 func TestSignOutRequestParsing(t *testing.T) {
 	target := "/signout?wa=wsignoutcleanup1.0&wtrealm=" + url.QueryEscape(testRealm) + "&wreply=" + url.QueryEscape(testReply) + "&wctx=c"
-	parsed, err := ParseSignOutRequest(httptest.NewRequest(http.MethodGet, target, nil))
+	targetURL, err := url.Parse(target)
 	if err != nil {
-		t.Fatalf("ParseSignOutRequest: %v", err)
+		t.Fatalf("parse target: %v", err)
+	}
+	parsed, err := ParseSignOutValues(targetURL.Query())
+	if err != nil {
+		t.Fatalf("ParseSignOutValues: %v", err)
 	}
 	if parsed.WA != ActionSignOutCleanup || parsed.Wctx != "c" {
 		t.Fatalf("unexpected request: %+v", parsed)
@@ -284,20 +269,8 @@ func TestSignOutRequestParsing(t *testing.T) {
 	if !strings.Contains(location, "wa=wsignout1.0") {
 		t.Fatalf("unexpected location: %s", location)
 	}
-	request := httptest.NewRequest(http.MethodGet, "/signout?wa=wsignin1.0", nil)
-	if _, err := ParseSignOutRequest(request); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := ParseSignOutValues(url.Values{ParamWA: {"wsignin1.0"}}); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("wrong action accepted: %v", err)
-	}
-}
-
-// TestRequestBodyLimit rejects oversized bodies. | TestRequestBodyLimit 拒绝过大的正文。
-func TestRequestBodyLimit(t *testing.T) {
-	body := strings.Repeat("a", MaxRequestBytes+16)
-	request := httptest.NewRequest(http.MethodPost, "/signin", strings.NewReader(body))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	_, err := ParseSignInRequest(request)
-	if !errors.Is(err, ErrRequestTooLarge) {
-		t.Fatalf("err = %v, want ErrRequestTooLarge", err)
 	}
 }
 

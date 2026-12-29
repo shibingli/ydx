@@ -2,7 +2,6 @@ package oauth2
 
 import (
 	"errors"
-	"net/http"
 	"net/url"
 
 	"github.com/shibingli/ydx/auth"
@@ -10,7 +9,7 @@ import (
 )
 
 // grantClientCredentials issues a token for the client itself. | grantClientCredentials 为客户端自身签发令牌。
-func (s *Server) grantClientCredentials(r *http.Request, client *Client, form url.Values) (*TokenResponse, error) {
+func (s *Server) grantClientCredentials(request grantRequest, client *Client, form url.Values) (*TokenResponse, error) {
 	if client.Public || registeredAuthMethod(client) == ClientAuthNone {
 		// RFC 6749 section 4.4 restricts this grant to confidential clients. | RFC 6749 第 4.4 节
 		// 将该授权限定为机密客户端。
@@ -30,7 +29,7 @@ func (s *Server) grantClientCredentials(r *http.Request, client *Client, form ur
 	if err != nil {
 		return nil, err
 	}
-	jkt, err := s.dpopForTokenRequest(r.Context(), r, "", "")
+	jkt, err := s.dpopForTokenRequest(request.context(), request.dpop, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -40,15 +39,15 @@ func (s *Server) grantClientCredentials(r *http.Request, client *Client, form ur
 		Scopes:         scopes,
 		Audience:       audience,
 		DPoPJKT:        jkt,
-		CertThumbprint: certThumbprint(r),
+		CertThumbprint: request.certThumbprint(),
 		GrantID:        auth.NewID("grant"),
 		IssuedAt:       s.Now(),
 	}
-	return s.issueTokens(r.Context(), grant, false)
+	return s.issueTokens(request.context(), grant, false)
 }
 
 // grantPassword performs the deprecated resource-owner-password grant. | grantPassword 执行已弃用的资源所有者口令授权。
-func (s *Server) grantPassword(r *http.Request, client *Client, form url.Values) (*TokenResponse, error) {
+func (s *Server) grantPassword(request grantRequest, client *Client, form url.Values) (*TokenResponse, error) {
 	if !s.config.AllowPasswordGrant || s.config.PasswordAuthenticator == nil {
 		return nil, errs.Detail(ErrUnsupportedGrantType, "password grant is disabled | 口令授权已禁用")
 	}
@@ -60,7 +59,7 @@ func (s *Server) grantPassword(r *http.Request, client *Client, form url.Values)
 	if username == "" || password == "" {
 		return nil, errs.Detail(ErrInvalidRequest, "username and password are required | 用户名与口令必填")
 	}
-	principal, err := s.config.PasswordAuthenticator.AuthenticatePassword(r.Context(), username, password)
+	principal, err := s.config.PasswordAuthenticator.AuthenticatePassword(request.context(), username, password)
 	if err != nil {
 		// Invalid resource-owner credentials are invalid_grant per RFC 6749 section 5.2, not
 		// invalid_client or server_error. Genuine backend failures keep their own sentinel. |
@@ -86,7 +85,7 @@ func (s *Server) grantPassword(r *http.Request, client *Client, form url.Values)
 	if err != nil {
 		return nil, err
 	}
-	jkt, err := s.dpopForTokenRequest(r.Context(), r, "", "")
+	jkt, err := s.dpopForTokenRequest(request.context(), request.dpop, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -102,9 +101,9 @@ func (s *Server) grantPassword(r *http.Request, client *Client, form url.Values)
 		AMR:            append([]string(nil), principal.AMR...),
 		SessionID:      principal.SessionID,
 		DPoPJKT:        jkt,
-		CertThumbprint: certThumbprint(r),
+		CertThumbprint: request.certThumbprint(),
 		GrantID:        auth.NewID("grant"),
 		IssuedAt:       s.Now(),
 	}
-	return s.issueTokens(r.Context(), grant, s.shouldIssueRefresh(grant))
+	return s.issueTokens(request.context(), grant, s.shouldIssueRefresh(grant))
 }

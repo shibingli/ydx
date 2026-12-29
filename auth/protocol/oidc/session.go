@@ -3,7 +3,6 @@ package oidc
 import (
 	"crypto/sha256"
 	"crypto/subtle"
-	"net/http"
 	"strings"
 
 	"github.com/shibingli/ydx/auth"
@@ -29,53 +28,23 @@ func sessionStateHash(clientID, sessionID, salt string) string {
 	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// CheckSession serves the OP iframe and its polling endpoint. | CheckSession 提供 OP iframe 及其轮询端点。
-//
-// A request carrying session_state returns "unchanged" or "changed" as text/plain. A request
-// without it returns the iframe HTML that listens for the RP's postMessage. | 带 session_state 的请求
-// 以 text/plain 返回 "unchanged" 或 "changed"；不带时返回监听 RP postMessage 的 iframe HTML。
-func (p *Provider) CheckSession(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
-	}
-	state := r.URL.Query().Get("session_state")
-	if state == "" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(checkSessionHTML))
-		return
-	}
-	clientID := r.URL.Query().Get("client_id")
-	result := "changed"
-	if p.config.Sessions != nil && clientID != "" {
-		if session, err := validateSessionRequest(p.config.Sessions, r); err == nil {
-			hash, salt, ok := strings.Cut(state, ".")
-			if ok && salt != "" {
-				want := sessionStateHash(clientID, session.ID, salt)
-				if subtle.ConstantTimeCompare([]byte(hash), []byte(want)) == 1 {
-					result = "unchanged"
-				}
-			}
-		}
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(result))
+// SessionStateHash computes the session_state hash for clientID, sessionID and salt. |
+// SessionStateHash 计算 clientID、sessionID 与 salt 的 session_state 哈希。
+func SessionStateHash(clientID, sessionID, salt string) string {
+	return sessionStateHash(clientID, sessionID, salt)
 }
 
-// checkSessionHTML is the minimal OP iframe. | checkSessionHTML 是最小 OP iframe。
-const checkSessionHTML = `<!doctype html><html><head><meta charset="utf-8"><title>OP session</title></head><body><script>
-window.addEventListener("message", function (event) {
-  var parts = String(event.data || "").split(" ");
-  if (parts.length < 2) { return; }
-  var url = location.pathname + "?client_id=" + encodeURIComponent(parts[0]) +
-    "&session_state=" + encodeURIComponent(parts[1]);
-  fetch(url, { credentials: "include", cache: "no-store" }).then(function (r) { return r.text(); })
-    .then(function (text) { event.source.postMessage(text, event.origin); })
-    .catch(function () { event.source.postMessage("changed", event.origin); });
-});
-</script></body></html>`
+// SessionStateMatches reports whether state is a valid session_state value for clientID and
+// sessionID. | SessionStateMatches 报告 state 是否为 clientID 与 sessionID 的合法 session_state
+// 取值。
+func SessionStateMatches(clientID, sessionID, state string) bool {
+	if clientID == "" || sessionID == "" || state == "" {
+		return false
+	}
+	hash, salt, ok := strings.Cut(state, ".")
+	if !ok || salt == "" {
+		return false
+	}
+	want := sessionStateHash(clientID, sessionID, salt)
+	return subtle.ConstantTimeCompare([]byte(hash), []byte(want)) == 1
+}

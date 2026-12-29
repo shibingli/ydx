@@ -1,345 +1,209 @@
 package cas
 
 import (
-	"html"
-	"net/http"
+	"context"
+	"net/url"
 	"strings"
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/errs"
 )
 
-// csrfField is the login form field holding the CSRF token. | csrfField 是保存 CSRF 令牌的登录表单字段。
-const csrfField = "csrf_token"
-
-// Login serves GET /login and POST /login. | Login 提供 GET /login 与 POST /login。
-//
-// GET renders the login form, or redirects with a fresh service ticket when a valid TGC is present.
-// POST verifies the submitted credentials, rotates the TGT, sets the TGC cookie and redirects to
-// the service with a ticket parameter. gateway=true returns to the service without a ticket when no
-// valid TGT exists; renew=true forces re-authentication. | GET 渲染登录表单，或在存在有效 TGC 时携带
-// 新的服务票据重定向。POST 校验提交的凭据、轮换 TGT、设置 TGC Cookie，并携带 ticket 参数重定向到服务。
-// gateway=true 在没有有效 TGT 时返回服务而不带票据；renew=true 强制重新认证。
-func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
-	if !s.methodAllowed(w, r, http.MethodGet, http.MethodPost) {
-		return
-	}
-	if r.Method == http.MethodPost {
-		s.loginSubmit(w, r)
-		return
-	}
-	s.loginPage(w, r)
+// LoginParams holds the protocol parameters of a login request. | LoginParams 保存登录请求的协议参数。
+type LoginParams struct {
+	// Service is the target service URL. | Service 是目标服务 URL。
+	Service string
+	// Username is the submitted login name. | Username 是提交的登录名。
+	Username string
+	// Password is the submitted plaintext password. | Password 是提交的明文口令。
+	Password string
+	// Renew reports a forced re-authentication. | Renew 表示强制重新认证。
+	Renew bool
+	// Gateway reports a gateway request. | Gateway 表示 gateway 请求。
+	Gateway bool
+	// Warn reports the CAS 1.0 warn parameter. | Warn 表示 CAS 1.0 的 warn 参数。
+	Warn bool
+	// RememberMe reports a persistent login request. | RememberMe 表示持久登录请求。
+	RememberMe bool
 }
 
-// loginParams holds the protocol parameters of a login request. | loginParams 保存登录请求的协议参数。
-type loginParams struct {
-	service  string
-	username string
-	password string
-	renew    bool
-	gateway  bool
-	warn     bool
-	remember bool
-}
-
-// paramsFromRequest reads the login parameters from the query and, for a POST, the form body. |
-// paramsFromRequest 从查询参数与（POST 时的）表单正文读取登录参数。
-func paramsFromRequest(r *http.Request, form bool) loginParams {
-	values := r.URL.Query()
-	if form {
-		values = r.Form
-	}
-	return loginParams{
-		service:  strings.TrimSpace(values.Get("service")),
-		renew:    parseBoolParam(values.Get("renew")),
-		gateway:  parseBoolParam(values.Get("gateway")),
-		warn:     parseBoolParam(values.Get("warn")),
-		remember: parseBoolParam(values.Get("rememberMe")),
-		username: strings.TrimSpace(values.Get("username")),
-		password: values.Get("password"),
+// ParseLoginParams reads the login parameters from already-decoded protocol values. | ParseLoginParams
+// 从已解码的协议值读取登录参数。
+func ParseLoginParams(values url.Values) LoginParams {
+	return LoginParams{
+		Service:    strings.TrimSpace(values.Get("service")),
+		Renew:      parseBoolParam(values.Get("renew")),
+		Gateway:    parseBoolParam(values.Get("gateway")),
+		Warn:       parseBoolParam(values.Get("warn")),
+		RememberMe: parseBoolParam(values.Get("rememberMe")),
+		Username:   strings.TrimSpace(values.Get("username")),
+		Password:   values.Get("password"),
 	}
 }
 
-// loginPage handles GET /login. | loginPage 处理 GET /login。
-func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
-	params := paramsFromRequest(r, false)
-	if params.service != "" && !s.allowsService(r.Context(), params.service) {
-		s.fail(w, r, http.StatusBadRequest, errs.Detail(ErrServiceNotRegistered, "service is not registered | 服务未注册"))
-		return
+// LoginInput carries the transport-neutral inputs of a login request. | LoginInput 携带登录请求的
+// 传输无关输入。
+type LoginInput struct {
+	// Client is the transport metadata of the originating request. | Client 是原始请求的传输元数据。
+	Client *auth.ClientInfo
+	// TGTID is the TGC cookie value presented by the browser. | TGTID 是浏览器提交的 TGC Cookie 值。
+	TGTID string
+	// RequestPath is the login endpoint path used for service-less redirects. | RequestPath 是用于无服务
+	// 重定向的登录端点路径。
+	RequestPath string
+	// Params are the decoded protocol parameters. | Params 是已解码的协议参数。
+	Params LoginParams
+}
+
+// LoginOutcome is the transport-neutral result of a login request. Exactly one of Page and
+// RedirectURL is meaningful. | LoginOutcome 是登录请求的传输无关结果。Page 与 RedirectURL 之一有意义。
+type LoginOutcome struct {
+	// Page is the page the adapter must render. | Page 是适配器必须渲染的页面。
+	Page *LoginPageData
+	// Cookie is the TGC cookie to set, if any. | Cookie 是要设置的 TGC Cookie（如有）。
+	Cookie *Cookie
+	// RedirectURL is the redirect target, empty when Page is set. | RedirectURL 是重定向目标；Page 设置时为空。
+	RedirectURL string
+}
+
+// Login handles GET /login. It renders the login form, or redirects with a fresh service ticket
+// when a valid TGT is present. gateway=true returns to the service without a ticket when no valid
+// TGT exists; renew=true forces re-authentication. | Login 处理 GET /login。它渲染登录表单，或在存在
+// 有效 TGT 时携带新的服务票据重定向。gateway=true 在没有有效 TGT 时返回服务而不带票据；renew=true
+// 强制重新认证。
+func (s *Server) Login(ctx context.Context, input LoginInput) (*LoginOutcome, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	tgt, hasTGT := s.ticketFromRequest(r)
-	if hasTGT && !params.renew {
-		if params.service == "" {
-			s.renderLoginPage(w, r, &LoginPageData{
-				Status:    http.StatusOK,
+	params := input.Params
+	if params.Service != "" && !s.allowsService(ctx, params.Service) {
+		return nil, errs.Detail(ErrServiceNotRegistered, "service is not registered | 服务未注册")
+	}
+	tgt, hasTGT := s.TicketFromTGT(ctx, input.TGTID)
+	if hasTGT && !params.Renew {
+		if params.Service == "" {
+			return &LoginOutcome{Page: &LoginPageData{
+				Status:    200,
 				LoggedIn:  true,
 				Principal: tgt.Principal.Clone(),
 				Issuer:    s.config.Issuer,
-				Service:   params.service,
-			})
-			return
+				Service:   params.Service,
+			}}, nil
 		}
 		// The ticket comes from the existing SSO session, never from a credential presentation,
 		// so it must not inherit the TGT's renewal marker. | 该票据来自既有单点登录会话而非凭据提交，
 		// 因此不得继承 TGT 的重新认证标记。
-		st, err := s.issueTicket(r.Context(), TicketST, tgt.Principal, tgt.UserID, params.service, tgt, s.config.ServiceTicketTimeout, false, tgt.RememberMe)
+		st, err := s.issueTicket(ctx, TicketST, tgt.Principal, tgt.UserID, params.Service, tgt, s.config.ServiceTicketTimeout, false, tgt.RememberMe)
 		if err != nil {
-			s.fail(w, r, http.StatusInternalServerError, errs.Wrap(err, ErrTicketGeneration))
-			return
+			return nil, errs.Wrap(err, ErrTicketGeneration)
 		}
-		s.redirectToService(w, r, params.service, st.ID)
-		return
+		target, err := withTicket(params.Service, st.ID)
+		if err != nil {
+			return nil, err
+		}
+		return &LoginOutcome{RedirectURL: target}, nil
 	}
 	// A gateway request never prompts: without a reusable SSO session (including a forced renewal)
 	// the service is told that no ticket was issued. | 网关请求从不提示：没有可复用的单点登录会话
 	// （包括被强制重新认证）时告知服务未签发票据。
-	if params.gateway && params.service != "" && (!hasTGT || params.renew) {
-		http.Redirect(w, r, params.service, http.StatusFound)
-		return
+	if params.Gateway && params.Service != "" && (!hasTGT || params.Renew) {
+		return &LoginOutcome{RedirectURL: params.Service}, nil
 	}
-	s.renderLoginPage(w, r, &LoginPageData{
-		Status:     http.StatusOK,
-		Action:     s.loginAction(r),
-		Service:    params.service,
-		Renew:      params.renew,
-		Gateway:    params.gateway,
-		Warn:       params.warn,
-		RememberMe: params.remember,
-		CSRF:       s.csrfToken(r),
-		Issuer:     s.config.Issuer,
-	})
+	return &LoginOutcome{Page: s.loginPageData(params, input.RequestPath, nil, "", 200)}, nil
 }
 
-// loginSubmit handles POST /login. | loginSubmit 处理 POST /login。
-func (s *Server) loginSubmit(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxProtocolBody)
-	if err := r.ParseForm(); err != nil {
-		s.fail(w, r, http.StatusBadRequest, errs.WrapDetail(err, ErrInvalidRequest, "cannot parse login form | 无法解析登录表单"))
-		return
+// LoginSubmit handles POST /login. It verifies the submitted credentials, rotates the TGT, and
+// returns the TGC cookie plus a redirect to the service with a ticket parameter. Recoverable
+// authentication failures return a login page with status 401. | LoginSubmit 处理 POST /login。它
+// 校验提交的凭据、轮换 TGT，并返回 TGC Cookie 及携带 ticket 参数的服务重定向。可恢复的认证失败返回
+// 状态 401 的登录页面。
+func (s *Server) LoginSubmit(ctx context.Context, input LoginInput) (*LoginOutcome, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	params := paramsFromRequest(r, true)
-	if params.service != "" && !s.allowsService(r.Context(), params.service) {
-		s.fail(w, r, http.StatusBadRequest, errs.Detail(ErrServiceNotRegistered, "service is not registered | 服务未注册"))
-		return
+	params := input.Params
+	if params.Service != "" && !s.allowsService(ctx, params.Service) {
+		return nil, errs.Detail(ErrServiceNotRegistered, "service is not registered | 服务未注册")
 	}
-	if s.config.CSRFProtector != nil && !s.config.CSRFProtector.Verify(r) {
-		s.renderLoginError(w, r, params, http.StatusForbidden, "The form expired, please try again | 表单已过期，请重试")
-		return
-	}
-	if params.username == "" || params.password == "" {
-		s.renderLoginError(w, r, params, http.StatusUnauthorized, loginErrorMessage(ErrInvalidCredentials))
-		return
+	if params.Username == "" || params.Password == "" {
+		return &LoginOutcome{Page: s.loginPageData(params, input.RequestPath, nil, LoginErrorMessage(ErrInvalidCredentials), 401)}, nil
 	}
 	// A forced re-authentication must not silently reuse the previous SSO session. | 强制重新认证不得
 	// 静默复用之前的单点登录会话。
-	previous, hadPrevious := s.ticketFromRequest(r)
-	principal, err := s.config.Authenticator.Authenticate(r.Context(), &LoginRequest{
-		Username:       params.username,
-		Password:       params.password,
-		Service:        params.service,
-		Renew:          params.renew,
-		Gateway:        params.gateway,
-		RememberMe:     params.remember,
-		Warn:           params.warn,
-		Request:        r,
-		ResponseWriter: w,
+	previous, hadPrevious := s.TicketFromTGT(ctx, input.TGTID)
+	principal, err := s.config.Authenticator.Authenticate(ctx, &LoginRequest{
+		Client:     input.Client,
+		Username:   params.Username,
+		Password:   params.Password,
+		Service:    params.Service,
+		Renew:      params.Renew,
+		Gateway:    params.Gateway,
+		RememberMe: params.RememberMe,
+		Warn:       params.Warn,
 	})
 	if err != nil {
-		if isAuthFailure(err) {
-			s.renderLoginError(w, r, params, http.StatusUnauthorized, loginErrorMessage(err))
-			return
+		if IsAuthFailure(err) {
+			return &LoginOutcome{Page: s.loginPageData(params, input.RequestPath, nil, LoginErrorMessage(err), 401)}, nil
 		}
 		s.logWarn("cas: login failed | cas：登录失败", err)
-		s.fail(w, r, http.StatusInternalServerError, errs.Wrap(err, ErrInvalidCredentials))
-		return
+		return nil, errs.Wrap(err, ErrInvalidCredentials)
 	}
 	userID := principalUserID(principal)
 	if principal == nil || userID == "" {
-		s.fail(w, r, http.StatusInternalServerError, errs.Detail(ErrPrincipalMissing, "authenticator returned no principal | 认证器未返回主体"))
-		return
+		return nil, errs.Detail(ErrPrincipalMissing, "authenticator returned no principal | 认证器未返回主体")
 	}
 	// Rotate the ticket family after a successful login so a planted TGC cannot survive
 	// authentication. Service sessions of the old family are notified through back-channel logout. |
 	// 登录成功后轮换票据族，使预先植入的 TGC 无法在认证后继续存在。旧票据族的服务会话通过后端登出
 	// 得到通知。
 	if hadPrevious {
-		previousSessions := s.destroyTGT(r.Context(), previous.ID)
-		_ = s.DeliverLogoutRequests(r.Context(), previousSessions, "")
+		previousSessions := s.destroyTGT(ctx, previous.ID)
+		_ = s.DeliverLogoutRequests(ctx, previousSessions, "")
 	}
-	tgt, err := s.issueTicket(r.Context(), TicketTGT, principal, userID, "", nil, s.config.TGTTimeout, params.renew, params.remember)
+	tgt, err := s.issueTicket(ctx, TicketTGT, principal, userID, "", nil, s.config.TGTTimeout, params.Renew, params.RememberMe)
 	if err != nil {
-		s.fail(w, r, http.StatusInternalServerError, errs.Wrap(err, ErrTicketGeneration))
-		return
+		return nil, errs.Wrap(err, ErrTicketGeneration)
 	}
-	http.SetCookie(w, s.tgcCookie(tgt, params.remember))
-	if params.service == "" {
-		http.Redirect(w, r, r.URL.Path, http.StatusFound)
-		return
+	outcome := &LoginOutcome{Cookie: s.TGCCookie(tgt, params.RememberMe)}
+	if params.Service == "" {
+		outcome.RedirectURL = input.RequestPath
+		return outcome, nil
 	}
 	// The ST reflects the login request: only an explicit renew makes it satisfy renew validation. |
 	// ST 反映登录请求：只有显式 renew 才使其满足 renew 校验。
-	st, err := s.issueTicket(r.Context(), TicketST, principal, userID, params.service, tgt, s.config.ServiceTicketTimeout, params.renew, tgt.RememberMe)
+	st, err := s.issueTicket(ctx, TicketST, principal, userID, params.Service, tgt, s.config.ServiceTicketTimeout, params.Renew, tgt.RememberMe)
 	if err != nil {
-		s.destroyTGT(r.Context(), tgt.ID)
-		s.fail(w, r, http.StatusInternalServerError, errs.Wrap(err, ErrTicketGeneration))
-		return
+		s.destroyTGT(ctx, tgt.ID)
+		return nil, errs.Wrap(err, ErrTicketGeneration)
 	}
-	s.redirectToService(w, r, params.service, st.ID)
+	target, err := withTicket(params.Service, st.ID)
+	if err != nil {
+		return nil, err
+	}
+	outcome.RedirectURL = target
+	return outcome, nil
 }
 
-// renderLoginError renders the login form with an error message. | renderLoginError 渲染带错误提示的登录表单。
-func (s *Server) renderLoginError(w http.ResponseWriter, r *http.Request, params loginParams, status int, message string) {
-	s.renderLoginPage(w, r, &LoginPageData{
-		Status:     status,
-		Action:     s.loginAction(r),
-		Service:    params.service,
-		Renew:      params.renew,
-		Gateway:    params.gateway,
-		Warn:       params.warn,
-		RememberMe: params.remember,
-		Username:   params.username,
-		Error:      message,
-		CSRF:       s.csrfToken(r),
-		Issuer:     s.config.Issuer,
-	})
-}
-
-// loginAction returns the login form target. | loginAction 返回登录表单目标。
-func (s *Server) loginAction(r *http.Request) string {
-	if s.config.LoginURL != "" {
-		return s.config.LoginURL
-	}
-	return r.URL.Path
-}
-
-// csrfToken returns the current CSRF token, or an empty string when protection is disabled. |
-// csrfToken 返回当前 CSRF 令牌；保护关闭时返回空串。
-func (s *Server) csrfToken(r *http.Request) string {
-	if s.config.CSRFProtector == nil {
-		return ""
-	}
-	return s.config.CSRFProtector.Token(r)
-}
-
-// renderLoginPage renders data through the configured renderer or the built-in page. | renderLoginPage
-// 通过配置的渲染器或内置页面渲染 data。
-func (s *Server) renderLoginPage(w http.ResponseWriter, r *http.Request, data *LoginPageData) {
-	if data.Status == 0 {
-		data.Status = http.StatusOK
-	}
-	if s.config.LoginPageRenderer != nil {
-		s.config.LoginPageRenderer(w, data)
-		return
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(data.Status)
-	if data.LoggedIn {
-		s.writeLoggedInPage(w, data)
-		return
-	}
-	s.writeLoginForm(w, data)
-}
-
-// writeLoginForm writes the built-in bilingual login page. | writeLoginForm 写出内置中英双语登录页面。
-func (s *Server) writeLoginForm(w http.ResponseWriter, data *LoginPageData) {
-	var b strings.Builder
-	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
-	b.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
-	b.WriteString("<title>Sign in | 登录</title><style>")
-	b.WriteString("body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f4f6f8;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}")
-	b.WriteString("main{background:#fff;padding:2rem;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.12);width:min(22rem,90vw)}")
-	b.WriteString("h1{font-size:1.25rem;margin:0 0 1rem}label{display:block;font-size:.875rem;margin:.75rem 0 .25rem}")
-	b.WriteString("input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:.5rem;border:1px solid #c4c9cf;border-radius:4px}")
-	b.WriteString("button{width:100%;margin-top:1.25rem;padding:.6rem;border:0;border-radius:4px;background:#1f6feb;color:#fff;font-size:1rem;cursor:pointer}")
-	b.WriteString(".error{background:#fdecea;color:#8a1c1c;padding:.6rem;border-radius:4px;font-size:.875rem;margin-bottom:.5rem}")
-	b.WriteString(".meta{color:#5b6470;font-size:.75rem;margin-top:1rem}</style></head><body><main>")
-	b.WriteString("<h1>Sign in | 登录</h1>")
-	if data.Issuer != "" {
-		b.WriteString("<p class=\"meta\">")
-		b.WriteString(html.EscapeString(data.Issuer))
-		b.WriteString("</p>")
-	}
-	if data.Error != "" {
-		b.WriteString("<p class=\"error\">")
-		b.WriteString(html.EscapeString(data.Error))
-		b.WriteString("</p>")
-	}
-	action := data.Action
+// loginPageData builds the login view model. Adapters add CSRF tokens and rendering metadata. |
+// loginPageData 构建登录视图模型。适配器补充 CSRF 令牌与渲染元数据。
+func (s *Server) loginPageData(params LoginParams, requestPath string, principal *auth.Principal, message string, status int) *LoginPageData {
+	action := s.config.LoginURL
 	if action == "" {
-		action = "/login"
+		action = requestPath
 	}
-	b.WriteString("<form method=\"post\" action=\"")
-	b.WriteString(html.EscapeString(action))
-	b.WriteString("\">")
-	writeHiddenInput(&b, "service", data.Service)
-	if data.Renew {
-		writeHiddenInput(&b, "renew", "true")
+	return &LoginPageData{
+		Status:     status,
+		Action:     action,
+		Service:    params.Service,
+		Renew:      params.Renew,
+		Gateway:    params.Gateway,
+		Warn:       params.Warn,
+		RememberMe: params.RememberMe,
+		Username:   params.Username,
+		Error:      message,
+		Issuer:     s.config.Issuer,
+		Principal:  principal,
 	}
-	if data.Gateway {
-		writeHiddenInput(&b, "gateway", "true")
-	}
-	if data.Warn {
-		writeHiddenInput(&b, "warn", "true")
-	}
-	if data.CSRF != "" {
-		writeHiddenInput(&b, csrfField, data.CSRF)
-	}
-	b.WriteString("<label for=\"username\">Username | 用户名</label>")
-	b.WriteString("<input id=\"username\" name=\"username\" type=\"text\" autocomplete=\"username\" autofocus required value=\"")
-	b.WriteString(html.EscapeString(data.Username))
-	b.WriteString("\">")
-	b.WriteString("<label for=\"password\">Password | 口令</label>")
-	b.WriteString("<input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required>")
-	b.WriteString("<label><input name=\"rememberMe\" type=\"checkbox\" value=\"true\"")
-	if data.RememberMe {
-		b.WriteString(" checked")
-	}
-	b.WriteString("> Remember me | 保持登录</label>")
-	b.WriteString("<button type=\"submit\">Sign in | 登录</button>")
-	b.WriteString("</form></main></body></html>")
-	_, _ = w.Write([]byte(b.String()))
-}
-
-// writeLoggedInPage writes the built-in already-signed-in page. | writeLoggedInPage 写出内置已登录页面。
-func (s *Server) writeLoggedInPage(w http.ResponseWriter, data *LoginPageData) {
-	name := ""
-	if data.Principal != nil {
-		name = data.Principal.DisplayName
-		if name == "" {
-			name = userIdentifier(data.Principal)
-		}
-	}
-	var b strings.Builder
-	b.WriteString("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
-	b.WriteString("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
-	b.WriteString("<title>Signed in | 已登录</title><style>")
-	b.WriteString("body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f4f6f8;margin:0;display:flex;min-height:100vh;align-items:center;justify-content:center}")
-	b.WriteString("main{background:#fff;padding:2rem;border-radius:8px;box-shadow:0 2px 12px rgba(0,0,0,.12);width:min(22rem,90vw);text-align:center}")
-	b.WriteString("a{display:inline-block;margin-top:1rem;color:#1f6feb}</style></head><body><main>")
-	b.WriteString("<h1>Signed in | 已登录</h1>")
-	if name != "" {
-		b.WriteString("<p>")
-		b.WriteString(html.EscapeString(name))
-		b.WriteString("</p>")
-	}
-	b.WriteString("<a href=\"logout\">Sign out | 退出登录</a>")
-	b.WriteString("</main></body></html>")
-	_, _ = w.Write([]byte(b.String()))
-}
-
-// writeHiddenInput writes an escaped hidden form input. | writeHiddenInput 写出转义后的隐藏表单字段。
-func writeHiddenInput(b *strings.Builder, name, value string) {
-	if value == "" {
-		return
-	}
-	b.WriteString("<input type=\"hidden\" name=\"")
-	b.WriteString(html.EscapeString(name))
-	b.WriteString("\" value=\"")
-	b.WriteString(html.EscapeString(value))
-	b.WriteString("\">")
 }
 
 // principalUserID returns the ticket owner identifier of p. | principalUserID 返回 p 的票据属主标识。

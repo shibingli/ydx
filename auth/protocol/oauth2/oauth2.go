@@ -1,5 +1,6 @@
-// Package oauth2 implements OAuth 2.1 authorization-server and client behavior.
-// | Package oauth2 实现 OAuth 2.1 授权服务器与客户端行为。
+// Package oauth2 implements transport-neutral OAuth 2.1 authorization-server behavior. The HTTP
+// client lives in auth/router/protocol/oauth2. | Package oauth2 实现与传输无关的 OAuth 2.1 授权
+// 服务器行为。HTTP 客户端位于 auth/router/protocol/oauth2。
 //
 // The package covers RFC 6749 authorization code, client credentials and refresh grants; RFC 7636
 // PKCE; RFC 6750 bearer tokens; RFC 7009 revocation; RFC 7662 introspection; RFC 8414 metadata;
@@ -15,19 +16,14 @@
 //
 // # HTTP entries | HTTP 入口
 //
-// Server handlers are http.HandlerFunc values; mount them through auth/router/protocol/oauth2 or net/http:
-//
-//	r.HandleRaw(http.MethodGet, "/oauth/authorize", server.Authorize)
-//	r.HandleRaw(http.MethodPost, "/oauth/token", server.Token)
-//
-// The same methods are valid net/http handlers and Server.HTTPHandler() returns a complete mux. |
-// Server 处理器具有 router.HandlerFuncRaw 签名，因此可直接挂载到 ydx/router；同样的方法也是合法的
-// net/http 处理器，Server.HTTPHandler() 返回完整 mux。
+// The protocol core is transport-neutral. HTTP handlers, cookies, redirects and response writing
+// live in the auth/router/protocol/oauth2 adapter; applications call Server endpoint methods with
+// parsed values and translate the returned protocol results to their transport. | 协议核心与传输
+// 无关。HTTP 处理器、Cookie、重定向与响应写出位于 auth/router/protocol/oauth2 适配包；应用使用
+// 已解析取值调用 Server 端点方法，并把返回的协议结果转换为自身传输。
 package oauth2
 
 import (
-	"context"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -251,15 +247,16 @@ func (e *Error) Unwrap() error {
 	return e.Sentinel
 }
 
-// statusForCode maps an OAuth error code to its HTTP status. | statusForCode 把 OAuth 错误码映射为 HTTP 状态。
+// statusForCode maps an OAuth error code to the response status defined by RFC 6749. | statusForCode
+// 把 OAuth 错误码映射为 RFC 6749 定义的响应状态。
 func statusForCode(code string) int {
 	switch code {
 	case ErrorInvalidClient:
-		return http.StatusUnauthorized
+		return 401
 	case ErrorServerError, ErrorTemporarilyUnavailable:
-		return http.StatusInternalServerError
+		return 500
 	default:
-		return http.StatusBadRequest
+		return 400
 	}
 }
 
@@ -503,6 +500,10 @@ func (c *Client) AllowsPostLogoutRedirect(uri string) bool {
 }
 
 // isLoopbackHost reports whether host is a loopback literal. | isLoopbackHost 报告 host 是否为回环字面量。
+// IsLoopbackHost reports whether host names the local loopback interface. | IsLoopbackHost 报告 host
+// 是否指向本地回环接口。
+func IsLoopbackHost(host string) bool { return isLoopbackHost(host) }
+
 func isLoopbackHost(host string) bool {
 	switch strings.ToLower(host) {
 	case "localhost", "127.0.0.1", "::1", "[::1]":
@@ -872,36 +873,6 @@ type ServerMetadata struct {
 	AccessTokenSigningAlgValuesSupported []string `json:"access_token_signing_alg_values_supported,omitempty"`
 }
 
-// Authenticator resolves the resource owner at the authorization endpoint. | Authenticator 在授权端点解析资源所有者。
-//
-// Returning ErrLoginRequired makes the server redirect to ServerConfig.LoginURL, or call
-// ServerConfig.LoginHandler when set. | 返回 ErrLoginRequired 会让服务器跳转到 ServerConfig.LoginURL，
-// 或在设置了 ServerConfig.LoginHandler 时调用它。
-type Authenticator interface {
-	// Authenticate returns the current principal, ErrLoginRequired or another error. | Authenticate 返回当前主体、ErrLoginRequired 或其他错误。
-	Authenticate(ctx context.Context, w http.ResponseWriter, r *http.Request, req *AuthorizationRequest) (*auth.Principal, error)
-}
-
-// AuthenticatorFunc adapts a function to Authenticator. | AuthenticatorFunc 把函数适配为 Authenticator。
-type AuthenticatorFunc func(ctx context.Context, w http.ResponseWriter, r *http.Request, req *AuthorizationRequest) (*auth.Principal, error)
-
-// Authenticate calls f. | Authenticate 调用 f。
-func (f AuthenticatorFunc) Authenticate(ctx context.Context, w http.ResponseWriter, r *http.Request, req *AuthorizationRequest) (*auth.Principal, error) {
-	return f(ctx, w, r, req)
-}
-
-// ConsentHandler decides whether a principal authorizes a client's scopes. | ConsentHandler 决定主体是否授权客户端的作用域。
-//
-// The returned scopes are the granted subset; an empty slice denies the request. | 返回的作用域是授予的子集；空切片表示拒绝。
-type ConsentHandler interface {
-	// Consent returns the granted scopes, or ErrAccessDenied. | Consent 返回授予的作用域，或 ErrAccessDenied。
-	Consent(ctx context.Context, w http.ResponseWriter, r *http.Request, req *AuthorizationRequest, principal *auth.Principal) ([]string, error)
-}
-
-// ConsentFunc adapts a function to ConsentHandler. | ConsentFunc 把函数适配为 ConsentHandler。
-type ConsentFunc func(ctx context.Context, w http.ResponseWriter, r *http.Request, req *AuthorizationRequest, principal *auth.Principal) ([]string, error)
-
-// Consent calls f. | Consent 调用 f。
-func (f ConsentFunc) Consent(ctx context.Context, w http.ResponseWriter, r *http.Request, req *AuthorizationRequest, principal *auth.Principal) ([]string, error) {
-	return f(ctx, w, r, req, principal)
-}
+// The authorization endpoint's login and consent hooks are HTTP concerns and live in
+// auth/router/protocol/oauth2. | 授权端点的登录与同意钩子属于 HTTP 关注点，位于
+// auth/router/protocol/oauth2。

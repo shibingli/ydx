@@ -367,7 +367,7 @@ func TestArtifactMetadata(t *testing.T) {
 // 信封构建、解析与异常处理。
 func TestSOAPHelpers(t *testing.T) {
 	payload := []byte(`<samlp:ArtifactResolve xmlns:samlp="` + NamespaceProtocol + `" ID="r1"><samlp:Artifact>AA==</samlp:Artifact></samlp:ArtifactResolve>`)
-	body := buildSOAPEnvelope(payload)
+	body := BuildSOAPEnvelope(payload)
 	if !bytes.Contains(body, payload) || !bytes.Contains(body, []byte(NamespaceSOAP)) {
 		t.Fatalf("envelope = %s", body)
 	}
@@ -397,7 +397,7 @@ func TestSOAPHelpers(t *testing.T) {
 	}
 
 	recorder := httptest.NewRecorder()
-	writeSOAPFault(recorder, http.StatusBadGateway, "soap:Server", "boom & bust")
+	writeTestSOAPFault(recorder, SOAPVersion11, http.StatusBadGateway, "soap:Server", "boom & bust")
 	if recorder.Code != http.StatusBadGateway || recorder.Header().Get("Content-Type") != SOAPContentType {
 		t.Fatalf("fault response = %d %q", recorder.Code, recorder.Header().Get("Content-Type"))
 	}
@@ -415,44 +415,26 @@ func TestSOAPHelpers(t *testing.T) {
 	}
 
 	recorder = httptest.NewRecorder()
-	writeSOAPPayload(recorder, payload)
+	writeTestSOAPPayload(recorder, SOAPVersion11, payload)
 	if recorder.Code != http.StatusOK || !bytes.Contains(recorder.Body.Bytes(), []byte("ArtifactResolve")) {
 		t.Fatalf("payload response = %d", recorder.Code)
 	}
 
 	for name, test := range map[string]struct {
-		header string
-		value  string
-		want   bool
+		header      string
+		contentType string
+		want        bool
 	}{
-		"missing": {want: true},
-		"exact":   {header: SOAPActionArtifactResolve, want: true},
-		"quoted":  {header: `"` + SOAPActionArtifactResolve + `"`, want: true},
-		"wrong":   {header: SOAPActionArtifactResponse, want: false},
+		"missing":         {want: true},
+		"exact":           {header: SOAPActionArtifactResolve, want: true},
+		"quoted":          {header: `"` + SOAPActionArtifactResolve + `"`, want: true},
+		"wrong":           {header: SOAPActionArtifactResponse},
+		"content type":    {contentType: SOAPContentType12 + `; action="` + SOAPActionArtifactResolve + `"`, want: true},
+		"wrong with type": {contentType: SOAPContentType12 + `; action="` + SOAPActionArtifactResponse + `"`},
 	} {
-		request := httptest.NewRequest(http.MethodPost, "/", nil)
-		if test.header != "" {
-			request.Header.Set("SOAPAction", test.header)
-		}
-		err := checkSOAPAction(request, SOAPActionArtifactResolve)
+		err := CheckSOAPAction(test.header, test.contentType, SOAPActionArtifactResolve)
 		if (err == nil) != test.want {
 			t.Fatalf("%s SOAPAction error = %v", name, err)
 		}
-	}
-	if err := checkSOAPAction(nil, SOAPActionArtifactResolve); err == nil {
-		t.Fatal("nil request accepted")
-	}
-
-	if _, err := readSOAPBody(nil); err == nil {
-		t.Fatal("nil request body accepted")
-	}
-	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
-	if body, err := readSOAPBody(request); err != nil || string(body) != "body" {
-		t.Fatalf("read body = %q err=%v", body, err)
-	}
-	oversized := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
-	oversized.ContentLength = MaxSOAPMessageBytes + 1
-	if _, err := readSOAPBody(oversized); !errors.Is(err, ErrLimit) {
-		t.Fatalf("oversized body error = %v", err)
 	}
 }

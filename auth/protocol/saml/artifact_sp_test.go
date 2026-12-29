@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 )
@@ -18,7 +17,7 @@ import (
 func TestSPArtifactEndToEnd(t *testing.T) {
 	var idp *IdentityProvider
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		idp.HandleArtifactResolution(w, r)
+		serveArtifactResolutionTest(idp, w, r)
 	}))
 	defer server.Close()
 	idp, _, _, cert := newArtifactTestIdP(t, func(config *IdentityProviderConfig) {
@@ -35,6 +34,7 @@ func TestSPArtifactEndToEnd(t *testing.T) {
 		RequireSignedResponse:         true,
 		RequireSignedArtifactResponse: true,
 		ProtocolBinding:               BindingHTTPArtifact,
+		ArtifactTransport:             testSOAPTransport{},
 		Now:                           func() time.Time { return samlTestNow },
 	})
 	if err != nil {
@@ -52,17 +52,17 @@ func TestSPArtifactEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode authn: %v", err)
 	}
-	ssoRequest := httptest.NewRequest(http.MethodPost, "/sso", strings.NewReader(url.Values{
-		"SAMLRequest": {EncodePost(requestXML)},
-		"RelayState":  {"relay-artifact"},
-	}.Encode()))
-	ssoRequest.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	ssoRecorder := httptest.NewRecorder()
-	idp.HandleSSO(ssoRecorder, ssoRequest)
-	if ssoRecorder.Code != http.StatusFound {
-		t.Fatalf("SSO status = %d body=%s", ssoRecorder.Code, ssoRecorder.Body.String())
+	ssoResult, err := idp.ProcessAuthnRequest(context.Background(), &SSORequest{
+		Encoded:    EncodePost(requestXML),
+		RelayState: "relay-artifact",
+	})
+	if err != nil {
+		t.Fatalf("SSO: %v", err)
 	}
-	location, err := url.Parse(ssoRecorder.Header().Get("Location"))
+	if ssoResult.Action != SSOActionArtifact {
+		t.Fatalf("SSO action = %q", ssoResult.Action)
+	}
+	location, err := url.Parse(mustArtifactRedirect(t, ssoResult))
 	if err != nil {
 		t.Fatalf("redirect: %v", err)
 	}
@@ -70,9 +70,10 @@ func TestSPArtifactEndToEnd(t *testing.T) {
 	if artifactValue == "" {
 		t.Fatalf("redirect has no artifact: %s", location.String())
 	}
-	acsURL := "/acs?" + url.Values{ArtifactParameter: {artifactValue}, "RelayState": {location.Query().Get("RelayState")}}.Encode()
-	acsRequest := httptest.NewRequest(http.MethodGet, acsURL, nil)
-	result, err := sp.ParseResponse(acsRequest)
+	result, err := sp.ProcessResponse(context.Background(), &ACSRequest{
+		Artifact:   artifactValue,
+		RelayState: location.Query().Get("RelayState"),
+	})
 	if err != nil {
 		t.Fatalf("SP artifact resolution: %v", err)
 	}
@@ -83,8 +84,8 @@ func TestSPArtifactEndToEnd(t *testing.T) {
 		t.Fatalf("RelayState = %q", result.RelayState)
 	}
 
-	replayRequest := httptest.NewRequest(http.MethodGet, acsURL, nil)
-	if _, err := sp.ParseResponse(replayRequest); !errors.Is(err, ErrStatusFailure) {
+	replayRequest := &ACSRequest{Artifact: artifactValue, RelayState: location.Query().Get("RelayState")}
+	if _, err := sp.ProcessResponse(context.Background(), replayRequest); !errors.Is(err, ErrStatusFailure) {
 		t.Fatalf("replay error = %v", err)
 	}
 }
@@ -108,6 +109,7 @@ func TestSPArtifactFailures(t *testing.T) {
 			Store:             NewMemoryStore(),
 			SignatureVerifier: &XMLDSigVerifier{Certificates: []*x509.Certificate{cert}},
 			ProtocolBinding:   BindingHTTPArtifact,
+			ArtifactTransport: testSOAPTransport{},
 			Now:               func() time.Time { return samlTestNow },
 			AllowIDPInitiated: true,
 		}
@@ -122,8 +124,7 @@ func TestSPArtifactFailures(t *testing.T) {
 	}
 	resolve := func(t *testing.T, sp *ServiceProvider, value string) error {
 		t.Helper()
-		request := httptest.NewRequest(http.MethodGet, "/acs?"+url.Values{ArtifactParameter: {value}}.Encode(), nil)
-		_, err := sp.ParseResponse(request)
+		_, err := sp.ProcessResponse(context.Background(), &ACSRequest{Artifact: value})
 		return err
 	}
 
@@ -163,7 +164,7 @@ func TestSPArtifactFailures(t *testing.T) {
 
 	t.Run("SOAP fault", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writeSOAPFault(w, http.StatusInternalServerError, "soap:Server", "resolution failed")
+			writeTestSOAPFault(w, SOAPVersion11, http.StatusInternalServerError, "soap:Server", "resolution failed")
 		}))
 		defer server.Close()
 		sp := newSP(t, server.URL, func(config *ServiceProviderConfig) { config.ArtifactSourceID = artifact.SourceID[:] })
@@ -174,7 +175,7 @@ func TestSPArtifactFailures(t *testing.T) {
 
 	t.Run("non-success artifact status", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeSOAPPayload(w, fakeArtifactResponseBody(r, artifactIDPEntity, StatusRequester, "", true))
+			writeTestSOAPPayload(w, SOAPVersion11, fakeArtifactResponseBody(r, artifactIDPEntity, StatusRequester, "", true))
 		}))
 		defer server.Close()
 		sp := newSP(t, server.URL, func(config *ServiceProviderConfig) { config.ArtifactSourceID = artifact.SourceID[:] })
@@ -186,7 +187,7 @@ func TestSPArtifactFailures(t *testing.T) {
 
 	t.Run("wrong issuer", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeSOAPPayload(w, fakeArtifactResponseBody(r, "https://evil.example/metadata", StatusSuccess, "", true))
+			writeTestSOAPPayload(w, SOAPVersion11, fakeArtifactResponseBody(r, "https://evil.example/metadata", StatusSuccess, "", true))
 		}))
 		defer server.Close()
 		sp := newSP(t, server.URL, func(config *ServiceProviderConfig) { config.ArtifactSourceID = artifact.SourceID[:] })
@@ -197,7 +198,7 @@ func TestSPArtifactFailures(t *testing.T) {
 
 	t.Run("wrong InResponseTo", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writeSOAPPayload(w, fakeArtifactResponseBody(nil, artifactIDPEntity, StatusSuccess, "wrong-id", true))
+			writeTestSOAPPayload(w, SOAPVersion11, fakeArtifactResponseBody(nil, artifactIDPEntity, StatusSuccess, "wrong-id", true))
 		}))
 		defer server.Close()
 		sp := newSP(t, server.URL, func(config *ServiceProviderConfig) { config.ArtifactSourceID = artifact.SourceID[:] })
@@ -208,7 +209,7 @@ func TestSPArtifactFailures(t *testing.T) {
 
 	t.Run("required signature missing", func(t *testing.T) {
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			writeSOAPPayload(w, fakeArtifactResponseBody(r, artifactIDPEntity, StatusSuccess, "", true))
+			writeTestSOAPPayload(w, SOAPVersion11, fakeArtifactResponseBody(r, artifactIDPEntity, StatusSuccess, "", true))
 		}))
 		defer server.Close()
 		sp := newSP(t, server.URL, func(config *ServiceProviderConfig) {
@@ -273,8 +274,7 @@ func TestSPArtifactFailures(t *testing.T) {
 		sp := newSP(t, server.URL, func(config *ServiceProviderConfig) { config.ArtifactSourceID = artifact.SourceID[:] })
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		request := httptest.NewRequest(http.MethodGet, "/acs?"+url.Values{ArtifactParameter: {artifact.String()}}.Encode(), nil).WithContext(ctx)
-		if _, err := sp.ParseResponse(request); err == nil || !errors.Is(err, context.Canceled) {
+		if _, err := sp.ProcessResponse(ctx, &ACSRequest{Artifact: artifact.String()}); err == nil || !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v", err)
 		}
 	})

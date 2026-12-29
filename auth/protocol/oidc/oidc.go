@@ -1,8 +1,9 @@
 // Package oidc implements OpenID Connect Core 1.0, Discovery, Dynamic Client Registration,
-// RP-Initiated Logout, Front-Channel and Back-Channel Logout, Session Management, and a relying
-// party that validates ID tokens and calls UserInfo. | Package oidc 实现 OpenID Connect Core 1.0、
-// Discovery、动态客户端注册、RP 发起登出、前端与后端登出、会话管理，以及校验 ID 令牌并调用
-// UserInfo 的依赖方。
+// RP-Initiated Logout, Front-Channel and Back-Channel Logout and Session Management. The transport-
+// neutral provider validates ID tokens and produces UserInfo responses; HTTP handlers and the
+// relying-party HTTP client live in auth/router/protocol/oidc. | Package oidc 实现 OpenID Connect
+// Core 1.0、Discovery、动态客户端注册、RP 发起登出、前端与后端登出以及会话管理。与传输无关的提供方
+// 校验 ID 令牌并生成 UserInfo 响应；HTTP 处理器与依赖方 HTTP 客户端位于 auth/router/protocol/oidc。
 //
 // The provider builds on auth/protocol/oauth2: it installs itself as the OAuth server's token and
 // authorization enricher, so an application only mounts both servers once. | 提供方建立在

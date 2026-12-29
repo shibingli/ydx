@@ -297,11 +297,11 @@ func TestServiceConfigAndHelpers(t *testing.T) {
 
 	sentinels := []error{ErrNotFound, ErrKeyExists, ErrAliasExists, ErrAliasNotFound, ErrVersionNotFound, ErrVersionExists, ErrConflict, ErrInvalidState, ErrKeyNotUsable, ErrUsageNotAllowed, ErrInvalidKeyType, ErrInvalidKeySize, ErrInvalidMaterial, ErrInvalidCiphertext, ErrAuthentication, ErrExportDenied, ErrNotSupported, ErrNonceReuse, ErrRandomSource, ErrInvalidRequest, ErrInvalidConfig, ErrUnauthorized, ErrForbidden}
 	for _, sentinel := range sentinels {
-		if label := errorLabel(sentinel); label == "" || label == "internal" {
-			t.Fatalf("errorLabel(%v) = %q", sentinel, label)
+		if label := ErrorLabel(sentinel); label == "" || label == "internal" {
+			t.Fatalf("ErrorLabel(%v) = %q", sentinel, label)
 		}
 	}
-	if errorLabel(nil) != "none" || errorLabel(errors.New("boom")) != "internal" {
+	if ErrorLabel(nil) != "none" || ErrorLabel(errors.New("boom")) != "internal" {
 		t.Fatal("errorLabel defaults mismatch")
 	}
 	if strconvUint32(0) != "0" || strconvUint32(1) != "1" || strconvUint32(4294967295) != "4294967295" {

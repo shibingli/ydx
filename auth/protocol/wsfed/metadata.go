@@ -1,8 +1,6 @@
 package wsfed
 
 import (
-	"net/http"
-
 	"github.com/shibingli/ydx/errs"
 	"github.com/shibingli/ydx/xml"
 )
@@ -10,17 +8,19 @@ import (
 // FederationMetadata is a minimal WS-Federation metadata document. | FederationMetadata 是最小
 // WS-Federation 元数据文档。
 type FederationMetadata struct {
+	// RoleDescriptor describes the security token service role. | RoleDescriptor 描述安全令牌服务角色。
+	RoleDescriptor *FederationRoleDescriptor `xml:"urn:oasis:names:tc:SAML:2.0:metadata RoleDescriptor,omitempty"`
 	// XMLName is the element name. | XMLName 是元素名。
 	XMLName xml.Name `xml:"urn:oasis:names:tc:SAML:2.0:metadata EntityDescriptor"`
 	// EntityID is the token service entity ID. | EntityID 是令牌服务实体标识。
 	EntityID string `xml:"entityID,attr"`
-	// RoleDescriptor describes the security token service role. | RoleDescriptor 描述安全令牌服务角色。
-	RoleDescriptor *FederationRoleDescriptor `xml:"urn:oasis:names:tc:SAML:2.0:metadata RoleDescriptor,omitempty"`
 }
 
 // FederationRoleDescriptor describes a WS-Federation security token service role. |
 // FederationRoleDescriptor 描述 WS-Federation 安全令牌服务角色。
 type FederationRoleDescriptor struct {
+	// TokenTypesOffered lists the issued token types. | TokenTypesOffered 列出已签发令牌类型。
+	TokenTypesOffered *FederationTokenTypesOffered `xml:"http://docs.oasis-open.org/wsfed/federation/200706 TokenTypesOffered,omitempty"`
 	// Type is the xsi:type QName. | Type 是 xsi:type QName。
 	Type string `xml:"http://www.w3.org/2001/XMLSchema-instance type,attr"`
 	// FederationNamespace declares the fed prefix. | FederationNamespace 声明 fed 前缀。
@@ -34,8 +34,6 @@ type FederationRoleDescriptor struct {
 	// PassiveRequestorEndpoint advertises passive sign-in and sign-out endpoints. |
 	// PassiveRequestorEndpoint 通告被动登录与登出端点。
 	PassiveRequestorEndpoint []FederationEndpoint `xml:"http://docs.oasis-open.org/wsfed/federation/200706 PassiveRequestorEndpoint,omitempty"`
-	// TokenTypesOffered lists the issued token types. | TokenTypesOffered 列出已签发令牌类型。
-	TokenTypesOffered *FederationTokenTypesOffered `xml:"http://docs.oasis-open.org/wsfed/federation/200706 TokenTypesOffered,omitempty"`
 }
 
 // FederationEndpoint is a WS-Addressing endpoint reference. | FederationEndpoint 是 WS-Addressing
@@ -88,22 +86,4 @@ func (sts *SecurityTokenService) MetadataXML() ([]byte, error) {
 		return nil, errs.Wrap(err, ErrInvalidResponse)
 	}
 	return data, nil
-}
-
-// MetadataHandler serves the federation metadata document. | MetadataHandler 提供联合元数据文档。
-func (sts *SecurityTokenService) MetadataHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	data, err := sts.MetadataXML()
-	if err != nil {
-		http.Error(w, "metadata error", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/wsfederationmetadata+xml; charset=utf-8")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
 }

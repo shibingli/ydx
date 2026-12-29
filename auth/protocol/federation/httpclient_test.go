@@ -26,7 +26,7 @@ func TestDoRequestPreservesContextCause(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	_, _, err := getProvider(ctx, server.Client(), server.URL+"/userinfo", nil)
+	_, _, err := getProvider(ctx, testHTTPClient(server.Client()), server.URL+"/userinfo", nil)
 	if !errors.Is(err, ErrTransport) {
 		t.Fatalf("error = %v, want ErrTransport | 错误 = %v，期望 ErrTransport", err, err)
 	}

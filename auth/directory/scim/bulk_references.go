@@ -236,3 +236,20 @@ func substituteBulkIDs(value string, ids map[string]string) string {
 	}
 	return value
 }
+
+// splitRequestPath splits a URL path into non-empty segments. | splitRequestPath 把 URL 路径切分为
+// 非空段。
+func splitRequestPath(path string) []string {
+	path = strings.Trim(path, "/")
+	if path == "" {
+		return nil
+	}
+	parts := strings.Split(path, "/")
+	out := parts[:0]
+	for _, part := range parts {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}

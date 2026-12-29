@@ -7,8 +7,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"math/big"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -75,7 +73,7 @@ func TestSAMLXMLDSigRoundTrip(t *testing.T) {
 		EntityID:             "https://idp.example/metadata",
 		SSOURL:               "https://idp.example/sso",
 		Store:                NewMemoryStore(),
-		Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+		Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 			return &auth.Principal{Subject: "signed-user", Email: "signed@example.com", AuthTime: time.Now().UTC()}, nil
 		}),
 		Signer:        &XMLDSigSigner{PrivateKey: key, Certificate: cert, Exclusive: true},
@@ -85,26 +83,18 @@ func TestSAMLXMLDSigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "/sso", strings.NewReader(url.Values{
-		"SAMLRequest": {EncodePost(requestXML)},
-		"RelayState":  {"relay-signed"},
-	}.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	w := httptest.NewRecorder()
-	idp.HandleSSO(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("idp status = %d body=%s", w.Code, w.Body.String())
-	}
-	value := extractHiddenValue(w.Body.String(), "SAMLResponse")
-	responseXML, err := DecodePost(value)
+	ssoResult, err := idp.ProcessAuthnRequest(context.Background(), &SSORequest{
+		Encoded:    EncodePost(requestXML),
+		RelayState: "relay-signed",
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("idp: %v", err)
 	}
-	acsReq := httptest.NewRequest(http.MethodPost, "/acs", strings.NewReader(url.Values{
-		"SAMLResponse": {EncodePost(responseXML)},
-	}.Encode()))
-	acsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	result, err := sp.ParseResponse(acsReq)
+	if ssoResult.Action != SSOActionRespond || len(ssoResult.Document) == 0 {
+		t.Fatalf("sso result = %+v", ssoResult)
+	}
+	responseXML := ssoResult.Document
+	result, err := sp.ProcessResponse(context.Background(), &ACSRequest{Response: EncodePost(responseXML)})
 	if err != nil {
 		t.Fatalf("signed response rejected: %v", err)
 	}
@@ -113,11 +103,7 @@ func TestSAMLXMLDSigRoundTrip(t *testing.T) {
 	}
 	// A tampered response must fail signature verification. | 被篡改的响应必须验签失败。
 	tampered := strings.Replace(string(responseXML), "signed-user", "tampered-user", 1)
-	badReq := httptest.NewRequest(http.MethodPost, "/acs", strings.NewReader(url.Values{
-		"SAMLResponse": {EncodePost([]byte(tampered))},
-	}.Encode()))
-	badReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if _, err := sp.ParseResponse(badReq); err == nil {
+	if _, err := sp.ProcessResponse(context.Background(), &ACSRequest{Response: EncodePost([]byte(tampered))}); err == nil {
 		t.Fatal("tampered signed response accepted")
 	}
 }

@@ -63,25 +63,26 @@ func TestTokenExpiryAndValidity(t *testing.T) {
 
 func TestProviderOptionsAndConstructor(t *testing.T) {
 	client := &http.Client{}
+	wrapped := testHTTPClient(client)
 	adapter := &testAdapter{authURL: "https://example.com/auth"}
 	p := &Provider{Name: "p", Extra: map[string]string{"old": "1"}}
 	applyOptions(p, []ProviderOption{
 		WithEndpoints(Endpoints{AuthURL: "https://a", TokenURL: "https://t", UserInfoURL: "https://u", JWKSURL: "https://j", Issuer: "iss", Extra: map[string]string{"k": "v"}}),
-		WithHTTPClient(client),
+		WithHTTPClient(wrapped),
 		WithScopes("openid", "email"),
 		WithPKCE(true),
 		WithNonce(true),
 		WithExtra("x", "y"),
 		WithAuthParams(map[string]string{"prompt": "login"}),
 		WithAuthURLHook(func(*Provider, string, string, string) (string, error) { return "hook", nil }),
-		WithExchangeHook(func(context.Context, *Provider, *http.Client, string, string) (*Token, error) { return &Token{}, nil }),
-		WithUserInfoHook(func(context.Context, *Provider, *http.Client, *Token) (*Identity, error) { return &Identity{}, nil }),
+		WithExchangeHook(func(context.Context, *Provider, HTTPClient, string, string) (*Token, error) { return &Token{}, nil }),
+		WithUserInfoHook(func(context.Context, *Provider, HTTPClient, *Token) (*Identity, error) { return &Identity{}, nil }),
 		WithAdapter(adapter),
 	})
 	if p.AuthURL != "https://a" || p.TokenURL != "https://t" || p.UserInfoURL != "https://u" || p.JWKSURL != "https://j" || p.Issuer != "iss" {
 		t.Errorf("endpoints not applied: %+v", p)
 	}
-	if p.HTTPClient != client || !p.PKCE || !p.Nonce || p.AuthStyle != "" {
+	if p.HTTPClient != wrapped || !p.PKCE || !p.Nonce || p.AuthStyle != "" {
 		t.Errorf("options not applied: %+v", p)
 	}
 	if strings.Join(p.Scopes, " ") != "openid email" || p.AuthParams["prompt"] != "login" || p.Extra["x"] != "y" || p.Extra["old"] != "1" || p.Extra["k"] != "v" {
@@ -92,7 +93,7 @@ func TestProviderOptionsAndConstructor(t *testing.T) {
 	}
 	// Every option must tolerate a nil provider. | 每个选项都必须容忍 nil 提供方。
 	applyOptions(nil, []ProviderOption{
-		WithEndpoints(Endpoints{AuthURL: "x"}), WithHTTPClient(client), WithScopes("x"),
+		WithEndpoints(Endpoints{AuthURL: "x"}), WithHTTPClient(wrapped), WithScopes("x"),
 		WithPKCE(true), WithNonce(true), WithExtra("k", "v"), WithAuthParams(map[string]string{"k": "v"}),
 		WithAuthURLHook(nil), WithExchangeHook(nil), WithUserInfoHook(nil), WithAdapter(nil), nil,
 	})
@@ -130,7 +131,7 @@ func TestProviderValidateBranches(t *testing.T) {
 		{"oidc discovery", &Provider{Name: "p", ClientID: "c", UseOIDC: true, Issuer: "https://issuer"}, true},
 		{"bad auth style", &Provider{Name: "p", ClientID: "c", AuthURL: "a", TokenURL: "t", UserInfoURL: "u", AuthStyle: "bogus"}, false},
 		{"valid post", &Provider{Name: "p", ClientID: "c", AuthURL: "a", TokenURL: "t", UserInfoURL: "u", AuthStyle: AuthStylePost}, true},
-		{"hooks only", &Provider{Name: "p", ClientID: "c", AuthURLHook: func(*Provider, string, string, string) (string, error) { return "", nil }, ExchangeHook: func(context.Context, *Provider, *http.Client, string, string) (*Token, error) { return nil, nil }, UserInfoHook: func(context.Context, *Provider, *http.Client, *Token) (*Identity, error) { return nil, nil }}, true},
+		{"hooks only", &Provider{Name: "p", ClientID: "c", AuthURLHook: func(*Provider, string, string, string) (string, error) { return "", nil }, ExchangeHook: func(context.Context, *Provider, HTTPClient, string, string) (*Token, error) { return nil, nil }, UserInfoHook: func(context.Context, *Provider, HTTPClient, *Token) (*Identity, error) { return nil, nil }}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,120 +213,38 @@ func TestBrokerConfigurationBranches(t *testing.T) {
 	}
 }
 
-func TestBrokerNativeHandlers(t *testing.T) {
-	mock := newMockOAuthServer(t)
-	service, _ := newTestAuthService(t)
-	broker := newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
-
-	login := broker.LoginHandler("mock")
-	redirect, loginCookies := loginRedirectWithCookies(t, login, "/login")
-	state := redirect.Query().Get("state")
-	if state == "" {
-		t.Fatal("LoginHandler redirect has no state")
-	}
-	if rec := serveHTTP(t, login, http.MethodPost, "/login", nil); rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("login POST status = %d", rec.Code)
-	}
-	if rec := serveHTTP(t, broker.LoginHandler(""), http.MethodGet, "/login", nil); rec.Code != http.StatusNotFound {
-		t.Errorf("empty provider login status = %d", rec.Code)
-	}
-
-	callback := broker.CallbackHandler("mock")
-	rec := serveHTTPWithCookies(t, callback, http.MethodGet, "/callback?state="+url.QueryEscape(state)+"&code=test-code", nil, loginCookies)
-	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/app" {
-		t.Fatalf("callback status = %d location = %q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
-	}
-	if rec := serveHTTP(t, callback, http.MethodPut, "/callback", nil); rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("callback PUT status = %d", rec.Code)
-	}
-	if rec := serveHTTP(t, callback, http.MethodGet, "/callback", nil); rec.Code != http.StatusBadRequest {
-		t.Errorf("missing state status = %d", rec.Code)
-	}
-	if rec := serveHTTP(t, callback, http.MethodGet, "/callback?state=forged&code=x", nil); rec.Code != http.StatusBadRequest {
-		t.Errorf("forged state status = %d", rec.Code)
-	}
-	if rec := serveHTTP(t, callback, http.MethodGet, "/callback?error=access_denied", nil); rec.Code != http.StatusUnauthorized {
-		t.Errorf("provider error status = %d", rec.Code)
-	}
-
-	if rec := serveHTTP(t, broker.LoginHandler("mock"), http.MethodHead, "/login", nil); rec.Code != http.StatusFound {
-		t.Errorf("HEAD login status = %d", rec.Code)
-	}
-
-	httpHandler := broker.HTTPHandler("auth")
-	if rec := serveHTTP(t, httpHandler, http.MethodGet, "/nope", nil); rec.Code != http.StatusNotFound {
-		t.Errorf("unknown path status = %d", rec.Code)
-	}
-	if rec := serveHTTP(t, httpHandler, http.MethodGet, "/auth/mock/other", nil); rec.Code != http.StatusNotFound {
-		t.Errorf("unknown action status = %d", rec.Code)
-	}
-	if rec := serveHTTP(t, httpHandler, http.MethodPost, "/auth/mock/login", nil); rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("HTTP login POST status = %d", rec.Code)
-	}
-	if rec := serveHTTP(t, httpHandler, http.MethodPut, "/auth/mock/callback", nil); rec.Code != http.StatusMethodNotAllowed {
-		t.Errorf("HTTP callback PUT status = %d", rec.Code)
-	}
-	redirect = loginRedirect(t, httpHandler, "/auth/mock/login")
-	if redirect.Query().Get("state") == "" {
-		t.Error("HTTPHandler login has no state")
-	}
-	mountBroker(nil, broker, "/auth")
-}
-
-func TestBrokerLoginFailureModes(t *testing.T) {
-	mock := newMockOAuthServer(t)
-	service, _ := newTestAuthService(t)
-	provider := mock.provider("mock")
-	provider.RedirectURL = ""
-	broker := newTestBroker(t, service, map[string]*Provider{"mock": provider}, nil)
-	if rec := serveHTTP(t, broker.LoginHandler("mock"), http.MethodGet, "/login", nil); rec.Code != http.StatusInternalServerError {
-		t.Errorf("missing redirect URL status = %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	broker = newTestBroker(t, service, map[string]*Provider{"mock": mock.provider("mock")}, nil)
-	broker.StateStore = nil
-	if rec := serveHTTP(t, broker.LoginHandler("mock"), http.MethodGet, "/login", nil); rec.Code != http.StatusInternalServerError {
-		t.Errorf("nil state store status = %d", rec.Code)
-	}
-}
-
 func TestFailureMappings(t *testing.T) {
 	cases := []struct {
 		err    error
 		reason string
 		code   string
-		status int
 	}{
-		{ErrProviderDenied, "provider_denied", "provider_denied", http.StatusUnauthorized},
-		{ErrStateExpired, "state_expired", "invalid_state", http.StatusBadRequest},
-		{ErrStateMismatch, "state_mismatch", "invalid_state", http.StatusBadRequest},
-		{ErrMissingCode, "missing_code", "missing_code", http.StatusBadRequest},
-		{ErrNonceMismatch, "nonce_mismatch", "nonce_mismatch", http.StatusBadRequest},
-		{ErrTokenExchange, "token_exchange", "login_failed", http.StatusBadGateway},
-		{ErrUserInfo, "user_info", "login_failed", http.StatusBadGateway},
-		{ErrAccountLinkConflict, "account_link_conflict", "account_link_conflict", http.StatusConflict},
-		{ErrProviderNotFound, "provider_not_found", "provider_not_found", http.StatusNotFound},
-		{auth.ErrAccountDisabled, "account_disabled", "account_unavailable", http.StatusForbidden},
-		{auth.ErrAccountLocked, "account_locked", "account_unavailable", http.StatusForbidden},
-		{auth.ErrAccountPending, "account_pending", "account_unavailable", http.StatusForbidden},
-		{ErrProviderConfig, "internal_error", "login_failed", http.StatusInternalServerError},
-		{ErrInvalidRequest, "internal_error", "login_failed", http.StatusBadRequest},
-		{ErrTransport, "internal_error", "login_failed", http.StatusBadGateway},
-		{errors.New("boom"), "internal_error", "login_failed", http.StatusInternalServerError},
+		{ErrProviderDenied, "provider_denied", "provider_denied"},
+		{ErrStateExpired, "state_expired", "invalid_state"},
+		{ErrStateMismatch, "state_mismatch", "invalid_state"},
+		{ErrMissingCode, "missing_code", "missing_code"},
+		{ErrNonceMismatch, "nonce_mismatch", "nonce_mismatch"},
+		{ErrTokenExchange, "token_exchange", "login_failed"},
+		{ErrUserInfo, "user_info", "login_failed"},
+		{ErrAccountLinkConflict, "account_link_conflict", "account_link_conflict"},
+		{ErrProviderNotFound, "provider_not_found", "provider_not_found"},
+		{auth.ErrAccountDisabled, "account_disabled", "account_unavailable"},
+		{auth.ErrAccountLocked, "account_locked", "account_unavailable"},
+		{auth.ErrAccountPending, "account_pending", "account_unavailable"},
+		{ErrProviderConfig, "internal_error", "login_failed"},
+		{ErrInvalidRequest, "internal_error", "login_failed"},
+		{ErrTransport, "internal_error", "login_failed"},
+		{errors.New("boom"), "internal_error", "login_failed"},
 	}
 	for _, tc := range cases {
-		if got := failureReason(tc.err); got != tc.reason {
-			t.Errorf("failureReason(%v) = %q，期望 %q", tc.err, got, tc.reason)
+		if got := FailureReason(tc.err); got != tc.reason {
+			t.Errorf("FailureReason(%v) = %q，期望 %q", tc.err, got, tc.reason)
 		}
-		if got := failureCode(tc.err); got != tc.code {
-			t.Errorf("failureCode(%v) = %q，期望 %q", tc.err, got, tc.code)
-		}
-		if got := failureStatus(tc.err); got != tc.status {
-			t.Errorf("failureStatus(%v) = %d，期望 %d", tc.err, got, tc.status)
+		if got := FailureCode(tc.err); got != tc.code {
+			t.Errorf("FailureCode(%v) = %q，期望 %q", tc.err, got, tc.code)
 		}
 	}
 }
-
 func TestVerifyNonceBranches(t *testing.T) {
 	record := &StateRecord{Nonce: "nonce-1"}
 	token := &Token{Claims: map[string]string{"nonce": "nonce-1"}}
@@ -493,34 +412,6 @@ func TestScalarConversionHelpers(t *testing.T) {
 	}
 	if safeProviderName("  ") != "" || safeProviderName("bad name") != "error" || len(safeProviderName(strings.Repeat("b", 80))) != 64 {
 		t.Error("safeProviderName mismatch")
-	}
-	prefixes := []struct{ in, want string }{
-		{"", ""}, {"/", ""}, {"auth", "/auth"}, {"/auth/", "/auth"}, {" /auth ", "/auth"},
-	}
-	for _, tc := range prefixes {
-		if got := normalizePrefix(tc.in); got != tc.want {
-			t.Errorf("normalizePrefix(%q) = %q，期望 %q", tc.in, got, tc.want)
-		}
-	}
-	routes := []struct {
-		base, path, provider, action string
-		ok                           bool
-	}{
-		{"", "/p/login", "p", "login", true},
-		{"", "/p/callback", "p", "callback", true},
-		{"", "p/login", "", "", false},
-		{"", "/p", "", "", false},
-		{"", "/p/other", "", "", false},
-		{"/auth", "/auth/p/login", "p", "login", true},
-		{"/auth", "/other/p/login", "", "", false},
-		{"/auth", "/auth//login", "", "", false},
-		{"/auth", "/auth/p/x/y", "", "", false},
-	}
-	for _, tc := range routes {
-		provider, action, ok := matchHTTPRoute(tc.base, tc.path)
-		if ok != tc.ok || provider != tc.provider || action != tc.action {
-			t.Errorf("matchHTTPRoute(%q,%q) = (%q,%q,%v)，期望 (%q,%q,%v)", tc.base, tc.path, provider, action, ok, tc.provider, tc.action, tc.ok)
-		}
 	}
 }
 

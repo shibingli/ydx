@@ -331,7 +331,7 @@ func TestOIDCDiscoveryFailures(t *testing.T) {
 			Name:       "oidc",
 			ClientID:   oidcFixtureClientID,
 			UseOIDC:    true,
-			HTTPClient: fixture.server.Client(),
+			HTTPClient: testHTTPClient(fixture.server.Client()),
 		})
 		adapter := newAdapter(p, nil)
 		_, err := adapter.Exchange(context.Background(), "code", "")

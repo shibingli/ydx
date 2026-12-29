@@ -3,7 +3,6 @@ package cas
 import (
 	"context"
 	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -13,15 +12,13 @@ import (
 	"github.com/shibingli/ydx/xml"
 )
 
-// defaultClientTimeout bounds a single CAS client exchange. | defaultClientTimeout 限定单次 CAS 客户端交换。
-const defaultClientTimeout = 10 * time.Second
-
 // ClientConfig configures a CAS client. | ClientConfig 配置 CAS 客户端。
 type ClientConfig struct {
-	// HTTPClient performs the protocol requests. Nil uses a client with a 10 second timeout that
-	// refuses redirects, so a ticket is never forwarded to an unexpected host. | HTTPClient 执行
-	// 协议请求。空值使用超时 10 秒且拒绝重定向的客户端，使票据绝不会被转发到意外主机。
-	HTTPClient *http.Client
+	// HTTPDoer performs the protocol requests. Nil fails requests closed; auth/router/protocol/cas
+	// provides a net/http implementation with a 10 second timeout that refuses redirects. | HTTPDoer
+	// 执行协议请求。空值使请求失败关闭；auth/router/protocol/cas 提供超时 10 秒且拒绝重定向的
+	// net/http 实现。
+	HTTPDoer HTTPDoer
 	// ServerURL is the CAS server base URL, for example "https://cas.example.com/cas". |
 	// ServerURL 是 CAS 服务端基础 URL，例如 "https://cas.example.com/cas"。
 	ServerURL string
@@ -43,9 +40,9 @@ type ClientConfig struct {
 //
 // A Client is immutable after construction and safe for concurrent use. | Client 构造后不可变，可并发使用。
 type Client struct {
-	config     ClientConfig
-	httpClient *http.Client
-	baseURL    string
+	config   ClientConfig
+	httpDoer HTTPDoer
+	baseURL  string
 }
 
 // ValidationResponse is the parsed answer of a ticket validation. | ValidationResponse 是票据校验的解析结果。
@@ -112,14 +109,9 @@ func NewClient(config ClientConfig) (*Client, error) {
 		config:  config,
 		baseURL: strings.TrimRight(parsed.String(), "/"),
 	}
-	client.httpClient = config.HTTPClient
-	if client.httpClient == nil {
-		client.httpClient = &http.Client{
-			Timeout: defaultClientTimeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+	client.httpDoer = config.HTTPDoer
+	if client.httpDoer == nil {
+		client.httpDoer = failingHTTPDoer{}
 	}
 	return client, nil
 }
@@ -168,20 +160,28 @@ func (c *Client) SendLogoutRequest(ctx context.Context, nameIdentifier, sessionI
 	form := url.Values{}
 	form.Set(logoutRequestParameter, string(document))
 	target := c.baseURL + "/logout"
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target, strings.NewReader(form.Encode()))
-	if err != nil {
-		return errs.WrapDetail(err, ErrClientRequest, "cannot build logout request | 无法构建登出请求")
+	request := &HTTPRequest{
+		Method: "POST",
+		URL:    target,
+		Header: map[string]string{
+			"Accept":       "text/plain, text/xml",
+			"Content-Type": "application/x-www-form-urlencoded",
+		},
+		Body: []byte(form.Encode()),
 	}
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	request.Header.Set("Accept", "text/plain, text/xml")
-	response, err := c.httpClient.Do(request)
+	response, err := c.httpDoer.Do(ctx, request)
 	if err != nil {
 		return errs.WrapDetail(err, ErrClientRequest, "logout request failed | 登出请求失败")
 	}
-	defer func() {
-		_ = response.Body.Close()
-	}()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxLogoutResponseBody))
+	if response == nil {
+		return errs.Detail(ErrClientRequest, "logout request returned no response | 登出请求未返回响应")
+	}
+	if response.Body != nil {
+		defer func() {
+			_ = response.Body.Close()
+		}()
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxLogoutResponseBody))
+	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
 		return errs.Detail(ErrClientRequest, "logout answered with status %[1]d | 登出返回状态 %[1]d", response.StatusCode)
 	}
@@ -286,26 +286,32 @@ func (c *Client) get(ctx context.Context, endpoint string, query url.Values, acc
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
-	if err != nil {
-		return nil, errs.WrapDetail(err, ErrClientRequest, "cannot build request for %[1]s | 无法为 %[1]s 构建请求", endpoint)
-	}
 	if accept == "" {
 		accept = "application/xml, text/xml, text/plain"
 	}
-	request.Header.Set("Accept", accept)
-	response, err := c.httpClient.Do(request)
+	request := &HTTPRequest{
+		Method: "GET",
+		URL:    target,
+		Header: map[string]string{"Accept": accept},
+	}
+	response, err := c.httpDoer.Do(ctx, request)
 	if err != nil {
 		return nil, errs.WrapDetail(err, ErrClientRequest, "request to %[1]s failed | 请求 %[1]s 失败", endpoint)
+	}
+	if response == nil {
+		return nil, errs.Detail(ErrClientRequest, "%[1]s returned no response | %[1]s 未返回响应", endpoint)
+	}
+	if response.Body == nil {
+		return nil, errs.Detail(ErrInvalidResponse, "%[1]s response has no body | %[1]s 响应没有正文", endpoint)
 	}
 	defer func() {
 		_ = response.Body.Close()
 	}()
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxProtocolBody+1))
+	body, err := io.ReadAll(io.LimitReader(response.Body, MaxProtocolBody+1))
 	if err != nil {
 		return nil, errs.WrapDetail(err, ErrClientRequest, "cannot read %[1]s response | 无法读取 %[1]s 响应", endpoint)
 	}
-	if len(body) > maxProtocolBody {
+	if len(body) > MaxProtocolBody {
 		return nil, errs.Detail(ErrInvalidResponse, "%[1]s response exceeds the size limit | %[1]s 响应超过大小限制", endpoint)
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {

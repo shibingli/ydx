@@ -4,8 +4,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -229,9 +227,9 @@ type ProviderConfig struct {
 	// BackchannelLogoutJWKSURI 和 BackchannelLogoutKeyResolver 互斥。
 	BackchannelLogoutKeySet *jose.KeySet
 	// BackchannelLogoutJWKSURI is the JWKS endpoint of BackchannelLogoutIssuer. It is fetched
-	// through the configured HTTPClient and cached by a jose.Fetcher. It is mutually exclusive with
+	// through the configured Fetcher and cached by a jose.Fetcher. It is mutually exclusive with
 	// BackchannelLogoutKeySet and BackchannelLogoutKeyResolver. | BackchannelLogoutJWKSURI 是
-	// BackchannelLogoutIssuer 的 JWKS 端点。它经配置的 HTTPClient 获取并由 jose.Fetcher 缓存。它
+	// BackchannelLogoutIssuer 的 JWKS 端点。它经配置的 Fetcher 获取并由 jose.Fetcher 缓存。它
 	// 与 BackchannelLogoutKeySet 和 BackchannelLogoutKeyResolver 互斥。
 	BackchannelLogoutJWKSURI string
 	// BackchannelLogoutKeyResolver selects verification keys for BackchannelLogoutIssuer. It is
@@ -249,8 +247,10 @@ type ProviderConfig struct {
 	SectorIdentifier func(client *oauth2.Client) string
 	// ClaimsSupported is published in discovery; nil uses the standard set. | ClaimsSupported 在发现文档中发布；空值使用标准集。
 	ClaimsSupported []string
-	// HTTPClient performs back-channel logout delivery and client JWKS fetches. | HTTPClient 执行后端登出投递与客户端 JWKS 获取。
-	HTTPClient *http.Client
+	// Fetcher performs back-channel logout delivery and client JWKS fetches. Nil makes those
+	// features fail closed; HTTP adapters install their transport here. | Fetcher 执行后端登出投递与
+	// 客户端 JWKS 获取。空值使这些特性失败关闭；HTTP 适配包在此安装其传输实现。
+	Fetcher oauth2.Fetcher
 	// Logger receives operational warnings. | Logger 接收运行告警。
 	Logger *log.Logger
 	// Clock overrides time for tests. | Clock 为测试替换时间。
@@ -266,7 +266,7 @@ type Provider struct {
 	signingAlg string
 	claims     ClaimsProvider
 	pathPrefix string
-	httpClient *http.Client
+	fetcher    oauth2.Fetcher
 	now        func() time.Time
 	// backchannelIssuer is the accepted iss of received logout tokens and backchannelResolver
 	// selects their verification keys. They default to the provider issuer and key set.
@@ -370,10 +370,6 @@ func NewProvider(config ProviderConfig) (*Provider, error) {
 	if config.IDTokenTTL <= 0 {
 		config.IDTokenTTL = 5 * time.Minute
 	}
-	httpClient := config.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
-	}
 	issuerURL, err := url.Parse(config.Issuer)
 	if err != nil || issuerURL.Scheme == "" || issuerURL.Host == "" {
 		return nil, errs.Detail(ErrInvalidConfig, "issuer must be an absolute URL | issuer 必须是绝对 URL")
@@ -386,14 +382,14 @@ func NewProvider(config ProviderConfig) (*Provider, error) {
 		signingAlg:   alg,
 		claims:       claims,
 		pathPrefix:   config.PathPrefix,
-		httpClient:   httpClient,
+		fetcher:      config.Fetcher,
 		now:          config.Clock,
 		issuerOrigin: issuerURL.Scheme + "://" + issuerURL.Host,
 	}
 	if provider.now == nil {
 		provider.now = time.Now
 	}
-	backchannelIssuer, backchannelResolver, err := backchannelLogoutVerifier(config, httpClient, provider.now, keys)
+	backchannelIssuer, backchannelResolver, err := backchannelLogoutVerifier(config, config.Fetcher, provider.now, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -414,7 +410,7 @@ func NewProvider(config ProviderConfig) (*Provider, error) {
 // set; third-party OPs must configure an explicit issuer plus exactly one key source. |
 // backchannelLogoutVerifier 为接收的后端登出令牌选择接受的签发方与校验密钥解析器。同源部署使用
 // 提供方签发方与密钥集；第三方 OP 必须配置显式签发方以及恰好一种密钥来源。
-func backchannelLogoutVerifier(config ProviderConfig, client *http.Client, now func() time.Time, own *jose.KeySet) (string, jose.KeyResolver, error) {
+func backchannelLogoutVerifier(config ProviderConfig, fetcher oauth2.Fetcher, now func() time.Time, own *jose.KeySet) (string, jose.KeyResolver, error) {
 	sources := 0
 	for _, configured := range []bool{
 		config.BackchannelLogoutKeyResolver != nil,
@@ -448,14 +444,14 @@ func backchannelLogoutVerifier(config ProviderConfig, client *http.Client, now f
 	case config.BackchannelLogoutKeySet != nil:
 		resolver = config.BackchannelLogoutKeySet.Resolver()
 	case config.BackchannelLogoutJWKSURI != "":
-		fetcher, err := jose.NewFetcher(config.BackchannelLogoutJWKSURI, jose.FetcherOptions{
-			Client: client,
-			Now:    now,
+		keyFetcher, err := jose.NewFetcher(config.BackchannelLogoutJWKSURI, jose.FetcherOptions{
+			Fetch: joseFetchFunc(fetcher),
+			Now:   now,
 		})
 		if err != nil {
 			return "", nil, errs.Wrap(err, ErrInvalidConfig)
 		}
-		resolver = fetcher.Resolver()
+		resolver = keyFetcher.Resolver()
 	case issuer == config.Issuer:
 		resolver = own.Resolver()
 	default:
@@ -502,6 +498,20 @@ func (p *Provider) Endpoint(path string) string { return p.issuerOrigin + p.Path
 
 // Now returns the current time. | Now 返回当前时间。
 func (p *Provider) Now() time.Time { return p.now().UTC() }
+
+// SigningKeyFor returns a signing key suitable for alg. | SigningKeyFor 返回适合 alg 的签名密钥。
+func (p *Provider) SigningKeyFor(alg string) (*jose.Key, error) { return p.signingKeyFor(alg) }
+
+// SigningKey returns the default ID-token signing key. | SigningKey 返回默认 ID 令牌签名密钥。
+func (p *Provider) SigningKey() *jose.Key {
+	if p == nil {
+		return nil
+	}
+	return p.signingKey
+}
+
+// KeyMatchesAlg reports whether key material fits alg. | KeyMatchesAlg 报告密钥材料是否适合 alg。
+func KeyMatchesAlg(key *jose.Key, alg string) bool { return keyMatchesAlg(key, alg) }
 
 // signingKeyFor returns a signing key suitable for alg. | signingKeyFor 返回适合 alg 的签名密钥。
 func (p *Provider) signingKeyFor(alg string) (*jose.Key, error) {
@@ -690,20 +700,17 @@ func (p *Provider) clientEncryptionKey(ctx context.Context, client *oauth2.Clien
 		}
 		set = parsed
 	} else if client.JWKSURI != "" {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.JWKSURI, nil)
+		if p.fetcher == nil {
+			return nil, errs.Detail(ErrInvalidConfig, "client JWKS fetching needs a configured Fetcher | 客户端 JWKS 抓取需要配置 Fetcher")
+		}
+		response, err := p.fetcher.Fetch(ctx, &oauth2.FetchRequest{Method: "GET", URL: client.JWKSURI})
 		if err != nil {
 			return nil, errs.Wrap(err, ErrInvalidConfig)
 		}
-		resp, err := p.httpClient.Do(req)
-		if err != nil {
-			return nil, errs.Wrap(err, ErrInvalidConfig)
+		if response.Status != 200 {
+			return nil, errs.Detail(ErrInvalidConfig, "client JWKS returned status %[1]d | 客户端 JWKS 返回状态 %[1]d", response.Status)
 		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		if err != nil {
-			return nil, errs.Wrap(err, ErrInvalidConfig)
-		}
-		parsed, err := jose.ParseKeySet(body)
+		parsed, err := jose.ParseKeySet(response.Body)
 		if err != nil {
 			return nil, errs.Wrap(err, ErrInvalidConfig)
 		}
@@ -722,6 +729,16 @@ func (p *Provider) clientEncryptionKey(ctx context.Context, client *oauth2.Clien
 	}
 	return nil, errs.Detail(ErrInvalidConfig, "client has no encryption key | 客户端没有加密密钥")
 }
+
+// SubjectForClient returns the public or pairwise subject for client. | SubjectForClient 返回客户端
+// 的主体，公开或假名。
+func (p *Provider) SubjectForClient(client *oauth2.Client, local string) string {
+	return p.subjectForClient(client, local)
+}
+
+// SectorHost returns the lowercase host of raw, falling back to raw itself. | SectorHost 返回 raw 的
+// 小写主机，无法解析时回退为 raw 本身。
+func SectorHost(raw string) string { return sectorHost(raw) }
 
 // subjectForClient returns the public or pairwise subject for client. | subjectForClient 返回客户端的主体，公开或假名。
 func (p *Provider) subjectForClient(client *oauth2.Client, local string) string {

@@ -1,69 +1,68 @@
 package oauth2
 
 import (
-	"net/http"
+	"context"
 	"strings"
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/errs"
 )
 
-// Introspect is the RFC 7662 introspection endpoint. The token_type_hint value is only a
-// preference: when the hinted token type does not contain the token, the other supported type is
-// still searched as the RFC requires. | Introspect 是 RFC 7662 自省端点。token_type_hint 仅表示
-// 偏好：提示的令牌类型中不存在该令牌时，仍按 RFC 要求搜索另一种受支持类型。
-func (s *Server) Introspect(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "method %[1]s not allowed | 不允许方法 %[1]s", r.Method))
-		return
+// Introspect performs the RFC 7662 introspection endpoint on transport-neutral input. The
+// token_type_hint value is only a preference: when the hinted token type does not contain the
+// token, the other supported type is still searched as the RFC requires. | Introspect 对与传输
+// 无关的输入执行 RFC 7662 自省端点。token_type_hint 仅表示偏好：提示的令牌类型中不存在该令牌时，
+// 仍按 RFC 要求搜索另一种受支持类型。
+func (s *Server) Introspect(ctx context.Context, input ClientRequestInput) (map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	limitFormBody(w, r)
-	if err := r.ParseForm(); err != nil {
-		s.writeOAuthError(w, r, errs.Wrap(err, ErrInvalidRequest))
-		return
-	}
-	client, err := s.authenticateClient(r.Context(), r, r.PostForm, s.config.IntrospectionPath)
+	form := input.Form
+	client, err := s.authenticateClient(ctx, input.Client, form, s.config.IntrospectionPath)
 	if err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+		return nil, err
 	}
-	raw := r.PostForm.Get("token")
+	raw := form.Get("token")
 	if raw == "" {
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "token is required | token 必填"))
-		return
+		return nil, errs.Detail(ErrInvalidRequest, "token is required | token 必填")
 	}
-	hint := strings.TrimSpace(r.PostForm.Get("token_type_hint"))
-	introspectAccess := func() bool {
-		access, err := s.ValidateAccessToken(r.Context(), raw)
+	hint := strings.TrimSpace(form.Get("token_type_hint"))
+	introspectAccess := func() (map[string]any, bool) {
+		access, err := s.ValidateAccessToken(ctx, raw)
 		if err != nil || access == nil {
-			return false
+			return nil, false
 		}
 		if !s.config.AllowCrossClientIntrospection && access.ClientID != client.ID {
-			return false
+			return nil, false
 		}
-		writeJSON(w, http.StatusOK, s.accessIntrospection(access))
-		return true
+		return s.accessIntrospection(access), true
 	}
-	introspectRefresh := func() bool {
-		refresh, err := s.config.Store.GetRefreshToken(r.Context(), auth.HashToken(raw))
+	introspectRefresh := func() (map[string]any, bool) {
+		refresh, err := s.config.Store.GetRefreshToken(ctx, auth.HashToken(raw))
 		if err != nil || refresh == nil {
-			return false
+			return nil, false
 		}
 		if !s.config.AllowCrossClientIntrospection && refresh.ClientID != client.ID {
-			return false
+			return nil, false
 		}
-		writeJSON(w, http.StatusOK, s.refreshIntrospection(refresh))
-		return true
+		return s.refreshIntrospection(refresh), true
 	}
 	if hint == "refresh_token" {
-		if introspectRefresh() || introspectAccess() {
-			return
+		if body, ok := introspectRefresh(); ok {
+			return body, nil
 		}
-	} else if introspectAccess() || introspectRefresh() {
-		return
+		if body, ok := introspectAccess(); ok {
+			return body, nil
+		}
+	} else {
+		if body, ok := introspectAccess(); ok {
+			return body, nil
+		}
+		if body, ok := introspectRefresh(); ok {
+			return body, nil
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"active": false})
+	return map[string]any{"active": false}, nil
 }
 
 // accessIntrospection renders an access token per RFC 7662. | accessIntrospection 按 RFC 7662 渲染访问令牌。

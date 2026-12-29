@@ -5,8 +5,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -59,11 +57,12 @@ func (s *overrideArtifactStore) TakeArtifact(ctx context.Context, artifact Artif
 func artifactEdgeSP(t *testing.T, mutate func(*ServiceProviderConfig)) *ServiceProvider {
 	t.Helper()
 	config := ServiceProviderConfig{
-		EntityID:    artifactSPEntity,
-		ACSURL:      artifactACSURL,
-		IDPMetadata: artifactMetadata("https://idp.example/saml/artifact"),
-		Store:       NewMemoryStore(),
-		Now:         func() time.Time { return samlTestNow },
+		EntityID:          artifactSPEntity,
+		ACSURL:            artifactACSURL,
+		IDPMetadata:       artifactMetadata("https://idp.example/saml/artifact"),
+		Store:             NewMemoryStore(),
+		ArtifactTransport: testSOAPTransport{},
+		Now:               func() time.Time { return samlTestNow },
 	}
 	if mutate != nil {
 		mutate(&config)
@@ -90,7 +89,7 @@ func artifactResponseEnvelope(t *testing.T, attributes, issuer, statusXML string
 		b = append(b, `<samlp:Response ID="embedded-response"><samlp:Status><samlp:StatusCode Value="`+StatusSuccess+`"/></samlp:Status></samlp:Response>`...)
 	}
 	b = append(b, `</samlp:ArtifactResponse>`...)
-	return buildSOAPEnvelope(b)
+	return BuildSOAPEnvelope(b)
 }
 
 // TestArtifactSPInternals covers endpoint validation, signer construction and client selection. |
@@ -117,17 +116,13 @@ func TestArtifactSPInternals(t *testing.T) {
 		}
 	}
 
-	sp := artifactEdgeSP(t, func(config *ServiceProviderConfig) {
-		config.ArtifactResolutionTimeout = 3 * time.Second
-	})
-	client := sp.artifactHTTPClient()
-	if client == nil || client.Timeout != 3*time.Second || client.CheckRedirect == nil {
-		t.Fatalf("default client = %+v", client)
+	bare := &ServiceProvider{}
+	if _, _, _, err := bare.postArtifactResolve(context.Background(), "https://idp.example/ars", []byte("body"), SOAPVersion11); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("missing transport error = %v", err)
 	}
-	custom := &http.Client{Timeout: time.Minute}
-	sp.config.ArtifactHTTPClient = custom
-	if sp.artifactHTTPClient() != custom {
-		t.Fatal("configured client was not returned")
+	sp := artifactEdgeSP(t, nil)
+	if sp.config.ArtifactTransport == nil {
+		t.Fatal("test transport was not configured")
 	}
 
 	key, cert := samlTestKeyCert(t)
@@ -203,7 +198,7 @@ func TestArtifactResponseParseErrors(t *testing.T) {
 		want   error
 	}{
 		"payload not ArtifactResponse": {
-			body:   buildSOAPEnvelope([]byte(`<samlp:LogoutResponse xmlns:samlp="` + NamespaceProtocol + `"/>`)),
+			body:   BuildSOAPEnvelope([]byte(`<samlp:LogoutResponse xmlns:samlp="` + NamespaceProtocol + `"/>`)),
 			status: http.StatusOK,
 			want:   ErrInvalidResponse,
 		},
@@ -255,7 +250,7 @@ func TestArtifactResponseParseErrors(t *testing.T) {
 		b = append(b, `<saml:Issuer>`+artifactIDPEntity+`</saml:Issuer><ds:Signature xmlns:ds="`+NamespaceXMLDSig+`"/>`...)
 		b = append(b, successStatus...)
 		b = append(b, `</samlp:ArtifactResponse>`...)
-		return buildSOAPEnvelope(b)
+		return BuildSOAPEnvelope(b)
 	}
 	if _, err := sp.parseArtifactResponse(context.Background(), signedEnvelope(t), http.StatusOK, requestID); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("signed without verifier error = %v", err)
@@ -376,7 +371,7 @@ func TestArtifactResolutionStoreErrors(t *testing.T) {
 		if err != nil {
 			t.Fatalf("artifact: %v", err)
 		}
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifact.String(), artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifact.String(), artifactSPEntity, samlTestNow))
 		fault := artifactResponseFault(t, recorder.Body.Bytes())
 		if recorder.Code != http.StatusInternalServerError || fault.Code != "soap:Server" {
 			t.Fatalf("status = %d fault = %+v", recorder.Code, fault)
@@ -388,7 +383,7 @@ func TestArtifactResolutionStoreErrors(t *testing.T) {
 		idp, _, _, _ := newArtifactTestIdP(t, func(config *IdentityProviderConfig) { config.Store = store })
 		artifactValue, _ := issueArtifact(t, idp, "")
 		store.takeErr = errors.New("store down")
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
 		fault := artifactResponseFault(t, recorder.Body.Bytes())
 		if recorder.Code != http.StatusInternalServerError || fault.Code != "soap:Server" {
 			t.Fatalf("status = %d fault = %+v", recorder.Code, fault)
@@ -406,7 +401,7 @@ func TestArtifactResolutionStoreErrors(t *testing.T) {
 			store := &overrideArtifactStore{MemoryStore: NewMemoryStore(), mutateRecord: mutate}
 			idp, _, _, _ := newArtifactTestIdP(t, func(config *IdentityProviderConfig) { config.Store = store })
 			artifactValue, _ := issueArtifact(t, idp, "")
-			recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
+			recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
 			assertArtifactRequester(t, recorder, "invalid artifact")
 		})
 	}
@@ -417,7 +412,7 @@ func TestArtifactResolutionStoreErrors(t *testing.T) {
 		})
 		artifactValue, _ := issueArtifact(t, idp, "")
 		idp.config.Signer = failingSigner{err: errors.New("sign failed")}
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
 		fault := artifactResponseFault(t, recorder.Body.Bytes())
 		if recorder.Code != http.StatusInternalServerError || fault.Code != "soap:Server" {
 			t.Fatalf("status = %d fault = %+v", recorder.Code, fault)
@@ -429,7 +424,7 @@ func TestArtifactResolutionStoreErrors(t *testing.T) {
 			config.SignArtifactResponse = true
 		})
 		idp.config.Signer = failingSigner{err: errors.New("sign failed")}
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, "AA==", artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, "AA==", artifactSPEntity, samlTestNow))
 		fault := artifactResponseFault(t, recorder.Body.Bytes())
 		if recorder.Code != http.StatusInternalServerError || fault.Code != "soap:Server" {
 			t.Fatalf("status = %d fault = %+v", recorder.Code, fault)
@@ -454,29 +449,19 @@ func TestArtifactIdPDeliveryEdges(t *testing.T) {
 	}
 	requestXML := artifactAuthnRequestXML(t, auth.NewID("artifact-authn"))
 	requestXML = []byte(strings.Replace(string(requestXML), ` Destination="https://idp.example/sso"`, "", 1))
-	form := url.Values{"SAMLRequest": {EncodePost(requestXML)}}
-	request := httptest.NewRequest(http.MethodPost, "/sso", strings.NewReader(form.Encode()))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recorder := httptest.NewRecorder()
-	relative.HandleSSO(recorder, request)
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	if _, err := relative.ProcessAuthnRequest(context.Background(), &SSORequest{Encoded: EncodePost(requestXML)}); err == nil {
+		t.Fatal("relative SSO URL accepted")
 	}
 
 	store := &overrideArtifactStore{MemoryStore: NewMemoryStore()}
 	failing, _, _, _ := newArtifactTestIdP(t, func(config *IdentityProviderConfig) { config.Store = store })
 	store.saveErr = errors.New("save failed")
 	requestXML = artifactAuthnRequestXML(t, auth.NewID("artifact-authn"))
-	form = url.Values{"SAMLRequest": {EncodePost(requestXML)}}
-	request = httptest.NewRequest(http.MethodPost, "/sso", strings.NewReader(form.Encode()))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recorder = httptest.NewRecorder()
-	failing.HandleSSO(recorder, request)
-	if recorder.Code != http.StatusBadRequest {
-		t.Fatalf("save failure status = %d body=%s", recorder.Code, recorder.Body.String())
+	if _, err := failing.ProcessAuthnRequest(context.Background(), &SSORequest{Encoded: EncodePost(requestXML)}); err == nil {
+		t.Fatal("save failure accepted")
 	}
 
-	if _, err := artifactRedirectURL("://bad", "AA==", ""); !errors.Is(err, ErrInvalidRecipient) {
+	if _, err := ArtifactRedirectURL("://bad", "AA==", ""); !errors.Is(err, ErrInvalidRecipient) {
 		t.Fatalf("bad ACS error = %v", err)
 	}
 	if nodeAttr(nil, "ID") != "" {

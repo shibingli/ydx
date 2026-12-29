@@ -467,7 +467,7 @@ func TestOIDCHooksAndDisabledOIDC(t *testing.T) {
 	t.Run("exchange hook", func(t *testing.T) {
 		fixture := newOIDCFixture(t)
 		p := fixture.provider("oidc")
-		p.ExchangeHook = func(context.Context, *Provider, *http.Client, string, string) (*Token, error) {
+		p.ExchangeHook = func(context.Context, *Provider, HTTPClient, string, string) (*Token, error) {
 			return &Token{AccessToken: "hook-token", TokenType: "Bearer"}, nil
 		}
 		adapter := newAdapter(p, nil)

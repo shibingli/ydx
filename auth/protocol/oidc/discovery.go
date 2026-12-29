@@ -1,8 +1,6 @@
 package oidc
 
 import (
-	"net/http"
-
 	"github.com/shibingli/ydx/auth/protocol/oauth2"
 	"github.com/shibingli/ydx/auth/token/jose"
 	"github.com/shibingli/ydx/json"
@@ -132,36 +130,16 @@ func (p *Provider) signingAlgs() []string {
 	return out
 }
 
-// Discovery serves the OpenID Provider metadata document. | Discovery 提供 OpenID 提供方元数据文档。
-func (p *Provider) Discovery(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
-	}
-	writeJSON(w, http.StatusOK, p.DiscoveryDocument())
+// DiscoveryDocumentJSON returns the OpenID Provider metadata document encoded as JSON. |
+// DiscoveryDocumentJSON 返回编码为 JSON 的 OpenID 提供方元数据文档。
+func (p *Provider) DiscoveryDocumentJSON() ([]byte, error) {
+	return json.Marshal(p.DiscoveryDocument())
 }
 
-// JWKS serves the published JWK Set. | JWKS 提供发布的 JWK Set。
-func (p *Provider) JWKS(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", "GET")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
-	}
-	// Always project the configured set onto public material here instead of relying on the JOSE
-	// handler: the provider key set also holds the signing private key, and a regression in the
-	// shared publisher must not turn this endpoint into a key-disclosure oracle. Symmetric keys
-	// are omitted entirely because an "oct" key has no public half; serializing "k" would
-	// disclose the HMAC secret. | 在这里始终把配置的密钥集投影为公开材料，而不依赖 JOSE
-	// 处理器：提供方密钥集同时保存签名私钥，共享发布器出现回归时不能让该端点变成密钥泄露
-	// 渠道。对称密钥完全省略，因为 oct 密钥没有公开部分，序列化 k 会泄露 HMAC 密钥。
-	p.publicKeys().Handler().ServeHTTP(w, r)
-}
-
-// publicKeys returns the publication-only projection of the provider key set. | publicKeys 返回
-// 提供方密钥集的公开发布投影。
-func (p *Provider) publicKeys() *jose.KeySet {
+// PublicKeys returns the publication-only projection of the provider key set. Symmetric keys are
+// omitted because an "oct" key has no public half. | PublicKeys 返回提供方密钥集的公开发布投影。
+// 对称密钥被省略，因为 oct 密钥没有公开部分。
+func (p *Provider) PublicKeys() *jose.KeySet {
 	if p == nil || p.keys == nil {
 		return &jose.KeySet{Keys: []*jose.Key{}}
 	}
@@ -175,37 +153,6 @@ func (p *Provider) publicKeys() *jose.KeySet {
 	return out
 }
 
-// writeJSON writes a no-store JSON response. | writeJSON 写入禁止缓存的 JSON 响应。
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	data, err := json.Marshal(value)
-	if err != nil {
-		http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(status)
-	_, _ = w.Write(data)
-}
-
-// writeError writes an OAuth-style JSON error. | writeError 写入 OAuth 风格 JSON 错误。
-func writeError(w http.ResponseWriter, status int, code, description string) {
-	writeJSON(w, status, map[string]string{"error": code, "error_description": description})
-}
-
-// badRequest writes a 400 invalid_request. | badRequest 写入 400 invalid_request。
-func badRequest(w http.ResponseWriter, description string) {
-	writeError(w, http.StatusBadRequest, "invalid_request", description)
-}
-
-// unauthorized writes a 401 invalid_token. | unauthorized 写入 401 invalid_token。
-func unauthorized(w http.ResponseWriter, description string) {
-	w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-	writeError(w, http.StatusUnauthorized, "invalid_token", description)
-}
-
-// invalidConfig converts a configuration error into a server_error response. | invalidConfig 把配置错误转换为 server_error 响应。
-func invalidConfig(w http.ResponseWriter, _ error) {
-	writeError(w, http.StatusInternalServerError, "server_error", "server error | 服务器错误")
-}
+// publicKeys returns the publication-only projection of the provider key set. | publicKeys 返回
+// 提供方密钥集的公开发布投影。
+func (p *Provider) publicKeys() *jose.KeySet { return p.PublicKeys() }

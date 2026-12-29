@@ -14,8 +14,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -24,7 +22,6 @@ import (
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/base64"
 	"github.com/shibingli/ydx/guomi"
-	"github.com/shibingli/ydx/router"
 	"github.com/shibingli/ydx/xml"
 )
 
@@ -401,7 +398,7 @@ func TestSignedSSOEndToEnd(t *testing.T) {
 		EntityID:             "https://idp.example/metadata",
 		SSOURL:               "https://idp.example/sso",
 		Store:                NewMemoryStore(),
-		Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+		Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 			return &auth.Principal{Subject: "user-1", Email: "alice@example.com", DisplayName: "Alice", AuthTime: samlTestNow}, nil
 		}),
 		Signer:        &XMLDSigSigner{PrivateKey: key, Certificate: cert, Exclusive: true, InclusiveNamespaces: []string{"saml", "samlp"}},
@@ -417,29 +414,27 @@ func TestSignedSSOEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idp: %v", err)
 	}
-	ssoReq := httptest.NewRequest(http.MethodGet, parsed.String(), nil)
-	w := httptest.NewRecorder()
-	idp.HandleSSO(w, ssoReq)
-	if w.Code != http.StatusOK {
-		t.Fatalf("sso status = %d body=%s", w.Code, w.Body.String())
-	}
-	responseValue := extractHiddenValue(w.Body.String(), "SAMLResponse")
-	if responseValue == "" {
-		t.Fatalf("missing SAMLResponse: %s", w.Body.String())
-	}
-	responseXML, err := DecodePost(responseValue)
+	ssoQuery := parsed.Query()
+	ssoResult, err := idp.ProcessAuthnRequest(context.Background(), &SSORequest{
+		Encoded:    ssoQuery.Get("SAMLRequest"),
+		RelayState: "relay-1",
+		Redirect:   true,
+		RawQuery:   parsed.RawQuery,
+	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("sso: %v", err)
 	}
+	if ssoResult.Action != SSOActionRespond || len(ssoResult.Document) == 0 {
+		t.Fatalf("sso result = %+v", ssoResult)
+	}
+	responseXML := ssoResult.Document
 	if !bytes.Contains(responseXML, []byte("ds:Signature")) {
 		t.Fatalf("response is not signature-prefixed: %s", responseXML)
 	}
-	acsReq := httptest.NewRequest(http.MethodPost, "/acs", strings.NewReader(url.Values{
-		"SAMLResponse": {responseValue},
-		"RelayState":   {"relay-1"},
-	}.Encode()))
-	acsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	result, err := sp.ParseResponse(acsReq)
+	result, err := sp.ProcessResponse(context.Background(), &ACSRequest{
+		Response:   EncodePost(responseXML),
+		RelayState: "relay-1",
+	})
 	if err != nil {
 		t.Fatalf("parse signed response: %v", err)
 	}
@@ -488,82 +483,65 @@ func TestHandleSSOErrorPaths(t *testing.T) {
 		}
 		return EncodePost(data)
 	}
-	post := func(value string) *http.Request {
-		r := httptest.NewRequest(http.MethodPost, "/sso", strings.NewReader(url.Values{"SAMLRequest": {value}}.Encode()))
-		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		return r
-	}
-	alice := AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+	alice := AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 		return &auth.Principal{Subject: "alice", Email: "alice@example.com"}, nil
 	})
+	process := func(t *testing.T, idp *IdentityProvider, value string) (*SSOResult, error) {
+		t.Helper()
+		return idp.ProcessAuthnRequest(context.Background(), &SSORequest{Encoded: value})
+	}
+	responseStatus := func(t *testing.T, result *SSOResult) string {
+		t.Helper()
+		response, err := ParseResponse(result.Document)
+		if err != nil || response.Status == nil || response.Status.StatusCode == nil {
+			t.Fatalf("response status = %+v err=%v", response, err)
+		}
+		return response.Status.StatusCode.StatusCode.Value
+	}
 
 	idp := newIDP(alice, nil)
-	w := httptest.NewRecorder()
-	idp.HandleSSO(w, post(requestXML(nil)))
-	if w.Code != http.StatusOK || extractHiddenValue(w.Body.String(), "SAMLResponse") == "" {
-		t.Fatalf("happy sso status = %d", w.Code)
+	result, err := process(t, idp, requestXML(nil))
+	if err != nil || result.Action != SSOActionRespond || len(result.Document) == 0 {
+		t.Fatalf("happy sso result = %+v err=%v", result, err)
 	}
 
 	idp = newIDP(alice, nil)
-	w = httptest.NewRecorder()
-	idp.HandleSSO(w, post(requestXML(func(r *AuthnRequest) { r.ProtocolBinding = BindingHTTPRedirect })))
-	responseXML, err := DecodePost(extractHiddenValue(w.Body.String(), "SAMLResponse"))
-	if err != nil || !bytes.Contains(responseXML, []byte(StatusRequestUnsupported)) {
-		t.Fatalf("binding rejection response = %s err=%v", w.Body.String(), err)
+	result, err = process(t, idp, requestXML(func(r *AuthnRequest) { r.ProtocolBinding = BindingHTTPRedirect }))
+	if err != nil || responseStatus(t, result) != StatusRequestUnsupported {
+		t.Fatalf("binding rejection result = %+v err=%v", result, err)
 	}
 
 	idp = newIDP(alice, nil)
-	w = httptest.NewRecorder()
-	idp.HandleSSO(w, post(requestXML(func(r *AuthnRequest) { r.AssertionConsumerServiceURL = "javascript:alert(1)" })))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("bad ACS status = %d", w.Code)
+	if _, err := process(t, idp, requestXML(func(r *AuthnRequest) { r.AssertionConsumerServiceURL = "javascript:alert(1)" })); err == nil {
+		t.Fatal("bad ACS accepted")
 	}
 
-	idp = newIDP(AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+	idp = newIDP(AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 		return nil, ErrLoginRequired
 	}), nil)
-	w = httptest.NewRecorder()
-	idp.HandleSSO(w, post(requestXML(nil)))
-	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "return_to=") {
-		t.Fatalf("login redirect status = %d location=%q", w.Code, w.Header().Get("Location"))
+	result, err = process(t, idp, requestXML(nil))
+	if err != nil || result.Action != SSOActionLogin {
+		t.Fatalf("login result = %+v err=%v", result, err)
 	}
 
-	w = httptest.NewRecorder()
-	idp.HandleSSO(w, post(requestXML(func(r *AuthnRequest) { r.IsPassive = true })))
-	responseXML, err = DecodePost(extractHiddenValue(w.Body.String(), "SAMLResponse"))
-	if err != nil || !bytes.Contains(responseXML, []byte(StatusNoPassive)) {
-		t.Fatalf("passive response = %s err=%v", w.Body.String(), err)
-	}
-
-	idp = newIDP(alice, func(c *IdentityProviderConfig) {
-		c.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-			w.WriteHeader(http.StatusTeapot)
-			_, _ = w.Write([]byte(err.Error()))
-		}
-	})
-	w = httptest.NewRecorder()
-	idp.HandleSSO(w, post("not-base64"))
-	if w.Code != http.StatusTeapot {
-		t.Fatalf("error handler status = %d", w.Code)
+	result, err = process(t, idp, requestXML(func(r *AuthnRequest) { r.IsPassive = true }))
+	if err != nil || responseStatus(t, result) != StatusNoPassive {
+		t.Fatalf("passive result = %+v err=%v", result, err)
 	}
 
 	idp = newIDP(alice, func(c *IdentityProviderConfig) { c.WantAuthnRequestsSigned = true })
-	w = httptest.NewRecorder()
-	idp.HandleSSO(w, post(requestXML(nil)))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("signed request required status = %d", w.Code)
+	if _, err := process(t, idp, requestXML(nil)); err == nil {
+		t.Fatal("unsigned request accepted for signed-only IdP")
 	}
 
-	idp = newIDP(AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+	idp = newIDP(AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 		return &auth.Principal{Subject: "alice", ACR: AuthnContextPassword}, nil
 	}), nil)
-	w = httptest.NewRecorder()
-	idp.HandleSSO(w, post(requestXML(func(r *AuthnRequest) {
+	result, err = process(t, idp, requestXML(func(r *AuthnRequest) {
 		r.RequestedAuthnContext = &RequestedAuthnContext{Comparison: "exact", AuthnContextClassRef: []string{AuthnContextPasswordProtectedTransport}}
-	})))
-	responseXML, err = DecodePost(extractHiddenValue(w.Body.String(), "SAMLResponse"))
-	if err != nil || !bytes.Contains(responseXML, []byte(StatusNoAuthnContext)) {
-		t.Fatalf("authn context response = %s err=%v", w.Body.String(), err)
+	}))
+	if err != nil || responseStatus(t, result) != StatusNoAuthnContext {
+		t.Fatalf("authn context result = %+v err=%v", result, err)
 	}
 }
 
@@ -615,7 +593,7 @@ func TestSignedSLOEndToEnd(t *testing.T) {
 		SSOURL:               "https://idp.example/sso",
 		SLOURL:               "https://idp.example/slo",
 		Store:                NewMemoryStore(),
-		Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+		Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 			return &auth.Principal{Subject: "alice"}, nil
 		}),
 		SPResolver:        staticResolver{metadata: spMetadata},
@@ -647,32 +625,28 @@ func TestSignedSLOEndToEnd(t *testing.T) {
 	if parsed.Query().Get("Signature") == "" {
 		t.Fatalf("logout request is not signed: %s", logoutURL)
 	}
-	w := httptest.NewRecorder()
-	idp.HandleSLO(w, httptest.NewRequest(http.MethodGet, parsed.String(), nil))
-	if w.Code != http.StatusFound {
-		t.Fatalf("idp slo status = %d body=%s", w.Code, w.Body.String())
-	}
-	location, err := url.Parse(w.Header().Get("Location"))
+	idpResult, err := idp.ProcessLogout(context.Background(), logoutMessageFromURL(parsed))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("idp slo: %v", err)
 	}
+	if !idpResult.Redirect || idpResult.Destination == "" || len(idpResult.Document) == 0 {
+		t.Fatalf("idp slo result = %+v", idpResult)
+	}
+	location := signedLogoutRedirect(t, idpResult.Destination, idpResult.Document, idpResult.RelayState, key, SigAlgRSASHA256)
 	if location.Query().Get("SAMLResponse") == "" || location.Query().Get("Signature") == "" {
 		t.Fatalf("logout response location = %s", location)
 	}
 	if _, err := idp.Store().GetSession(context.Background(), "session-1"); err == nil {
 		t.Fatal("idp session was not terminated")
 	}
-	w = httptest.NewRecorder()
-	sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, location.String(), nil))
-	if w.Code != http.StatusOK || w.Body.String() != "logged out" {
-		t.Fatalf("sp slo status = %d body=%s", w.Code, w.Body.String())
+	spResult, err := sp.ProcessLogout(context.Background(), logoutMessageFromURL(location))
+	if err != nil || !spResult.Complete {
+		t.Fatalf("sp slo result = %+v err=%v", spResult, err)
 	}
 
 	// A replayed LogoutResponse must be rejected. | 重放的 LogoutResponse 必须被拒绝。
-	w = httptest.NewRecorder()
-	sp.HandleSLO(w, httptest.NewRequest(http.MethodGet, location.String(), nil))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("replayed logout response status = %d", w.Code)
+	if _, err := sp.ProcessLogout(context.Background(), logoutMessageFromURL(location)); err == nil {
+		t.Fatal("replayed logout response accepted")
 	}
 }
 
@@ -704,31 +678,23 @@ func TestIdPInitiatedSLOAndPartialLogout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	post := func() *http.Request {
-		r := httptest.NewRequest(http.MethodPost, "/slo", strings.NewReader(url.Values{"SAMLRequest": {EncodePost(document)}}.Encode()))
-		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		return r
-	}
-	w := httptest.NewRecorder()
-	sp.HandleSLO(w, post())
-	if w.Code != http.StatusOK {
-		t.Fatalf("partial logout status = %d body=%s", w.Code, w.Body.String())
-	}
-	responseXML, err := DecodePost(extractHiddenValue(w.Body.String(), "SAMLResponse"))
+	message := &LogoutMessage{Request: EncodePost(document)}
+	result, err := sp.ProcessLogout(context.Background(), message)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("partial logout: %v", err)
 	}
-	response, err := DecodeLogoutResponse(responseXML)
+	if !result.Partial || len(result.Document) == 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	response, err := DecodeLogoutResponse(result.Document)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if response.Status == nil || response.Status.StatusCode == nil || response.Status.StatusCode.StatusCode == nil || response.Status.StatusCode.StatusCode.Value != StatusPartialLogout {
 		t.Fatalf("status = %+v", response.Status)
 	}
-	w = httptest.NewRecorder()
-	sp.HandleSLO(w, post())
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("replayed logout request status = %d", w.Code)
+	if _, err := sp.ProcessLogout(context.Background(), message); err == nil {
+		t.Fatal("replayed logout request accepted")
 	}
 }
 
@@ -992,10 +958,8 @@ func TestPostFormAndHTML(t *testing.T) {
 	if !strings.Contains(html, `value="ab&#34;cd"`) || !strings.Contains(html, `value="re&lt;lay"`) {
 		t.Fatalf("values not escaped: %s", html)
 	}
-	w := httptest.NewRecorder()
-	WritePostForm(w, "https://idp.example/sso", "SAMLResponse", "value", "")
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `name="SAMLResponse"`) {
-		t.Fatalf("write form = %d %s", w.Code, w.Body.String())
+	if !strings.Contains(html, `name="SAMLRequest"`) {
+		t.Fatalf("parameter missing: %s", html)
 	}
 }
 
@@ -1316,18 +1280,9 @@ func TestValidateResponseWithoutStoreAndSignature(t *testing.T) {
 	}
 }
 
-// samlFormPost builds a form-encoded POST request used by ACS tests. | samlFormPost 构建 ACS 测试
-// 使用的表单编码 POST 请求。
-func samlFormPost(t *testing.T, path, body string) *http.Request {
-	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return r
-}
-
-// TestServiceProviderConstructorsAndHandlers covers config defaults and HTTP handlers. |
-// TestServiceProviderConstructorsAndHandlers 覆盖配置默认值与 HTTP 处理程序。
-func TestServiceProviderConstructorsAndHandlers(t *testing.T) {
+// TestServiceProviderConstructors covers config defaults and metadata. | TestServiceProviderConstructors
+// 覆盖配置默认值与元数据。
+func TestServiceProviderConstructors(t *testing.T) {
 	if _, err := NewServiceProvider(ServiceProviderConfig{}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("empty config error = %v", err)
 	}
@@ -1349,45 +1304,13 @@ func TestServiceProviderConstructorsAndHandlers(t *testing.T) {
 	if sp.Config().NameIDFormat != NameIDUnspecified || sp.Config().ProtocolBinding != BindingHTTPPost || sp.Config().AuthnRequestTTL != 10*time.Minute {
 		t.Fatalf("defaults = %+v", sp.Config())
 	}
-	if server := sp.HTTPHandler("/saml"); server == nil {
-		t.Fatal("nil HTTP handler")
-	}
 	metadataXML, err := sp.MetadataXML()
 	if err != nil || !bytes.Contains(metadataXML, []byte("https://sp.example/metadata")) {
 		t.Fatalf("sp metadata = %s err=%v", metadataXML, err)
 	}
-	w := httptest.NewRecorder()
-	sp.MetadataHandler(w, httptest.NewRequest(http.MethodGet, "/saml/metadata", nil))
-	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("EntityDescriptor")) {
-		t.Fatalf("metadata handler = %d %s", w.Code, w.Body.String())
-	}
 
-	success := false
 	idpInitiated := EncodePost([]byte(strings.ReplaceAll(samlValidResponse(time.Now().UTC()), ` InResponseTo="req-1"`, "")))
-	sp, err = NewServiceProvider(ServiceProviderConfig{
-		EntityID:          "https://sp.example/metadata",
-		ACSURL:            "https://sp.example/saml/acs",
-		IDPMetadata:       testMetadata(),
-		AllowIDPInitiated: true,
-		AllowUnsigned:     true,
-		SuccessHandler: func(w http.ResponseWriter, _ *http.Request, result *ValidationResult) {
-			success = result != nil
-			w.WriteHeader(http.StatusAccepted)
-		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(err.Error()))
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w = httptest.NewRecorder()
-	sp.ACS(w, samlFormPost(t, "/acs", url.Values{"SAMLResponse": {idpInitiated}}.Encode()))
-	if w.Code != http.StatusAccepted || !success {
-		t.Fatalf("success handler status = %d success=%v body=%s", w.Code, success, w.Body.String())
-	}
-	sp, err = NewServiceProvider(ServiceProviderConfig{
+	idpSP, err := NewServiceProvider(ServiceProviderConfig{
 		EntityID:          "https://sp.example/metadata",
 		ACSURL:            "https://sp.example/saml/acs",
 		IDPMetadata:       testMetadata(),
@@ -1397,52 +1320,31 @@ func TestServiceProviderConstructorsAndHandlers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w = httptest.NewRecorder()
-	sp.ACS(w, samlFormPost(t, "/acs", url.Values{"SAMLResponse": {idpInitiated}}.Encode()))
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"subject":"alice@example.com"`) {
-		t.Fatalf("default ACS = %d %s", w.Code, w.Body.String())
+	result, err := idpSP.ProcessResponse(context.Background(), &ACSRequest{Response: idpInitiated})
+	if err != nil || result.Principal.Subject != "alice@example.com" {
+		t.Fatalf("idp-initiated result = %+v err=%v", result, err)
 	}
-	w = httptest.NewRecorder()
-	sp.ACS(w, samlFormPost(t, "/acs", ""))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("missing response status = %d", w.Code)
+	if _, err := idpSP.ProcessResponse(context.Background(), &ACSRequest{}); err == nil {
+		t.Fatal("missing response accepted")
 	}
-	handled := false
-	sp, err = NewServiceProvider(ServiceProviderConfig{
-		EntityID:    "https://sp.example/metadata",
-		ACSURL:      "https://sp.example/saml/acs",
-		IDPMetadata: testMetadata(),
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-			handled = true
-			w.WriteHeader(http.StatusForbidden)
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	w = httptest.NewRecorder()
-	sp.ACS(w, samlFormPost(t, "/acs", ""))
-	if w.Code != http.StatusForbidden || !handled {
-		t.Fatalf("error handler status = %d handled=%v", w.Code, handled)
-	}
-	if _, err := sp.AuthnRequestURL(""); err != nil {
+	if _, err := idpSP.AuthnRequestURL(""); err != nil {
 		t.Fatalf("authn url without relay: %v", err)
 	}
 	noSSO := testMetadata()
 	noSSO.IDPSSODescriptor.SingleSignOnService = nil
-	sp, err = NewServiceProvider(ServiceProviderConfig{EntityID: "x", ACSURL: "https://sp.example/acs", IDPMetadata: noSSO})
+	noSSOSP, err := NewServiceProvider(ServiceProviderConfig{EntityID: "x", ACSURL: "https://sp.example/acs", IDPMetadata: noSSO})
 	if err != nil {
 		t.Fatalf("sp without sso: %v", err)
 	}
-	if _, err := sp.AuthnRequestURL(""); !errors.Is(err, ErrInvalidMetadata) {
+	if _, err := noSSOSP.AuthnRequestURL(""); !errors.Is(err, ErrInvalidMetadata) {
 		t.Fatalf("missing sso error = %v", err)
 	}
 }
 
-// TestIdentityProviderConstructorsAndHandlers covers IdP config defaults and metadata handlers. |
-// TestIdentityProviderConstructorsAndHandlers 覆盖 IdP 配置默认值与元数据处理程序。
-func TestIdentityProviderConstructorsAndHandlers(t *testing.T) {
-	authenticator := AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+// TestIdentityProviderConstructors covers IdP config defaults and metadata. |
+// TestIdentityProviderConstructors 覆盖 IdP 配置默认值与元数据。
+func TestIdentityProviderConstructors(t *testing.T) {
+	authenticator := AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 		return &auth.Principal{Subject: "alice"}, nil
 	})
 	if _, err := NewIdentityProvider(IdentityProviderConfig{}); !errors.Is(err, ErrInvalidConfig) {
@@ -1469,15 +1371,7 @@ func TestIdentityProviderConstructorsAndHandlers(t *testing.T) {
 	if err != nil || !bytes.Contains(metadataXML, []byte(NamespaceProtocol)) {
 		t.Fatalf("idp metadata = %s err=%v", metadataXML, err)
 	}
-	w := httptest.NewRecorder()
-	idp.MetadataHandler(w, httptest.NewRequest(http.MethodGet, "/saml/metadata", nil))
-	if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("EntityDescriptor")) {
-		t.Fatalf("idp metadata handler = %d", w.Code)
-	}
-	if idp.HTTPHandler("/saml") == nil {
-		t.Fatal("nil idp HTTP handler")
-	}
-	if _, _, _, err := idp.ParseAuthnRequest(httptest.NewRequest(http.MethodGet, "/sso", nil)); err == nil {
+	if _, _, err := idp.ParseAuthnRequestMessage(context.Background(), &SSORequest{}); err == nil {
 		t.Fatal("missing SAMLRequest accepted")
 	}
 }
@@ -1501,73 +1395,27 @@ func TestParseResponseAndRequestHelpers(t *testing.T) {
 	}
 }
 
-// TestReadSLOMessageBindings covers POST/GET logout message reading. |
-// TestReadSLOMessageBindings 覆盖 POST/GET 登出消息读取。
+// TestReadSLOMessageBindings covers POST/GET logout message decoding. |
+// TestReadSLOMessageBindings 覆盖 POST/GET 登出消息解码。
 func TestReadSLOMessageBindings(t *testing.T) {
 	document := []byte(`<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="l1"/>`)
-	post := httptest.NewRequest(http.MethodPost, "/slo", strings.NewReader(url.Values{"SAMLRequest": {EncodePost(document)}, "RelayState": {"r"}}.Encode()))
-	post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	raw, relay, isRequest, redirect, err := readSLOMessage(post)
-	if err != nil || !isRequest || redirect || relay != "r" || !bytes.Equal(raw, document) {
-		t.Fatalf("post read = %q relay=%q request=%v redirect=%v err=%v", raw, relay, isRequest, redirect, err)
+	raw, isRequest, err := decodeLogoutMessage(&LogoutMessage{Request: EncodePost(document), RelayState: "r"})
+	if err != nil || !isRequest || !bytes.Equal(raw, document) {
+		t.Fatalf("post read = %q request=%v err=%v", raw, isRequest, err)
 	}
 	encoded, err := EncodeRedirect(document)
 	if err != nil {
 		t.Fatal(err)
 	}
-	get := httptest.NewRequest(http.MethodGet, "/slo?SAMLResponse="+url.QueryEscape(encoded), nil)
-	_, _, isRequest, redirect, err = readSLOMessage(get)
-	if err != nil || isRequest || !redirect {
-		t.Fatalf("get read request=%v redirect=%v err=%v", isRequest, redirect, err)
+	raw, isRequest, err = decodeLogoutMessage(&LogoutMessage{Response: encoded, Redirect: true})
+	if err != nil || isRequest || !bytes.Equal(raw, document) {
+		t.Fatalf("get read request=%v err=%v", isRequest, err)
 	}
-	if _, _, _, _, err := readSLOMessage(httptest.NewRequest(http.MethodPost, "/slo", strings.NewReader(""))); err == nil {
+	if _, _, err := decodeLogoutMessage(&LogoutMessage{}); err == nil {
 		t.Fatal("missing message accepted")
 	}
-	if _, _, _, _, err := readSLOMessage(nil); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("nil request error = %v", err)
-	}
-}
-
-// TestRegisterAndFormParseErrors covers router mounts and malformed forms. |
-// TestRegisterAndFormParseErrors 覆盖路由挂载与畸形表单。
-func TestRegisterAndFormParseErrors(t *testing.T) {
-	authenticator := AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
-		return &auth.Principal{Subject: "alice"}, nil
-	})
-	idp, err := NewIdentityProvider(IdentityProviderConfig{EntityID: "https://idp.example/metadata", SSOURL: "https://idp.example/sso", Authenticator: authenticator})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sp, err := NewServiceProvider(ServiceProviderConfig{EntityID: "https://sp.example/metadata", ACSURL: "https://sp.example/saml/acs", IDPMetadata: testMetadata()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := router.New()
-	idpConfig := idp.Config()
-	r.HandleRaw(http.MethodGet, idpConfig.SSOPath, idp.HandleSSO)
-	r.HandleRaw(http.MethodPost, idpConfig.SSOPath, idp.HandleSSO)
-	r.HandleRaw(http.MethodGet, idpConfig.SLOPath, idp.HandleSLO)
-	r.HandleRaw(http.MethodPost, idpConfig.SLOPath, idp.HandleSLO)
-	r.HandleRaw(http.MethodPost, idpConfig.ARSPath, idp.HandleArtifactResolution)
-	r.HandleRaw(http.MethodGet, idpConfig.MetadataPath, idp.MetadataHandler)
-	spRouter := router.New()
-	spConfig := sp.Config()
-	spRouter.HandleRaw(http.MethodPost, spConfig.ACSPath, sp.ACS)
-	spRouter.HandleRaw(http.MethodGet, spConfig.ACSPath, sp.ACS)
-	spRouter.HandleRaw(http.MethodGet, spConfig.MetadataPath, sp.MetadataHandler)
-	spRouter.HandleRaw(http.MethodGet, spConfig.SLOPath, sp.HandleSLO)
-	spRouter.HandleRaw(http.MethodPost, spConfig.SLOPath, sp.HandleSLO)
-	for server, path := range map[*router.Router]string{r: "/saml/metadata", spRouter: "/saml/metadata"} {
-		w := httptest.NewRecorder()
-		server.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
-		if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte("EntityDescriptor")) {
-			t.Fatalf("register %s status = %d", path, w.Code)
-		}
-	}
-	w := httptest.NewRecorder()
-	sp.ACS(w, samlFormPost(t, "/acs", "SAMLResponse=%zz"))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("malformed form status = %d", w.Code)
+	if _, _, err := decodeLogoutMessage(nil); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("nil message error = %v", err)
 	}
 }
 
@@ -1592,18 +1440,17 @@ func TestSPLogoutResponseValidation(t *testing.T) {
 		}
 		return sp
 	}
-	deliver := func(t *testing.T, sp *ServiceProvider, document []byte, relayState string) int {
+	deliver := func(t *testing.T, sp *ServiceProvider, document []byte, relayState string) error {
 		t.Helper()
-		w := httptest.NewRecorder()
-		sp.HandleSLO(w, samlFormPost(t, "/slo", url.Values{"SAMLResponse": {EncodePost(document)}, "RelayState": {relayState}}.Encode()))
-		return w.Code
+		_, err := sp.ProcessLogout(context.Background(), &LogoutMessage{Response: EncodePost(document), RelayState: relayState})
+		return err
 	}
 	valid, err := EncodeLogoutResponse("https://idp.example/metadata", "https://sp.example/slo", "logout-1", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status := deliver(t, newSP(t), valid, "relay-1"); status != http.StatusOK {
-		t.Fatalf("valid logout response status = %d", status)
+	if err := deliver(t, newSP(t), valid, "relay-1"); err != nil {
+		t.Fatalf("valid logout response: %v", err)
 	}
 	response := func(mutate func(*LogoutResponse)) []byte {
 		decoded, err := DecodeLogoutResponse(valid)
@@ -1639,8 +1486,8 @@ func TestSPLogoutResponseValidation(t *testing.T) {
 			if tc.configure != nil {
 				tc.configure(&sp.config)
 			}
-			if status := deliver(t, sp, tc.document, tc.relay); status != http.StatusBadRequest {
-				t.Fatalf("status = %d, want 400", status)
+			if err := deliver(t, sp, tc.document, tc.relay); err == nil {
+				t.Fatal("invalid logout response accepted")
 			}
 		})
 	}
@@ -1663,7 +1510,7 @@ func TestIdPLogoutResponseHandling(t *testing.T) {
 			SSOURL:              "https://idp.example/sso",
 			SLOURL:              "https://idp.example/slo",
 			Store:               NewMemoryStore(),
-			Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+			Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 				return &auth.Principal{Subject: "alice"}, nil
 			}),
 		})
@@ -1679,24 +1526,23 @@ func TestIdPLogoutResponseHandling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deliver := func(t *testing.T, idp *IdentityProvider, document []byte, relayState string) int {
+	deliver := func(t *testing.T, idp *IdentityProvider, document []byte, relayState string) error {
 		t.Helper()
-		w := httptest.NewRecorder()
-		idp.HandleSLO(w, samlFormPost(t, "/slo", url.Values{"SAMLResponse": {EncodePost(document)}, "RelayState": {relayState}}.Encode()))
-		return w.Code
+		_, err := idp.ProcessLogout(context.Background(), &LogoutMessage{Response: EncodePost(document), RelayState: relayState})
+		return err
 	}
-	if status := deliver(t, newIDP(t), valid, ""); status != http.StatusOK {
-		t.Fatalf("valid IdP logout response status = %d", status)
+	if err := deliver(t, newIDP(t), valid, ""); err != nil {
+		t.Fatalf("valid IdP logout response: %v", err)
 	}
 	withRequest, err := EncodeLogoutResponse("https://sp.example/metadata", "https://idp.example/slo", "idp-logout-1", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status := deliver(t, newIDP(t), withRequest, "relay-1"); status != http.StatusOK {
-		t.Fatalf("correlated IdP logout response status = %d", status)
+	if err := deliver(t, newIDP(t), withRequest, "relay-1"); err != nil {
+		t.Fatalf("correlated IdP logout response: %v", err)
 	}
-	if status := deliver(t, newIDP(t), withRequest, "other"); status != http.StatusBadRequest {
-		t.Fatalf("relay mismatch status = %d", status)
+	if err := deliver(t, newIDP(t), withRequest, "other"); err == nil {
+		t.Fatal("relay mismatch accepted")
 	}
 	response := func(mutate func(*LogoutResponse)) []byte {
 		decoded, err := DecodeLogoutResponse(valid)
@@ -1722,8 +1568,8 @@ func TestIdPLogoutResponseHandling(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if status := deliver(t, newIDP(t), tc.document, ""); status != http.StatusBadRequest {
-				t.Fatalf("status = %d, want 400", status)
+			if err := deliver(t, newIDP(t), tc.document, ""); err == nil {
+				t.Fatal("invalid IdP logout response accepted")
 			}
 		})
 	}
@@ -1750,7 +1596,7 @@ func TestIdPLogoutRequestRejections(t *testing.T) {
 			SSOURL:              "https://idp.example/sso",
 			SLOURL:              "https://idp.example/slo",
 			Store:               NewMemoryStore(),
-			Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+			Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 				return &auth.Principal{Subject: "alice"}, nil
 			}),
 			SPResolver: resolver,
@@ -1783,14 +1629,13 @@ func TestIdPLogoutRequestRejections(t *testing.T) {
 		}
 		return document
 	}
-	deliver := func(t *testing.T, idp *IdentityProvider, document []byte) int {
+	deliver := func(t *testing.T, idp *IdentityProvider, document []byte) error {
 		t.Helper()
-		w := httptest.NewRecorder()
-		idp.HandleSLO(w, samlFormPost(t, "/slo", url.Values{"SAMLRequest": {EncodePost(document)}}.Encode()))
-		return w.Code
+		_, err := idp.ProcessLogout(context.Background(), &LogoutMessage{Request: EncodePost(document)})
+		return err
 	}
-	if status := deliver(t, newIDP(t, nil), request(nil)); status != http.StatusOK {
-		t.Fatalf("valid logout request status = %d", status)
+	if err := deliver(t, newIDP(t, nil), request(nil)); err != nil {
+		t.Fatalf("valid logout request: %v", err)
 	}
 	cases := []struct {
 		name      string
@@ -1810,8 +1655,8 @@ func TestIdPLogoutRequestRejections(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if status := deliver(t, newIDP(t, tc.configure), tc.document); status != http.StatusBadRequest {
-				t.Fatalf("status = %d, want 400", status)
+			if err := deliver(t, newIDP(t, tc.configure), tc.document); err == nil {
+				t.Fatal("invalid logout request accepted")
 			}
 		})
 	}
@@ -1840,7 +1685,7 @@ func TestIdPLogoutRejectsUnsignedByDefault(t *testing.T) {
 			Store:                store,
 			SPResolver:           resolver,
 			AllowUnsignedLogout:  allowUnsigned,
-			Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+			Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 				return &auth.Principal{Subject: "alice"}, nil
 			}),
 		}
@@ -1874,24 +1719,23 @@ func TestIdPLogoutRejectsUnsignedByDefault(t *testing.T) {
 		}
 		return document
 	}
-	deliver := func(t *testing.T, idp *IdentityProvider, document []byte) int {
+	deliver := func(t *testing.T, idp *IdentityProvider, document []byte) error {
 		t.Helper()
-		w := httptest.NewRecorder()
-		idp.HandleSLO(w, samlFormPost(t, "/slo", url.Values{"SAMLRequest": {EncodePost(document)}}.Encode()))
-		return w.Code
+		_, err := idp.ProcessLogout(context.Background(), &LogoutMessage{Request: EncodePost(document)})
+		return err
 	}
 
 	idp, store := newIDP(t, false)
-	if status := deliver(t, idp, request("unsigned-default")); status != http.StatusBadRequest {
-		t.Fatalf("unsigned default status = %d, want 400", status)
+	if err := deliver(t, idp, request("unsigned-default")); err == nil {
+		t.Fatal("unsigned default accepted")
 	}
 	if _, err := store.GetSession(context.Background(), "session-unsigned"); err != nil {
 		t.Fatalf("rejected unsigned logout removed the session: %v", err)
 	}
 
 	idp, store = newIDP(t, true)
-	if status := deliver(t, idp, request("unsigned-allowed")); status != http.StatusOK {
-		t.Fatalf("explicit unsigned status = %d, want 200", status)
+	if err := deliver(t, idp, request("unsigned-allowed")); err != nil {
+		t.Fatalf("explicit unsigned: %v", err)
 	}
 	if _, err := store.GetSession(context.Background(), "session-unsigned"); err == nil {
 		t.Fatal("explicit unsigned logout kept the session")

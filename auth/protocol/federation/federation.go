@@ -2,7 +2,6 @@ package federation
 
 import (
 	"context"
-	"net/http"
 	"strings"
 	"time"
 
@@ -166,11 +165,11 @@ type AuthURLHook func(p *Provider, state, nonce, verifier string) (string, error
 
 // ExchangeHook redeems an authorization code with provider-specific transport and
 // response handling. | ExchangeHook 使用提供方专用传输与响应处理兑换授权码。
-type ExchangeHook func(ctx context.Context, p *Provider, client *http.Client, code, verifier string) (*Token, error)
+type ExchangeHook func(ctx context.Context, p *Provider, client HTTPClient, code, verifier string) (*Token, error)
 
 // UserInfoHook fetches and maps a provider-specific UserInfo response. | UserInfoHook
 // 获取并映射提供方专用 UserInfo 响应。
-type UserInfoHook func(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error)
+type UserInfoHook func(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error)
 
 // ProviderAdapter implements one provider's authorization flow. Built-in adapters are
 // selected automatically; a Provider may instead install a complete custom adapter. |
@@ -256,7 +255,7 @@ type Provider struct {
 	// such as Alipay. | PrivateKey 是用于请求签名提供方（如支付宝）的 PEM 或 base64 DER 私钥。
 	PrivateKey string
 	// HTTPClient overrides the broker HTTP client for this provider. | HTTPClient 为此提供方覆盖代理 HTTP 客户端。
-	HTTPClient *http.Client
+	HTTPClient HTTPClient
 	// AuthURLHook overrides authorization URL construction. | AuthURLHook 覆盖授权 URL 构建。
 	AuthURLHook AuthURLHook
 	// ExchangeHook overrides token exchange. | ExchangeHook 覆盖令牌兑换。
@@ -319,7 +318,7 @@ type ProviderConfig struct {
 	// PrivateKey is used by request-signing providers. | PrivateKey 供请求签名提供方使用。
 	PrivateKey string
 	// HTTPClient overrides the broker HTTP client. | HTTPClient 覆盖代理 HTTP 客户端。
-	HTTPClient *http.Client
+	HTTPClient HTTPClient
 	// Extra carries provider-specific settings. | Extra 保存提供方专用设置。
 	Extra map[string]string
 	// AuthParams are additional authorization query parameters. | AuthParams 是附加授权查询参数。
@@ -378,7 +377,7 @@ func WithEndpoints(endpoints Endpoints) ProviderOption {
 
 // WithHTTPClient returns an option replacing the provider HTTP client. | WithHTTPClient
 // 返回替换提供方 HTTP 客户端的选项。
-func WithHTTPClient(client *http.Client) ProviderOption {
+func WithHTTPClient(client HTTPClient) ProviderOption {
 	return func(p *Provider) {
 		if p != nil {
 			p.HTTPClient = client

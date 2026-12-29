@@ -47,7 +47,7 @@ func artifactSuccessHandler(calls *atomic.Int32) http.HandlerFunc {
 			http.Error(w, "bad artifact resolve", http.StatusBadRequest)
 			return
 		}
-		writeSOAPPayloadVersion(w, version, response)
+		writeTestSOAPPayload(w, version, response)
 	}
 }
 
@@ -57,7 +57,7 @@ func artifactFaultHandler(calls *atomic.Int32) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		_, _ = io.Copy(io.Discard, r.Body)
-		writeSOAPFault(w, http.StatusInternalServerError, "soap:Server", "endpoint failed")
+		writeTestSOAPFault(w, SOAPVersion11, http.StatusInternalServerError, "soap:Server", "endpoint failed")
 	}
 }
 

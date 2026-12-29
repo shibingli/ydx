@@ -242,6 +242,19 @@ func (f *Fault) Error() string {
 // RequestSecurityTokenResponse is one WS-Trust token response. | RequestSecurityTokenResponse 是一个
 // WS-Trust 令牌响应。
 type RequestSecurityTokenResponse struct {
+	// AppliesTo identifies the token audience. | AppliesTo 标识令牌受众。
+	AppliesTo *AppliesTo `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 AppliesTo,omitempty"`
+	// Lifetime bounds the issued token. | Lifetime 限定已签发令牌的有效期。
+	Lifetime *Lifetime `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 Lifetime,omitempty"`
+	// RequestedSecurityToken carries the issued token. | RequestedSecurityToken 携带已签发令牌。
+	RequestedSecurityToken *RequestedSecurityToken `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestedSecurityToken,omitempty"`
+	// RequestedAttachedReference references an attached token. | RequestedAttachedReference 引用附加令牌。
+	RequestedAttachedReference *RequestedAttachedReference `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestedAttachedReference,omitempty"`
+	// RequestedUnattachedReference references an unattached token. | RequestedUnattachedReference
+	// 引用未附加令牌。
+	RequestedUnattachedReference *RequestedUnattachedReference `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestedUnattachedReference,omitempty"`
+	// Status is the response status. | Status 是响应状态。
+	Status *ResponseStatus `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 Status,omitempty"`
 	// XMLName is the element name. | XMLName 是元素名。
 	XMLName xml.Name `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestSecurityTokenResponse"`
 	// ID is an extension identifier used when the response itself is signed. | ID 是响应自身被签名时
@@ -256,21 +269,8 @@ type RequestSecurityTokenResponse struct {
 	TokenType string `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 TokenType,omitempty"`
 	// RequestType is the WS-Trust request type. | RequestType 是 WS-Trust 请求类型。
 	RequestType string `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestType,omitempty"`
-	// AppliesTo identifies the token audience. | AppliesTo 标识令牌受众。
-	AppliesTo *AppliesTo `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 AppliesTo,omitempty"`
-	// Lifetime bounds the issued token. | Lifetime 限定已签发令牌的有效期。
-	Lifetime *Lifetime `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 Lifetime,omitempty"`
-	// RequestedSecurityToken carries the issued token. | RequestedSecurityToken 携带已签发令牌。
-	RequestedSecurityToken *RequestedSecurityToken `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestedSecurityToken,omitempty"`
-	// RequestedAttachedReference references an attached token. | RequestedAttachedReference 引用附加令牌。
-	RequestedAttachedReference *RequestedAttachedReference `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestedAttachedReference,omitempty"`
-	// RequestedUnattachedReference references an unattached token. | RequestedUnattachedReference
-	// 引用未附加令牌。
-	RequestedUnattachedReference *RequestedUnattachedReference `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 RequestedUnattachedReference,omitempty"`
 	// KeySize is the issued proof key size. | KeySize 是已签发证明密钥大小。
 	KeySize int `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 KeySize,omitempty"`
-	// Status is the response status. | Status 是响应状态。
-	Status *ResponseStatus `xml:"http://docs.oasis-open.org/ws-sx/ws-trust/200512 Status,omitempty"`
 }
 
 // RequestSecurityTokenResponseCollection is the WS-Trust response collection carried in wresult. |
@@ -445,6 +445,18 @@ func (c *rawResponseCollection) collection() *RequestSecurityTokenResponseCollec
 
 // rawResponse is a namespace-agnostic WS-Trust response. | rawResponse 是命名空间无关的 WS-Trust 响应。
 type rawResponse struct {
+	// AppliesTo identifies the token audience. | AppliesTo 标识令牌受众。
+	AppliesTo *rawAppliesTo `xml:"AppliesTo,omitempty"`
+	// Lifetime bounds the token lifetime. | Lifetime 限定令牌寿命。
+	Lifetime *rawLifetime `xml:"Lifetime,omitempty"`
+	// RequestedSecurityToken carries the raw token. | RequestedSecurityToken 携带原始令牌。
+	RequestedSecurityToken *rawSecurityToken `xml:"RequestedSecurityToken,omitempty"`
+	// RequestedAttachedReference references the attached token. | RequestedAttachedReference 引用附加令牌。
+	RequestedAttachedReference *rawTokenReference `xml:"RequestedAttachedReference,omitempty"`
+	// RequestedUnattachedReference references the unattached token. | RequestedUnattachedReference 引用未附加令牌。
+	RequestedUnattachedReference *rawTokenReference `xml:"RequestedUnattachedReference,omitempty"`
+	// Status is the raw status element. | Status 是原始状态元素。
+	Status *rawStatus `xml:"Status,omitempty"`
 	// XMLName is the element name. | XMLName 是元素名。
 	XMLName xml.Name
 	// ID is the response identifier. | ID 是响应标识。
@@ -457,20 +469,8 @@ type rawResponse struct {
 	TokenType string `xml:"TokenType,omitempty"`
 	// RequestType is the WS-Trust request type. | RequestType 是 WS-Trust 请求类型。
 	RequestType string `xml:"RequestType,omitempty"`
-	// AppliesTo identifies the token audience. | AppliesTo 标识令牌受众。
-	AppliesTo *rawAppliesTo `xml:"AppliesTo,omitempty"`
-	// Lifetime bounds the token lifetime. | Lifetime 限定令牌寿命。
-	Lifetime *rawLifetime `xml:"Lifetime,omitempty"`
-	// RequestedSecurityToken carries the raw token. | RequestedSecurityToken 携带原始令牌。
-	RequestedSecurityToken *rawSecurityToken `xml:"RequestedSecurityToken,omitempty"`
-	// RequestedAttachedReference references the attached token. | RequestedAttachedReference 引用附加令牌。
-	RequestedAttachedReference *rawTokenReference `xml:"RequestedAttachedReference,omitempty"`
-	// RequestedUnattachedReference references the unattached token. | RequestedUnattachedReference 引用未附加令牌。
-	RequestedUnattachedReference *rawTokenReference `xml:"RequestedUnattachedReference,omitempty"`
 	// KeySize is the proof key size. | KeySize 是证明密钥大小。
 	KeySize int `xml:"KeySize,omitempty"`
-	// Status is the raw status element. | Status 是原始状态元素。
-	Status *rawStatus `xml:"Status,omitempty"`
 }
 
 // hasContent reports whether the raw response carries data. | hasContent 报告原始响应是否携带数据。
@@ -654,21 +654,21 @@ type SAML11NameIdentifier struct {
 // SAML11SubjectConfirmation is a SAML 1.1 subject confirmation. | SAML11SubjectConfirmation 是
 // SAML 1.1 主体确认。
 type SAML11SubjectConfirmation struct {
-	// ConfirmationMethod lists confirmation methods. | ConfirmationMethod 列出确认方法。
-	ConfirmationMethod []string `xml:"urn:oasis:names:tc:SAML:1.0:assertion ConfirmationMethod,omitempty"`
 	// SubjectConfirmationData carries optional confirmation data. | SubjectConfirmationData 携带可选确认数据。
 	SubjectConfirmationData string `xml:"urn:oasis:names:tc:SAML:1.0:assertion SubjectConfirmationData,omitempty"`
+	// ConfirmationMethod lists confirmation methods. | ConfirmationMethod 列出确认方法。
+	ConfirmationMethod []string `xml:"urn:oasis:names:tc:SAML:1.0:assertion ConfirmationMethod,omitempty"`
 }
 
 // SAML11AuthenticationStatement records one authentication event. | SAML11AuthenticationStatement
 // 记录一次认证事件。
 type SAML11AuthenticationStatement struct {
+	// Subject is the authenticated subject. | Subject 是已认证主体。
+	Subject *SAML11Subject `xml:"urn:oasis:names:tc:SAML:1.0:assertion Subject,omitempty"`
 	// AuthenticationInstant is the authentication time. | AuthenticationInstant 是认证时间。
 	AuthenticationInstant string `xml:"AuthenticationInstant,attr,omitempty"`
 	// AuthenticationMethod is the authentication method URI. | AuthenticationMethod 是认证方法 URI。
 	AuthenticationMethod string `xml:"AuthenticationMethod,attr,omitempty"`
-	// Subject is the authenticated subject. | Subject 是已认证主体。
-	Subject *SAML11Subject `xml:"urn:oasis:names:tc:SAML:1.0:assertion Subject,omitempty"`
 }
 
 // SAML11AttributeStatement groups SAML 1.1 attributes. | SAML11AttributeStatement 对 SAML 1.1 属性分组。

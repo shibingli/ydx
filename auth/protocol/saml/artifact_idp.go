@@ -3,7 +3,6 @@ package saml
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strings"
 	"time"
 
@@ -12,98 +11,132 @@ import (
 	"github.com/shibingli/ydx/xml"
 )
 
-// HandleArtifactResolution serves the SOAP Artifact Resolution Service. It accepts a SOAP 1.1 or
-// SOAP 1.2 ArtifactResolve, verifies its XML signature unless AllowUnsignedArtifactResolve opts out,
+// ArtifactResolveResult is the SOAP response produced for an ArtifactResolve. | ArtifactResolveResult
+// 是 ArtifactResolve 产生的 SOAP 响应。
+type ArtifactResolveResult struct {
+	// Version is the SOAP envelope version of the response. | Version 是响应的 SOAP 信封版本。
+	Version SOAPVersion
+	// Payload is the ArtifactResponse protocol element. | Payload 是 ArtifactResponse 协议元素。
+	Payload []byte
+}
+
+// ArtifactResolveError is a SOAP fault outcome for a failed ArtifactResolve. A transport renders it
+// as a fault with the given version and a server or client status. | ArtifactResolveError 是失败
+// ArtifactResolve 的 SOAP 异常结果。传输层按给定版本与服务器/客户端状态渲染为异常。
+type ArtifactResolveError struct {
+	// Version is the SOAP envelope version for the fault; empty means the transport default. |
+	// Version 是异常的 SOAP 信封版本；空值表示传输层默认版本。
+	Version SOAPVersion
+	// Code is the SOAP 1.1 fault code. | Code 是 SOAP 1.1 异常码。
+	Code string
+	// Reason is the fault reason. | Reason 是异常原因。
+	Reason string
+	// Server reports a server-side failure instead of a client error. | Server 表示服务器端失败而非
+	// 客户端错误。
+	Server bool
+	// Err is the underlying failure. | Err 是底层失败。
+	Err error
+}
+
+// Error returns the fault description. | Error 返回异常描述。
+func (e *ArtifactResolveError) Error() string {
+	if e == nil {
+		return ErrSOAPFault.Error()
+	}
+	if e.Err != nil {
+		return e.Reason + ": " + e.Err.Error()
+	}
+	return e.Reason
+}
+
+// Unwrap returns the underlying failure. | Unwrap 返回底层失败。
+func (e *ArtifactResolveError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// clientFault returns a client-side ArtifactResolveError. | clientFault 返回客户端
+// ArtifactResolveError。
+func clientFault(version SOAPVersion, reason string, err error) *ArtifactResolveError {
+	return &ArtifactResolveError{Version: version, Code: "soap:Client", Reason: reason, Err: err}
+}
+
+// serverFault returns a server-side ArtifactResolveError. | serverFault 返回服务器端
+// ArtifactResolveError。
+func serverFault(version SOAPVersion, reason string) *ArtifactResolveError {
+	return &ArtifactResolveError{Version: version, Code: "soap:Server", Reason: reason, Server: true}
+}
+
+// ProcessArtifactResolve handles one SOAP ArtifactResolve envelope. It accepts a SOAP 1.1 or SOAP
+// 1.2 ArtifactResolve, verifies its XML signature unless AllowUnsignedArtifactResolve opts out,
 // resolves an artifact issued by this IdP exactly once and returns an ArtifactResponse in the request
-// envelope version carrying the original protocol Response. | HandleArtifactResolution 提供 SOAP
-// 工件解析服务。它接受 SOAP 1.1 或 SOAP 1.2 ArtifactResolve，在校验其 XML 签名后（除非
+// envelope version carrying the original protocol Response. | ProcessArtifactResolve 处理一个 SOAP
+// ArtifactResolve 信封。它接受 SOAP 1.1 或 SOAP 1.2 ArtifactResolve，在校验其 XML 签名后（除非
 // AllowUnsignedArtifactResolve 选择退出），对本 IdP 签发的工件只解析一次，并以请求的信封版本返回
 // 携带原始协议 Response 的 ArtifactResponse。
-func (idp *IdentityProvider) HandleArtifactResolution(w http.ResponseWriter, r *http.Request) {
-	version := soapRequestVersion(r)
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", http.MethodPost)
-		writeSOAPFaultVersion(w, version, http.StatusMethodNotAllowed, "soap:Client", "method not allowed")
-		return
-	}
-	if err := checkSOAPAction(r, SOAPActionArtifactResolve); err != nil {
-		writeSOAPFaultVersion(w, version, http.StatusBadRequest, "soap:Client", "invalid SOAPAction")
-		return
-	}
-	body, err := readSOAPBody(r)
-	if err != nil {
-		writeSOAPError(w, version, err)
-		return
-	}
+func (idp *IdentityProvider) ProcessArtifactResolve(ctx context.Context, body []byte) (*ArtifactResolveResult, error) {
 	envelope, err := parseSOAPEnvelope(body)
 	if err != nil {
-		writeSOAPError(w, version, err)
-		return
+		return nil, clientFault("", "invalid SOAP request", err)
 	}
-	version = envelope.version
+	version := envelope.version
 	payload, err := envelope.payload()
 	if err != nil {
-		writeSOAPError(w, version, err)
-		return
+		var fault *SOAPFault
+		if errors.As(err, &fault) {
+			return nil, clientFault(version, fault.Error(), err)
+		}
+		return nil, clientFault(version, "invalid SOAP request", err)
 	}
 	if payload.Name.Local != "ArtifactResolve" || payload.Name.Space != NamespaceProtocol {
-		writeSOAPFaultVersion(w, version, http.StatusBadRequest, "soap:Client", "unexpected SOAP payload")
-		return
+		return nil, clientFault(version, "unexpected SOAP payload", nil)
 	}
 	request, err := parseArtifactResolveNode(payload)
 	if err != nil {
-		writeSOAPError(w, version, err)
-		return
+		return nil, clientFault(version, "invalid ArtifactResolve", err)
 	}
 	now := Now(idp.now)
-	if err := idp.validateArtifactResolve(r.Context(), body, payload, request, now); err != nil {
-		writeSOAPError(w, version, err)
-		return
+	if err := idp.validateArtifactResolve(ctx, body, payload, request, now); err != nil {
+		return nil, clientFault(version, "invalid SOAP request", err)
 	}
 	store, err := artifactStoreOf(idp.store)
 	if err != nil {
-		writeSOAPFaultVersion(w, version, http.StatusInternalServerError, "soap:Server", "artifact store unavailable")
-		return
+		return nil, serverFault(version, "artifact store unavailable")
 	}
 	artifact, err := DecodeArtifact(request.Artifact)
 	if err != nil {
-		idp.writeArtifactStatus(w, request, now, version, ErrArtifactInvalid)
-		return
+		return idp.artifactStatusResult(version, request, now, ErrArtifactInvalid)
 	}
 	if artifact.EndpointIndex != 0 || !artifact.SameSource(Artifact{SourceID: idp.artifactSourceID}) {
-		idp.writeArtifactStatus(w, request, now, version, ErrArtifactInvalid)
-		return
+		return idp.artifactStatusResult(version, request, now, ErrArtifactInvalid)
 	}
-	record, err := store.TakeArtifact(r.Context(), *artifact, now)
+	record, err := store.TakeArtifact(ctx, *artifact, now)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrArtifactInvalid), errors.Is(err, ErrResponseExpired), errors.Is(err, ErrReplay):
-			idp.writeArtifactStatus(w, request, now, version, err)
+			return idp.artifactStatusResult(version, request, now, err)
 		default:
-			writeSOAPFaultVersion(w, version, http.StatusInternalServerError, "soap:Server", "artifact resolution failed")
+			return nil, serverFault(version, "artifact resolution failed")
 		}
-		return
 	}
 	if record.Artifact.EndpointIndex != artifact.EndpointIndex || record.Artifact.Type != artifact.Type ||
 		!record.Artifact.sameMessage(*artifact) {
-		idp.writeArtifactStatus(w, request, now, version, ErrArtifactInvalid)
-		return
+		return idp.artifactStatusResult(version, request, now, ErrArtifactInvalid)
 	}
 	if record.SPEntityID != "" && record.SPEntityID != request.Issuer.Value {
-		idp.writeArtifactStatus(w, request, now, version, ErrArtifactInvalid)
-		return
+		return idp.artifactStatusResult(version, request, now, ErrArtifactInvalid)
 	}
 	if record.IDPEntityID != "" && record.IDPEntityID != idp.config.EntityID {
-		idp.writeArtifactStatus(w, request, now, version, ErrArtifactInvalid)
-		return
+		return idp.artifactStatusResult(version, request, now, ErrArtifactInvalid)
 	}
 	document := idp.buildArtifactResponse(request.ID, time.Time{}, statusFor(StatusSuccess), record.Message)
 	document, err = idp.signArtifactResponse(document)
 	if err != nil {
-		writeSOAPFaultVersion(w, version, http.StatusInternalServerError, "soap:Server", "artifact response signing failed")
-		return
+		return nil, serverFault(version, "artifact response signing failed")
 	}
-	writeSOAPPayloadVersion(w, version, document)
+	return &ArtifactResolveResult{Version: version, Payload: document}, nil
 }
 
 // validateArtifactResolve validates the protocol attributes and signature of an ArtifactResolve.
@@ -221,10 +254,9 @@ func (idp *IdentityProvider) signArtifactResponse(document []byte) ([]byte, erro
 	return signed, nil
 }
 
-// writeArtifactStatus writes an ArtifactResponse in the request envelope version that carries a
-// requester error status. | writeArtifactStatus 以请求的信封版本写入携带请求方错误状态的
-// ArtifactResponse。
-func (idp *IdentityProvider) writeArtifactStatus(w http.ResponseWriter, request *ArtifactResolve, now time.Time, version SOAPVersion, cause error) {
+// artifactStatusResult builds an ArtifactResponse in version that carries a requester error status. |
+// artifactStatusResult 构建 version 版本、携带请求方错误状态的 ArtifactResponse。
+func (idp *IdentityProvider) artifactStatusResult(version SOAPVersion, request *ArtifactResolve, now time.Time, cause error) (*ArtifactResolveResult, error) {
 	status := &Status{
 		StatusCode:    &StatusCode{Value: StatusRequester},
 		StatusMessage: &StatusMessage{Value: artifactStatusMessage(cause)},
@@ -232,10 +264,9 @@ func (idp *IdentityProvider) writeArtifactStatus(w http.ResponseWriter, request 
 	document := idp.buildArtifactResponse(request.ID, now, status, nil)
 	document, err := idp.signArtifactResponse(document)
 	if err != nil {
-		writeSOAPFaultVersion(w, version, http.StatusInternalServerError, "soap:Server", "artifact response signing failed")
-		return
+		return nil, serverFault(version, "artifact response signing failed")
 	}
-	writeSOAPPayloadVersion(w, version, document)
+	return &ArtifactResolveResult{Version: version, Payload: document}, nil
 }
 
 // artifactStatusMessage maps an artifact error to a non-sensitive status message. | artifactStatusMessage
@@ -306,20 +337,4 @@ func verifyEmbeddedSignature(ctx context.Context, verifier SignatureVerifier, me
 		}
 	}
 	return errs.Wrap(lastErr, ErrInvalidSignature)
-}
-
-// writeSOAPError writes a SOAP fault in version for a request error. Body-size violations use status
-// 413 and everything else status 400. | writeSOAPError 以 version 版本为请求错误写入 SOAP 异常。正文
-// 超限使用 413，其余使用 400。
-func writeSOAPError(w http.ResponseWriter, version SOAPVersion, err error) {
-	var fault *SOAPFault
-	if errors.As(err, &fault) {
-		writeSOAPFaultVersion(w, version, http.StatusBadRequest, "soap:Client", fault.Error())
-		return
-	}
-	if errors.Is(err, ErrLimit) {
-		writeSOAPFaultVersion(w, version, http.StatusRequestEntityTooLarge, "soap:Client", "message too large")
-		return
-	}
-	writeSOAPFaultVersion(w, version, http.StatusBadRequest, "soap:Client", "invalid SOAP request")
 }

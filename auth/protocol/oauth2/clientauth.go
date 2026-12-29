@@ -3,23 +3,31 @@ package oauth2
 import (
 	"context"
 	"crypto/x509"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/shibingli/ydx/base64"
 	"github.com/shibingli/ydx/errs"
 )
 
 // ClientAssertionTypeJWTBearer is the RFC 7523 assertion type. | ClientAssertionTypeJWTBearer 是 RFC 7523 断言类型。
 const ClientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
+// AuthenticateClient authenticates the client of a token, introspection or revocation request from
+// transport-neutral inputs. endpointPath is the configured path of the calling endpoint. |
+// AuthenticateClient 从与传输无关的输入认证令牌、自省或撤销请求的客户端。endpointPath 是调用端点
+// 的配置路径。
+func (s *Server) AuthenticateClient(ctx context.Context, input ClientAuth, form url.Values, endpointPath string) (*Client, error) {
+	return s.authenticateClient(ctx, input, form, endpointPath)
+}
+
 // authenticateClient authenticates the client of a token, introspection or revocation request.
 // endpointPath is the configured path of the calling endpoint; it forms the RFC 7523 assertion
 // audience at the actual mount point. | authenticateClient 认证令牌、自省或撤销请求的客户端。
 // endpointPath 是调用端点的配置路径，用于在实际挂载点构成 RFC 7523 断言受众。
-func (s *Server) authenticateClient(ctx context.Context, r *http.Request, form url.Values, endpointPath string) (*Client, error) {
-	basicID, basicSecret, hasBasic := basicCredentials(r)
+func (s *Server) authenticateClient(ctx context.Context, input ClientAuth, form url.Values, endpointPath string) (*Client, error) {
+	basicID, basicSecret, hasBasic := input.ClientID, input.ClientSecret, input.HasBasic
 	formID := strings.TrimSpace(form.Get("client_id"))
 	formSecret := form.Get("client_secret")
 	if hasBasic && formSecret != "" {
@@ -97,7 +105,7 @@ func (s *Server) authenticateClient(ctx context.Context, r *http.Request, form u
 		if secret != "" {
 			return nil, errs.Detail(ErrInvalidClient, "mTLS client must not send a secret | mTLS 客户端不得发送密钥")
 		}
-		if err := verifyTLSClient(r, client, method); err != nil {
+		if err := verifyTLSClient(input.PeerCertificates, client, method); err != nil {
 			return nil, err
 		}
 		return client, nil
@@ -150,31 +158,32 @@ func verifyClientSecret(client *Client, secret string) bool {
 	return client.VerifySecret(secret)
 }
 
-// basicCredentials extracts RFC 6749 Basic credentials. | basicCredentials 提取 RFC 6749 Basic 凭据。
-func basicCredentials(r *http.Request) (string, string, bool) {
-	if r == nil {
-		return "", "", false
-	}
-	values := r.Header.Values("Authorization")
-	if len(values) == 0 {
-		return "", "", false
-	}
-	if len(values) > 1 {
+// ParseBasicCredentials decodes an RFC 6749 HTTP Basic Authorization value. It returns the
+// decoded client identifier, secret and whether the header used Basic authentication. Malformed
+// and duplicated headers are rejected as absent. | ParseBasicCredentials 解码 RFC 6749 HTTP Basic
+// Authorization 取值。它返回解码后的客户端标识、密钥以及头部是否使用 Basic 认证。格式错误或重复的
+// 头部按缺失处理。
+func ParseBasicCredentials(values []string) (string, string, bool) {
+	if len(values) != 1 {
 		return "", "", false
 	}
 	header := values[0]
 	if len(header) < 6 || !strings.EqualFold(header[:6], "Basic ") {
 		return "", "", false
 	}
-	username, password, ok := r.BasicAuth()
+	decoded, err := base64.StdEncoding.DecodeString(header[6:])
+	if err != nil {
+		return "", "", false
+	}
+	username, password, ok := strings.Cut(string(decoded), ":")
 	if !ok {
 		return "", "", false
 	}
-	if decoded, err := url.QueryUnescape(username); err == nil {
-		username = decoded
+	if unescaped, err := url.QueryUnescape(username); err == nil {
+		username = unescaped
 	}
-	if decoded, err := url.QueryUnescape(password); err == nil {
-		password = decoded
+	if unescaped, err := url.QueryUnescape(password); err == nil {
+		password = unescaped
 	}
 	return username, password, true
 }
@@ -186,11 +195,17 @@ func basicCredentials(r *http.Request) (string, string, bool) {
 // verifyTLSClient 校验 RFC 8705 证书绑定。注册为 mTLS 的客户端必须至少有一个已注册绑定；否则
 // TLS 监听器信任的任何证书都能以该客户端身份认证，因此未绑定客户端按失败关闭处理。自签名证书
 // 还会校验有效期，因为 TLS 栈不会校验自签名链。
-func verifyTLSClient(r *http.Request, client *Client, method string) error {
-	if r == nil || r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+func verifyTLSClient(certificates []*x509.Certificate, client *Client, method string) error {
+	return VerifyTLSClient(certificates, client, method)
+}
+
+// VerifyTLSClient checks the RFC 8705 certificate binding for an mTLS client. | VerifyTLSClient
+// 校验 mTLS 客户端的 RFC 8705 证书绑定。
+func VerifyTLSClient(certificates []*x509.Certificate, client *Client, method string) error {
+	if len(certificates) == 0 {
 		return errs.Detail(ErrInvalidClient, "client certificate is missing | 缺少客户端证书")
 	}
-	cert := r.TLS.PeerCertificates[0]
+	cert := certificates[0]
 	if len(client.TLSClientAuthSubjectDN) == 0 && len(client.TLSClientAuthSANs) == 0 {
 		return errs.Detail(ErrInvalidClient, "client has no certificate binding | 客户端没有证书绑定")
 	}

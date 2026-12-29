@@ -3,8 +3,6 @@ package oauth2
 import (
 	"context"
 	"crypto/sha256"
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -109,6 +107,14 @@ func NewDPoPProofVerifier(config DPoPVerifierConfig) *DPoPProofVerifier {
 		config.NonceTTL = defaultDPoPNonceTTL
 	}
 	return &DPoPProofVerifier{config: config}
+}
+
+// Config returns the verifier configuration. | Config 返回校验器配置。
+func (v *DPoPProofVerifier) Config() DPoPVerifierConfig {
+	if v == nil {
+		return DPoPVerifierConfig{}
+	}
+	return v.config
 }
 
 // VerifyProof validates proof for method and target. | VerifyProof 为 method 与 target 校验 proof。
@@ -367,7 +373,7 @@ func (v *JWTAccessTokenVerifier) VerifyAccessToken(ctx context.Context, token st
 // PrivateKeyJWTVerifier verifies RFC 7523 private_key_jwt client assertions. | PrivateKeyJWTVerifier
 // 校验 RFC 7523 private_key_jwt 客户端断言。
 type PrivateKeyJWTVerifier struct {
-	client      *http.Client
+	fetcher     Fetcher
 	replay      DPoPReplayStore
 	now         func() time.Time
 	cache       map[string]cachedKeySet
@@ -386,8 +392,8 @@ type cachedKeySet struct {
 
 // PrivateKeyJWTConfig configures PrivateKeyJWTVerifier. | PrivateKeyJWTConfig 配置 PrivateKeyJWTVerifier。
 type PrivateKeyJWTConfig struct {
-	// HTTPClient fetches a client's jwks_uri. | HTTPClient 获取客户端的 jwks_uri。
-	HTTPClient *http.Client
+	// Fetcher retrieves a client's jwks_uri. | Fetcher 获取客户端的 jwks_uri。
+	Fetcher Fetcher
 	// Replay rejects reused jti values. | Replay 拒绝重复 jti。
 	Replay DPoPReplayStore
 	// Now overrides the clock. | Now 替换时钟。
@@ -409,9 +415,6 @@ func NewPrivateKeyJWTVerifier(config PrivateKeyJWTConfig) *PrivateKeyJWTVerifier
 	if config.Replay == nil {
 		config.Replay = NewMemoryDPoPReplayStore()
 	}
-	if config.HTTPClient == nil {
-		config.HTTPClient = &http.Client{Timeout: 10 * time.Second}
-	}
 	if config.MaxLifetime <= 0 {
 		config.MaxLifetime = 5 * time.Minute
 	}
@@ -422,7 +425,7 @@ func NewPrivateKeyJWTVerifier(config PrivateKeyJWTConfig) *PrivateKeyJWTVerifier
 		config.ValidAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
 	}
 	return &PrivateKeyJWTVerifier{
-		client:      config.HTTPClient,
+		fetcher:     config.Fetcher,
 		replay:      config.Replay,
 		now:         config.Now,
 		cache:       make(map[string]cachedKeySet),
@@ -562,23 +565,17 @@ func (v *PrivateKeyJWTVerifier) clientKeySet(ctx context.Context, client *Client
 			return cached.set, nil
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.JWKSURI, nil)
+	if v.fetcher == nil {
+		return nil, errs.Detail(ErrInvalidConfig, "client JWKS fetching needs a configured Fetcher | 客户端 JWKS 抓取需要配置 Fetcher")
+	}
+	resp, err := v.fetcher.Fetch(ctx, &FetchRequest{Method: "GET", URL: client.JWKSURI})
 	if err != nil {
 		return nil, errs.Wrap(err, ErrInvalidClient)
 	}
-	resp, err := v.client.Do(req)
-	if err != nil {
-		return nil, errs.Wrap(err, ErrInvalidClient)
+	if resp.Status != 200 {
+		return nil, errs.Detail(ErrInvalidClient, "client JWKS returned status %[1]d | 客户端 JWKS 返回状态 %[1]d", resp.Status)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, errs.Detail(ErrInvalidClient, "client JWKS returned HTTP %[1]d | 客户端 JWKS 返回 HTTP %[1]d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, errs.Wrap(err, ErrInvalidClient)
-	}
-	set, err := jose.ParseKeySet(body)
+	set, err := jose.ParseKeySet(resp.Body)
 	if err != nil {
 		return nil, errs.Wrap(err, ErrInvalidClient)
 	}

@@ -2,21 +2,20 @@ package federation
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/shibingli/ydx/errs"
 )
 
 // facebookUserInfo maps Facebook Graph user data, including the nested picture URL.
 // facebookUserInfo 映射 Facebook Graph 用户数据，包括嵌套的头像 URL。
-func facebookUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func facebookUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	status, body, err := getProvider(ctx, client, p.UserInfoURL, map[string]string{
 		"Authorization": "Bearer " + token.AccessToken,
 	})
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)

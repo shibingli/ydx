@@ -4,10 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 
@@ -73,7 +70,7 @@ func TestSPAuthnRequestAndIdPResponse(t *testing.T) {
 		EntityID:             "https://idp.example/metadata",
 		SSOURL:               "https://idp.example/sso",
 		Store:                idpStore,
-		Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+		Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 			return &auth.Principal{
 				Subject:     "user-1",
 				Email:       "alice@example.com",
@@ -88,29 +85,18 @@ func TestSPAuthnRequestAndIdPResponse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("idp: %v", err)
 	}
-	post := url.Values{"SAMLRequest": {EncodePost(requestXML)}, "RelayState": {"relay-1"}}
-	req := httptest.NewRequest(http.MethodPost, "/sso", strings.NewReader(post.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	w := httptest.NewRecorder()
-	idp.HandleSSO(w, req)
-	if w.Code != http.StatusOK {
-		t.Fatalf("idp status = %d body=%s", w.Code, w.Body.String())
-	}
-	body := w.Body.String()
-	responseValue := extractHiddenValue(body, "SAMLResponse")
-	if responseValue == "" {
-		t.Fatalf("no SAMLResponse in %s", body)
-	}
-	responseXML, err := DecodePost(responseValue)
+	post := &SSORequest{Encoded: EncodePost(requestXML), RelayState: "relay-1"}
+	ssoResult, err := idp.ProcessAuthnRequest(context.Background(), post)
 	if err != nil {
-		t.Fatalf("decode response: %v", err)
+		t.Fatalf("idp: %v", err)
 	}
-	acsReq := httptest.NewRequest(http.MethodPost, "/acs", strings.NewReader(url.Values{
-		"SAMLResponse": {EncodePost(responseXML)},
-		"RelayState":   {"relay-1"},
-	}.Encode()))
-	acsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	result, err := sp.ParseResponse(acsReq)
+	if ssoResult.Action != SSOActionRespond || ssoResult.ACSURL != sp.Config().ACSURL || ssoResult.RelayState != "relay-1" {
+		t.Fatalf("sso result = %+v", ssoResult)
+	}
+	result, err := sp.ProcessResponse(context.Background(), &ACSRequest{
+		Response:   EncodePost(ssoResult.Document),
+		RelayState: ssoResult.RelayState,
+	})
 	if err != nil {
 		t.Fatalf("parse response: %v", err)
 	}
@@ -121,28 +107,10 @@ func TestSPAuthnRequestAndIdPResponse(t *testing.T) {
 		t.Fatalf("relay state = %q", result.RelayState)
 	}
 	// Replay of the same assertion is rejected. | 同一断言重放会被拒绝。
-	replay := httptest.NewRequest(http.MethodPost, "/acs", strings.NewReader(url.Values{
-		"SAMLResponse": {EncodePost(responseXML)},
-	}.Encode()))
-	replay.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	if _, err := sp.ParseResponse(replay); err == nil {
+	replay := &ACSRequest{Response: EncodePost(ssoResult.Document)}
+	if _, err := sp.ProcessResponse(context.Background(), replay); err == nil {
 		t.Fatal("replayed response accepted")
 	}
-}
-
-// extractHiddenValue extracts the value of a hidden input by name. | extractHiddenValue 按名称提取隐藏输入值。
-func extractHiddenValue(body, name string) string {
-	needle := `name="` + name + `" value="`
-	start := strings.Index(body, needle)
-	if start < 0 {
-		return ""
-	}
-	start += len(needle)
-	end := strings.Index(body[start:], `"`)
-	if end < 0 {
-		return ""
-	}
-	return body[start : start+end]
 }
 
 func TestRedirectSignatureHMAC(t *testing.T) {

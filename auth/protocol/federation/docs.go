@@ -34,18 +34,24 @@
 // When a refresh fails transiently, an expired document may still be served for up to
 // DiscoveryMaxStale (zero means one effective TTL, a negative value disables the stale
 // fallback). ID token verification keys are cached separately: an endpoint-only
-// discovery change keeps the relying party and its JWKS cache, while an issuer, JWKS
+// discovery change keeps the JWKS fetcher and its cache, while an issuer, JWKS
 // URI or signing-algorithm change rebuilds them. | OIDC 发现文档默认在适配器生命周期内
 // 缓存。设置 Provider.DiscoveryTTL 或 BrokerConfig.DiscoveryTTL 可周期性刷新；
 // DiscoveryTTLMin、DiscoveryTTLMax 与 DiscoveryJitter 限制并抖动生效有效期。并发到期会被
 // 合并为一次网络刷新（单飞）。刷新瞬时失败时，过期文档最多仍可提供 DiscoveryMaxStale
 // 指定的时长（零值表示一个生效 TTL，负值禁用过期回退）。ID 令牌校验密钥单独缓存：仅端点
-// 变化时保留依赖方及其 JWKS 缓存，签发方、JWKS URI 或签名算法变化时重建。
+// 变化时保留 JWKS 抓取器及其缓存，签发方、JWKS URI 或签名算法变化时重建。
+//
+// The package is transport-neutral: outbound provider calls use the HTTPClient seam and inbound
+// redirects, cookies and responses are owned by the adapter in
+// github.com/shibingli/ydx/auth/router/protocol/federation. | 本包与传输无关：提供方出站调用使用
+// HTTPClient 接缝，入站重定向、Cookie 与响应由
+// github.com/shibingli/ydx/auth/router/protocol/federation 适配层负责。
 //
 // # YD router
 //
 //	svc, _ := auth.New(auth.Config{Stores: stores})
-//	broker, _ := federation.NewBroker(federation.BrokerConfig{
+//	broker, _ := federationrouter.NewBroker(federationrouter.BrokerConfig{
 //	    Service: svc,
 //	    SuccessRedirect: "/app",
 //	    Providers: map[string]*federation.Provider{
@@ -57,11 +63,11 @@
 //	    },
 //	})
 //	r := router.New()
-//	broker.Register(r, "/auth") // GET /auth/:provider/login, GET|POST /auth/:provider/callback
+//	federationrouter.Register(r, broker, "/auth") // GET /auth/:provider/login, GET|POST /auth/:provider/callback
 //
 // # Native net/http
 //
-//	broker, _ := federation.NewBroker(federation.BrokerConfig{Service: svc})
+//	broker, _ := federationrouter.NewBroker(federationrouter.BrokerConfig{Service: svc})
 //	_ = broker.RegisterProvider("github", federation.GitHub(federation.ProviderConfig{
 //	    ClientID:     clientID,
 //	    ClientSecret: clientSecret,
@@ -79,7 +85,7 @@
 // shared StateStore. | 回调在兑换授权码前通过 StateStore 单次消费 state，因此重放或跨提供方
 // 的 state 会被拒绝。默认 MemoryStateStore 适用于单进程；多实例部署应提供共享 StateStore。
 //
-// Login also sets an HttpOnly browser binding cookie (BindingCookie, default
+// The adapter's login handler also sets an HttpOnly browser binding cookie (BindingCookie, default
 // "ydx_federation_binding") and records its hash in the state; a callback without
 // the matching cookie is rejected before the authorization code is exchanged. This
 // blocks login CSRF, where an attacker completes a login with their own account and
@@ -88,7 +94,7 @@
 // a cross-site POST does not carry a Lax cookie; plain HTTP deployments of such
 // providers must terminate TLS in front of the service. The login endpoint and the
 // provider's RedirectURL must share a host, because the binding cookie is
-// host-scoped. | 登录同时设置 HttpOnly 浏览器绑定 Cookie（BindingCookie，默认
+// host-scoped. | 适配层的登录处理器同时设置 HttpOnly 浏览器绑定 Cookie（BindingCookie，默认
 // "ydx_federation_binding"）并把其摘要写入 state；缺少匹配 Cookie 的回调会在兑换授权码前被
 // 拒绝。这阻止登录 CSRF：攻击者用自己的账号完成登录并把回调交给受害者。使用
 // response_mode=form_post 的提供方默认把该 Cookie 设为 SameSite=None（且 Secure），因为跨站

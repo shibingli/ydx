@@ -3,8 +3,7 @@ package oauth2
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -122,24 +121,12 @@ func TestPrivateKeyJWTVerifierJWKSURI(t *testing.T) {
 	replay.now = func() time.Time { return now }
 	jwks := publicJWKS(t, key)
 	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		if r.URL.Path == "/bad" {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		if r.URL.Path == "/garbage" {
-			_, _ = w.Write([]byte("not a jwks"))
-			return
-		}
-		_, _ = w.Write(jwks)
-	}))
-	defer server.Close()
+	fetcher := &jwksTestFetcher{jwks: jwks, hits: &hits}
 
 	ctx := context.Background()
 	audience := "https://auth.example/token"
-	verifier := NewPrivateKeyJWTVerifier(PrivateKeyJWTConfig{Now: func() time.Time { return now }, Replay: replay})
-	client := &Client{ID: "client-uri", JWKSURI: server.URL}
+	verifier := NewPrivateKeyJWTVerifier(PrivateKeyJWTConfig{Now: func() time.Time { return now }, Replay: replay, Fetcher: fetcher})
+	client := &Client{ID: "client-uri", JWKSURI: "https://jwks.example/set"}
 	for i := 0; i < 2; i++ {
 		assertion := signClaims(t, key, clientAssertionClaims("client-uri", audience, "uri-jti-"+string(rune('a'+i)), now))
 		if err := verifier.VerifyClientAssertion(ctx, client, assertion, audience); err != nil {
@@ -152,7 +139,7 @@ func TestPrivateKeyJWTVerifierJWKSURI(t *testing.T) {
 
 	// A negative cache TTL disables caching. | 负缓存时长禁用缓存。
 	hits.Store(0)
-	uncached := NewPrivateKeyJWTVerifier(PrivateKeyJWTConfig{Now: func() time.Time { return now }, JWKSCacheTTL: -1, Replay: NewMemoryDPoPReplayStore()})
+	uncached := NewPrivateKeyJWTVerifier(PrivateKeyJWTConfig{Now: func() time.Time { return now }, JWKSCacheTTL: -1, Replay: NewMemoryDPoPReplayStore(), Fetcher: fetcher})
 	for i := 0; i < 2; i++ {
 		assertion := signClaims(t, key, clientAssertionClaims("client-uri", audience, "uncached-jti-"+string(rune('a'+i)), now))
 		if err := uncached.VerifyClientAssertion(ctx, client, assertion, audience); err != nil {
@@ -163,10 +150,10 @@ func TestPrivateKeyJWTVerifierJWKSURI(t *testing.T) {
 		t.Fatalf("uncached jwks fetches = %d, want 2", hits.Load())
 	}
 
-	if err := verifier.VerifyClientAssertion(ctx, &Client{ID: "bad", JWKSURI: server.URL + "/bad"}, "x", audience); !errors.Is(err, ErrInvalidClient) {
+	if err := verifier.VerifyClientAssertion(ctx, &Client{ID: "bad", JWKSURI: "https://jwks.example/bad"}, "x", audience); !errors.Is(err, ErrInvalidClient) {
 		t.Fatalf("bad status = %v", err)
 	}
-	if err := verifier.VerifyClientAssertion(ctx, &Client{ID: "garbage", JWKSURI: server.URL + "/garbage"}, "x", audience); !errors.Is(err, ErrInvalidClient) {
+	if err := verifier.VerifyClientAssertion(ctx, &Client{ID: "garbage", JWKSURI: "https://jwks.example/garbage"}, "x", audience); !errors.Is(err, ErrInvalidClient) {
 		t.Fatalf("bad body = %v", err)
 	}
 	if err := verifier.VerifyClientAssertion(ctx, &Client{ID: "http", JWKSURI: "http://example.com/jwks"}, "x", audience); !errors.Is(err, ErrInvalidClient) {
@@ -175,10 +162,16 @@ func TestPrivateKeyJWTVerifierJWKSURI(t *testing.T) {
 	if err := verifier.VerifyClientAssertion(ctx, &Client{ID: "bad-url", JWKSURI: "://bad"}, "x", audience); !errors.Is(err, ErrInvalidClient) {
 		t.Fatalf("malformed jwks_uri = %v", err)
 	}
-	// A loopback hostname such as localhost is allowed over plain HTTP. | localhost 等回环主机允许
-	// 通过明文 HTTP 访问。
+	// A loopback hostname such as localhost is allowed over plain HTTP; transport failure stays a
+	// client-authentication failure. | localhost 等回环主机允许通过明文 HTTP 访问；传输失败仍按
+	// 客户端认证失败处理。
+	loopbackVerifier := NewPrivateKeyJWTVerifier(PrivateKeyJWTConfig{
+		Now:     func() time.Time { return now },
+		Replay:  NewMemoryDPoPReplayStore(),
+		Fetcher: failingFetcher{},
+	})
 	loopback := &Client{ID: "loopback", JWKSURI: "http://localhost:1/jwks"}
-	if err := verifier.VerifyClientAssertion(ctx, loopback, "x", audience); !errors.Is(err, ErrInvalidClient) {
+	if err := loopbackVerifier.VerifyClientAssertion(ctx, loopback, "x", audience); !errors.Is(err, ErrInvalidClient) {
 		t.Fatalf("unreachable loopback = %v", err)
 	}
 }
@@ -444,4 +437,31 @@ func TestAudienceClaimAndNumericClaim(t *testing.T) {
 	if _, ok := numericClaim(nil); ok {
 		t.Fatal("nil claim accepted")
 	}
+}
+
+// jwksTestFetcher serves a fixed JWKS and counts fetches. | jwksTestFetcher 提供固定 JWKS 并统计抓取次数。
+type jwksTestFetcher struct {
+	jwks []byte
+	hits *atomic.Int32
+}
+
+// Fetch implements Fetcher. | Fetch 实现 Fetcher。
+func (f *jwksTestFetcher) Fetch(_ context.Context, request *FetchRequest) (*FetchResult, error) {
+	f.hits.Add(1)
+	switch {
+	case strings.HasSuffix(request.URL, "/bad"):
+		return &FetchResult{Status: 500}, nil
+	case strings.HasSuffix(request.URL, "/garbage"):
+		return &FetchResult{Status: 200, Body: []byte("not a jwks")}, nil
+	default:
+		return &FetchResult{Status: 200, Body: f.jwks}, nil
+	}
+}
+
+// failingFetcher always fails. | failingFetcher 总是失败。
+type failingFetcher struct{}
+
+// Fetch implements Fetcher. | Fetch 实现 Fetcher。
+func (failingFetcher) Fetch(context.Context, *FetchRequest) (*FetchResult, error) {
+	return nil, errors.New("network down")
 }

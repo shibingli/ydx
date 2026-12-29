@@ -1,21 +1,19 @@
 // Package jose implements the JSON Object Signing and Encryption toolkit used by the OAuth 2.0
-// and OpenID Connect servers: JWK and JWKS handling, compact and JSON-serialized JWS and JWE,
-// and the HTTP helpers needed to publish and consume a key set. JWS supports the compact,
-// flattened JSON and general JSON serializations, multiple signatures, detached payloads (RFC
-// 7515 Appendix F) and unencoded payloads (RFC 7797); JWE supports the compact, flattened JSON
-// and general JSON serializations, extra authenticated data, compression and multiple
-// recipients. | Package jose 实现 OAuth 2.0 与 OpenID Connect 服务端使用的 JSON 对象签名与
-// 加密工具集：JWK 与 JWKS 处理、紧凑与 JSON 序列化的 JWS 与 JWE，以及发布与读取密钥集所需的
-// HTTP 辅助能力。JWS 支持紧凑、扁平 JSON 与通用 JSON 序列化、多签名、分离载荷（RFC 7515
-// 附录 F）与未编码载荷（RFC 7797）；JWE 支持紧凑、扁平 JSON 与通用 JSON 序列化、附加认证
-// 数据、压缩与多接收方。
+// and OpenID Connect servers: JWK and JWKS handling and compact and JSON-serialized JWS and JWE.
+// JWS supports the compact, flattened JSON and general JSON serializations, multiple signatures,
+// detached payloads (RFC 7515 Appendix F) and unencoded payloads (RFC 7797); JWE supports the
+// compact, flattened JSON and general JSON serializations, extra authenticated data, compression
+// and multiple recipients. | Package jose 实现 OAuth 2.0 与 OpenID Connect 服务端使用的 JSON
+// 对象签名与加密工具集：JWK 与 JWKS 处理，以及紧凑与 JSON 序列化的 JWS 与 JWE。JWS 支持紧凑、
+// 扁平 JSON 与通用 JSON 序列化、多签名、分离载荷（RFC 7515 附录 F）与未编码载荷（RFC 7797）；
+// JWE 支持紧凑、扁平 JSON 与通用 JSON 序列化、附加认证数据、压缩与多接收方。
 //
-// The package keeps the wire formats independent from ydx/router so that oidc, oauth2 and
-// external resource servers can share one implementation. Handlers are plain http.Handler
-// values and can be mounted on ydx/router with router.HandleRaw or used directly with
-// net/http. | 本包使线格式独立于 ydx/router，因此 oidc、oauth2 与外部资源服务器可以共享同一套
-// 实现。处理器是普通的 http.Handler，可通过 router.HandleRaw 挂载到 ydx/router，也可直接用于
-// net/http。
+// The package is transport-neutral: wire formats and the key-set fetch state machine stay
+// independent from ydx/router and net/http so that oidc, oauth2 and external resource servers can
+// share one implementation. The net/http JWKS publisher and the HTTP fetch transport live in
+// github.com/shibingli/ydx/auth/router/token/jose. | 本包与传输无关：线格式与密钥集抓取状态机
+// 独立于 ydx/router 与 net/http，因此 oidc、oauth2 与外部资源服务器可以共享同一套实现。
+// net/http 的 JWKS 发布器与 HTTP 抓取传输位于 github.com/shibingli/ydx/auth/router/token/jose。
 //
 // Security posture | 安全定位：
 //
@@ -29,10 +27,10 @@
 //   - Token headers with duplicate member names are refused before decoding, so two parsers can
 //     never disagree about which value is authoritative. | 成员名重复的令牌头部在解码前即被拒绝，
 //     因此任何两个解析器都不可能对哪个取值生效产生分歧。
-//   - KeySet.Handler omits symmetric "oct" keys, because publishing "k" would disclose the secret;
-//     enabling IncludeSymmetricKeys is reserved for trusted internal distribution. |
-//     KeySet.Handler 会省略对称 "oct" 密钥，因为发布 "k" 会泄露密钥；IncludeSymmetricKeys 仅供
-//     可信内部发布使用。
+//   - The JWKS publisher in auth/router/token/jose omits symmetric "oct" keys, because publishing
+//     "k" would disclose the secret; enabling IncludeSymmetricKeys is reserved for trusted internal
+//     distribution. | auth/router/token/jose 的 JWKS 发布器会省略对称 "oct" 密钥，因为发布 "k"
+//     会泄露密钥；IncludeSymmetricKeys 仅供可信内部发布使用。
 //   - Verify and Decrypt reject inputs above DefaultMaxTokenSize before decoding, so a hostile
 //     caller cannot force unbounded allocation; large payloads raise MaxTokenSize explicitly. |
 //     Verify 与 Decrypt 在解码前拒绝超过 DefaultMaxTokenSize 的输入，恶意调用方无法强制无界分配；
@@ -92,11 +90,11 @@ var (
 	ErrDecryptionFailed = errs.New("jose: decryption failed | jose：解密失败")
 	// ErrUnsupportedEnc reports an unsupported JWE enc value. | ErrUnsupportedEnc 表示不受支持的 JWE enc 取值。
 	ErrUnsupportedEnc = errs.New("jose: encryption algorithm not supported | jose：加密算法不受支持")
-	// ErrInvalidConfig reports a missing or contradictory option or HTTP endpoint. | ErrInvalidConfig 表示选项或 HTTP 端点缺失或互相矛盾。
+	// ErrInvalidConfig reports a missing or contradictory option or fetch endpoint. | ErrInvalidConfig 表示选项或抓取端点缺失或互相矛盾。
 	ErrInvalidConfig = errs.New("jose: invalid configuration | jose：配置非法")
-	// ErrResponseTooLarge reports an HTTP body that exceeded the configured limit. | ErrResponseTooLarge 表示 HTTP 正文超过配置上限。
+	// ErrResponseTooLarge reports a response body that exceeded the configured limit. | ErrResponseTooLarge 表示响应正文超过配置上限。
 	ErrResponseTooLarge = errs.New("jose: response body exceeds limit | jose：响应体超过限制")
-	// ErrFetchFailed reports a failed JWKS HTTP exchange. | ErrFetchFailed 表示 JWKS HTTP 交互失败。
+	// ErrFetchFailed reports a failed key-set fetch exchange. | ErrFetchFailed 表示密钥集获取交互失败。
 	ErrFetchFailed = errs.New("jose: key set fetch failed | jose：密钥集获取失败")
 	// ErrClaimsInvalid reports a payload that failed the optional JWT claim validation. | ErrClaimsInvalid 表示载荷未通过可选的 JWT 声明校验。
 	ErrClaimsInvalid = errs.New("jose: invalid claims | jose：声明无效")

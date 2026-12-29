@@ -2,7 +2,6 @@ package oauth2
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"time"
 
@@ -14,7 +13,7 @@ import (
 func timeUnix(seconds int64) time.Time { return time.Unix(seconds, 0).UTC() }
 
 // grantTokenExchange performs RFC 8693 token exchange. | grantTokenExchange 执行 RFC 8693 令牌交换。
-func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Values) (*TokenResponse, error) {
+func (s *Server) grantTokenExchange(request grantRequest, client *Client, form url.Values) (*TokenResponse, error) {
 	if !s.config.EnableTokenExchange {
 		return nil, errs.Detail(ErrUnsupportedGrantType, "token exchange is disabled | 令牌交换已禁用")
 	}
@@ -26,7 +25,7 @@ func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Va
 	if subjectToken == "" || subjectType == "" {
 		return nil, errs.Detail(ErrInvalidRequest, "subject_token and subject_token_type are required | subject_token 与 subject_token_type 必填")
 	}
-	principal, err := s.validateSubjectToken(r.Context(), subjectType, subjectToken)
+	principal, err := s.validateSubjectToken(request.context(), subjectType, subjectToken)
 	if err != nil {
 		// A rejected subject token is invalid_grant, matching the actor-token and JWT-bearer
 		// paths, instead of surfacing as a server_error. | 主体令牌被拒绝属于 invalid_grant，
@@ -41,7 +40,7 @@ func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Va
 		if actorType == "" {
 			return nil, errs.Detail(ErrInvalidRequest, "actor_token_type is required with actor_token | actor_token 必须带 actor_token_type")
 		}
-		if _, err := s.validateSubjectToken(r.Context(), actorType, actor); err != nil {
+		if _, err := s.validateSubjectToken(request.context(), actorType, actor); err != nil {
 			return nil, errs.Wrap(err, ErrInvalidGrant)
 		}
 	}
@@ -65,7 +64,7 @@ func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Va
 	if err != nil {
 		return nil, err
 	}
-	jkt, err := s.dpopForTokenRequest(r.Context(), r, "", "")
+	jkt, err := s.dpopForTokenRequest(request.context(), request.dpop, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +80,7 @@ func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Va
 		AMR:            append([]string(nil), principal.AMR...),
 		SessionID:      principal.SessionID,
 		DPoPJKT:        jkt,
-		CertThumbprint: certThumbprint(r),
+		CertThumbprint: request.certThumbprint(),
 		GrantID:        auth.NewID("grant"),
 		IssuedAt:       s.Now(),
 	}
@@ -91,7 +90,7 @@ func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Va
 	}
 	switch requestedType {
 	case SubjectTokenAccessToken:
-		response, err := s.issueTokens(r.Context(), grant, false)
+		response, err := s.issueTokens(request.context(), grant, false)
 		if err != nil {
 			return nil, err
 		}
@@ -101,7 +100,7 @@ func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Va
 		if s.config.TokenFormat != TokenFormatJWT {
 			return nil, errs.Detail(ErrInvalidRequest, "JWT access tokens are not enabled | 未启用 JWT 访问令牌")
 		}
-		response, err := s.issueTokens(r.Context(), grant, false)
+		response, err := s.issueTokens(request.context(), grant, false)
 		if err != nil {
 			return nil, err
 		}
@@ -114,7 +113,7 @@ func (s *Server) grantTokenExchange(r *http.Request, client *Client, form url.Va
 		if !HasScope(grant.Scopes, ScopeOpenID) {
 			grant.Scopes = append(grant.Scopes, ScopeOpenID)
 		}
-		response, err := s.issueTokens(r.Context(), grant, false)
+		response, err := s.issueTokens(request.context(), grant, false)
 		if err != nil {
 			return nil, err
 		}
@@ -176,7 +175,7 @@ func (s *Server) validateSubjectToken(ctx context.Context, tokenType, token stri
 }
 
 // grantJWTBearer performs the RFC 7523 JWT-bearer grant. | grantJWTBearer 执行 RFC 7523 JWT 承载授权。
-func (s *Server) grantJWTBearer(r *http.Request, client *Client, form url.Values) (*TokenResponse, error) {
+func (s *Server) grantJWTBearer(request grantRequest, client *Client, form url.Values) (*TokenResponse, error) {
 	if !s.config.EnableJWTBearer || s.config.JWTBearerValidator == nil {
 		return nil, errs.Detail(ErrUnsupportedGrantType, "JWT bearer grant is disabled | JWT 承载授权已禁用")
 	}
@@ -187,7 +186,7 @@ func (s *Server) grantJWTBearer(r *http.Request, client *Client, form url.Values
 	if assertion == "" {
 		return nil, errs.Detail(ErrInvalidRequest, "assertion is required | assertion 必填")
 	}
-	principal, err := s.config.JWTBearerValidator.ValidateJWTBearer(r.Context(), assertion)
+	principal, err := s.config.JWTBearerValidator.ValidateJWTBearer(request.context(), assertion)
 	if err != nil {
 		return nil, errs.Wrap(err, ErrInvalidGrant)
 	}
@@ -212,7 +211,7 @@ func (s *Server) grantJWTBearer(r *http.Request, client *Client, form url.Values
 	if err != nil {
 		return nil, err
 	}
-	jkt, err := s.dpopForTokenRequest(r.Context(), r, "", "")
+	jkt, err := s.dpopForTokenRequest(request.context(), request.dpop, "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -228,9 +227,9 @@ func (s *Server) grantJWTBearer(r *http.Request, client *Client, form url.Values
 		AMR:            append([]string(nil), principal.AMR...),
 		SessionID:      principal.SessionID,
 		DPoPJKT:        jkt,
-		CertThumbprint: certThumbprint(r),
+		CertThumbprint: request.certThumbprint(),
 		GrantID:        auth.NewID("grant"),
 		IssuedAt:       s.Now(),
 	}
-	return s.issueTokens(r.Context(), grant, s.shouldIssueRefresh(grant))
+	return s.issueTokens(request.context(), grant, s.shouldIssueRefresh(grant))
 }

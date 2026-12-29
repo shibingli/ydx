@@ -111,7 +111,7 @@ func TestVerifyIDTokenFailureBranches(t *testing.T) {
 	withoutJWKS := &Provider{Name: "no-jwks", UseOIDC: true, AuthURL: "https://auth", TokenURL: "https://token"}
 	adapter := &oauthAdapter{
 		provider: withoutJWKS,
-		client:   http.DefaultClient,
+		client:   testHTTPClient(http.DefaultClient),
 		now:      time.Now,
 		authURL:  withoutJWKS.AuthURL,
 		tokenURL: withoutJWKS.TokenURL,
@@ -129,7 +129,7 @@ func TestVerifyIDTokenFailureBranches(t *testing.T) {
 	}
 	adapter = &oauthAdapter{
 		provider: withoutClientID,
-		client:   http.DefaultClient,
+		client:   testHTTPClient(http.DefaultClient),
 		now:      time.Now,
 		authURL:  withoutClientID.AuthURL,
 		tokenURL: withoutClientID.TokenURL,
@@ -186,8 +186,5 @@ func TestBrokerNilHelpers(t *testing.T) {
 	}
 	if identity := toAuthIdentity(nil); identity != nil {
 		t.Fatalf("nil identity = %+v | 空身份 = %+v", identity, identity)
-	}
-	if _, err := callbackValues(nil, nil); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("nil callback err = %v | 空回调错误 = %v", err, err)
 	}
 }

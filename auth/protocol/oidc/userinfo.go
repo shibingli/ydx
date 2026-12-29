@@ -1,7 +1,7 @@
 package oidc
 
 import (
-	"net/http"
+	"context"
 
 	"github.com/shibingli/ydx/auth"
 	"github.com/shibingli/ydx/auth/protocol/oauth2"
@@ -9,36 +9,43 @@ import (
 	"github.com/shibingli/ydx/json"
 )
 
-// UserInfo serves the OpenID Connect UserInfo endpoint. | UserInfo 提供 OpenID Connect UserInfo 端点。
-func (p *Provider) UserInfo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		w.Header().Set("Allow", "GET, POST")
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request", "method not allowed | 方法不允许")
-		return
+// UserInfoResult is the transport-neutral result of the UserInfo endpoint. | UserInfoResult 是
+// UserInfo 端点的与传输无关结果。
+type UserInfoResult struct {
+	// Body is the response body. | Body 是响应正文。
+	Body []byte
+	// ContentType is application/json or application/jwt. | ContentType 为 application/json 或
+	// application/jwt。
+	ContentType string
+}
+
+// UserInfoResponse builds the OpenID Connect UserInfo response for an access token. proof carries
+// the DPoP sender constraint. | UserInfoResponse 为访问令牌构建 OpenID Connect UserInfo 响应。
+// proof 携带 DPoP 发送方约束。
+func (p *Provider) UserInfoResponse(ctx context.Context, accessToken string, proof oauth2.DPoPRequest) (*UserInfoResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	raw, err := bearerToken(r)
+	access, err := p.oauth.ValidateAccessTokenProof(ctx, accessToken, proof)
 	if err != nil {
-		unauthorized(w, "bearer token is missing | 缺少承载令牌")
-		return
-	}
-	access, err := p.oauth.ValidateAccessTokenRequest(r.Context(), r, raw)
-	if err != nil {
-		unauthorized(w, "access token is invalid | 访问令牌无效")
-		return
+		invalid := oauth2.NewError("invalid_token", "access token is invalid | 访问令牌无效")
+		invalid.Status = 401
+		return nil, invalid
 	}
 	if !oauth2.HasScope(access.Scopes, ScopeOpenID) {
 		// UserInfo is an OpenID Connect endpoint: only access tokens issued for the openid
 		// scope may call it (RFC 6750 section 3.3 insufficient_scope). | UserInfo 是 OpenID
 		// Connect 端点：只有为 openid 作用域签发的访问令牌可以调用（RFC 6750 第 3.3 节
 		// insufficient_scope）。
-		w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", scope="openid"`)
-		writeError(w, http.StatusForbidden, "insufficient_scope", "openid scope is required | 需要 openid 作用域")
-		return
+		insufficient := oauth2.NewError("insufficient_scope", "openid scope is required | 需要 openid 作用域")
+		insufficient.Status = 403
+		return nil, insufficient
 	}
-	client, err := p.oauth.Config().Clients.GetClient(r.Context(), access.ClientID)
+	client, err := p.oauth.Config().Clients.GetClient(ctx, access.ClientID)
 	if err != nil {
-		unauthorized(w, "access token client is unknown | 访问令牌客户端未知")
-		return
+		invalid := oauth2.NewError("invalid_token", "access token client is unknown | 访问令牌客户端未知")
+		invalid.Status = 401
+		return nil, invalid
 	}
 	principal := access.Principal.Clone()
 	if principal == nil {
@@ -55,28 +62,28 @@ func (p *Provider) UserInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	principal.ClientID = access.ClientID
-	claims, err := p.claims.UserInfoClaims(r.Context(), principal, access.Scopes)
+	claims, err := p.claims.UserInfoClaims(ctx, principal, access.Scopes)
 	if err != nil {
-		invalidConfig(w, err)
-		return
+		return nil, oauth2.NewError(oauth2.ErrorServerError, "server error | 服务器错误")
 	}
 	if claims == nil {
 		claims = make(map[string]any)
 	}
 	claims["sub"] = p.subjectForClient(client, access.Subject)
 	if client.UserInfoSignedResponseAlg == "" {
-		writeJSON(w, http.StatusOK, claims)
-		return
+		body, err := json.Marshal(claims)
+		if err != nil {
+			return nil, oauth2.NewError(oauth2.ErrorServerError, "server error | 服务器错误")
+		}
+		return &UserInfoResult{Body: body, ContentType: "application/json; charset=utf-8"}, nil
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
-		invalidConfig(w, err)
-		return
+		return nil, oauth2.NewError(oauth2.ErrorServerError, "server error | 服务器错误")
 	}
 	signingKey, err := p.signingKeyFor(client.UserInfoSignedResponseAlg)
 	if err != nil {
-		invalidConfig(w, err)
-		return
+		return nil, oauth2.NewError(oauth2.ErrorServerError, "server error | 服务器错误")
 	}
 	signed, err := jose.Sign(payload, signingKey, jose.SignOptions{
 		Alg: client.UserInfoSignedResponseAlg,
@@ -84,36 +91,28 @@ func (p *Provider) UserInfo(w http.ResponseWriter, r *http.Request) {
 		Typ: "JWT",
 	})
 	if err != nil {
-		invalidConfig(w, err)
-		return
+		return nil, oauth2.NewError(oauth2.ErrorServerError, "server error | 服务器错误")
 	}
 	body := []byte(signed)
-	contentType := "application/jwt"
-	if client.UserInfoEncryptedResponseAlg != "" {
-		enc := client.UserInfoEncryptedResponseEnc
-		if enc == "" {
-			enc = "A256GCM"
-		}
-		key, err := p.clientEncryptionKey(r.Context(), client)
-		if err != nil {
-			invalidConfig(w, err)
-			return
-		}
-		encrypted, err := jose.Encrypt(body, key, jose.EncryptOptions{
-			Alg: client.UserInfoEncryptedResponseAlg,
-			Enc: enc,
-			Typ: "JWT",
-			Cty: "JWT",
-		})
-		if err != nil {
-			invalidConfig(w, err)
-			return
-		}
-		body = []byte(encrypted)
+	if client.UserInfoEncryptedResponseAlg == "" {
+		return &UserInfoResult{Body: body, ContentType: "application/jwt"}, nil
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	enc := client.UserInfoEncryptedResponseEnc
+	if enc == "" {
+		enc = "A256GCM"
+	}
+	key, err := p.clientEncryptionKey(ctx, client)
+	if err != nil {
+		return nil, oauth2.NewError(oauth2.ErrorServerError, "server error | 服务器错误")
+	}
+	encrypted, err := jose.Encrypt(body, key, jose.EncryptOptions{
+		Alg: client.UserInfoEncryptedResponseAlg,
+		Enc: enc,
+		Typ: "JWT",
+		Cty: "JWT",
+	})
+	if err != nil {
+		return nil, oauth2.NewError(oauth2.ErrorServerError, "server error | 服务器错误")
+	}
+	return &UserInfoResult{Body: []byte(encrypted), ContentType: "application/jwt"}, nil
 }

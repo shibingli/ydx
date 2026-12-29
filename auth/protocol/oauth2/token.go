@@ -1,81 +1,62 @@
 package oauth2
 
 import (
-	"net/http"
+	"context"
 	"strings"
 
 	"github.com/shibingli/ydx/errs"
 )
 
-// Token is the token endpoint. | Token 是令牌端点。
-//
-// It is a router.HandlerFuncRaw and an http.HandlerFunc at the same time. | 它同时是 router.HandlerFuncRaw
-// 与 http.HandlerFunc。
-func (s *Server) Token(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "method %[1]s not allowed | 不允许方法 %[1]s", r.Method))
-		return
+// Token performs the token endpoint on transport-neutral input. | Token 对与传输无关的输入执行令牌
+// 端点。
+func (s *Server) Token(ctx context.Context, input TokenRequestInput) (*TokenResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	contentType := strings.ToLower(r.Header.Get("Content-Type"))
-	if !strings.HasPrefix(contentType, "application/x-www-form-urlencoded") {
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "token endpoint requires application/x-www-form-urlencoded | 令牌端点需要 application/x-www-form-urlencoded"))
-		return
-	}
-	limitFormBody(w, r)
-	if err := r.ParseForm(); err != nil {
-		s.writeOAuthError(w, r, errs.Wrap(err, ErrInvalidRequest))
-		return
-	}
-	form := r.PostForm
-	client, err := s.authenticateClient(r.Context(), r, form, s.config.TokenPath)
+	form := input.Form
+	client, err := s.authenticateClient(ctx, input.Client, form, s.config.TokenPath)
 	if err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+		return nil, err
 	}
 	grantType := strings.TrimSpace(form.Get("grant_type"))
 	if grantType == "" {
-		s.writeOAuthError(w, r, errs.Detail(ErrInvalidRequest, "grant_type is required | grant_type 必填"))
-		return
+		return nil, errs.Detail(ErrInvalidRequest, "grant_type is required | grant_type 必填")
 	}
 	// Verify DPoP before a grant consumes its single-use code or polls a device grant, so the
 	// use_dpop_nonce retry required by RFC 9449 still has state to redeem. | 在授权消费一次性授权码
 	// 或轮询设备许可之前校验 DPoP，使 RFC 9449 要求的 use_dpop_nonce 重试仍有状态可兑换。
-	prepared, err := s.preverifyTokenDPoP(r)
+	verifiedCtx, err := s.preverifyTokenDPoP(ctx, input.DPoP)
 	if err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+		return nil, err
 	}
-	r = prepared
+	request := grantRequest{ctx: verifiedCtx, dpop: input.DPoP, peerCertificates: input.Client.PeerCertificates}
 	var response *TokenResponse
 	switch grantType {
 	case GrantAuthorizationCode:
-		response, err = s.grantAuthorizationCode(r, client, form)
+		response, err = s.grantAuthorizationCode(request, client, form)
 	case GrantRefreshToken:
-		response, err = s.grantRefreshToken(r, client, form)
+		response, err = s.grantRefreshToken(request, client, form)
 	case GrantClientCredentials:
-		response, err = s.grantClientCredentials(r, client, form)
+		response, err = s.grantClientCredentials(request, client, form)
 	case GrantPassword:
-		response, err = s.grantPassword(r, client, form)
+		response, err = s.grantPassword(request, client, form)
 	case GrantDeviceCode:
-		response, err = s.grantDeviceCode(r, client, form)
+		response, err = s.grantDeviceCode(request, client, form)
 	case GrantTokenExchange:
-		response, err = s.grantTokenExchange(r, client, form)
+		response, err = s.grantTokenExchange(request, client, form)
 	case GrantJWTBearer:
-		response, err = s.grantJWTBearer(r, client, form)
+		response, err = s.grantJWTBearer(request, client, form)
 	default:
 		err = errs.Detail(ErrUnsupportedGrantType, "grant_type %[1]q | grant_type %[1]q", grantType)
 	}
 	if err != nil {
-		s.writeOAuthError(w, r, err)
-		return
+		return nil, err
 	}
+	result := &TokenResult{Response: response}
 	if response != nil && response.TokenType == TokenTypeDPoP {
-		if nonce := s.issueDPoPNonce(r.Context()); nonce != "" {
-			w.Header().Set(DPoPNonceHeader, nonce)
-		}
+		result.DPoPNonce = s.issueDPoPNonce(ctx)
 	}
-	writeJSON(w, http.StatusOK, response)
+	return result, nil
 }
 
 // grantScopes validates a token-endpoint scope request. | grantScopes 校验令牌端点作用域请求。

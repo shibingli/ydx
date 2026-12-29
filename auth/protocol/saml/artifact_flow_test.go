@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -27,7 +26,7 @@ const (
 // testAuthenticator returns an authenticator for the artifact test user. | testAuthenticator 返回工件
 // 测试用户的认证器。
 func testAuthenticator() Authenticator {
-	return AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+	return AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 		return &auth.Principal{Subject: "artifact-user", Email: "artifact@example.com", AuthTime: samlTestNow}, nil
 	})
 }
@@ -96,26 +95,37 @@ func artifactAuthnRequestXML(t *testing.T, id string) []byte {
 	return document
 }
 
-// issueArtifact drives the IdP SSO endpoint and returns the artifact and redirect query. |
-// issueArtifact 驱动 IdP SSO 端点并返回工件与重定向查询。
+// issueArtifact drives the IdP SSO action and returns the artifact and redirect query. | issueArtifact
+// 驱动 IdP SSO 动作并返回工件与重定向查询。
 func issueArtifact(t *testing.T, idp *IdentityProvider, relayState string) (string, *url.URL) {
 	t.Helper()
 	document := artifactAuthnRequestXML(t, auth.NewID("artifact-authn"))
-	request := httptest.NewRequest(http.MethodPost, "/sso", strings.NewReader(url.Values{
-		"SAMLRequest": {EncodePost(document)},
-		"RelayState":  {relayState},
-	}.Encode()))
-	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recorder := httptest.NewRecorder()
-	idp.HandleSSO(recorder, request)
-	if recorder.Code != http.StatusFound {
-		t.Fatalf("SSO status = %d body=%s", recorder.Code, recorder.Body.String())
+	result, err := idp.ProcessAuthnRequest(context.Background(), &SSORequest{
+		Encoded:    EncodePost(document),
+		RelayState: relayState,
+	})
+	if err != nil {
+		t.Fatalf("SSO: %v", err)
 	}
-	location, err := url.Parse(recorder.Header().Get("Location"))
+	if result.Action != SSOActionArtifact {
+		t.Fatalf("SSO action = %q", result.Action)
+	}
+	location, err := url.Parse(mustArtifactRedirect(t, result))
 	if err != nil {
 		t.Fatalf("location: %v", err)
 	}
 	return location.Query().Get(ArtifactParameter), location
+}
+
+// mustArtifactRedirect returns the artifact redirect URL of an SSO result. | mustArtifactRedirect 返回
+// SSO 结果的工件重定向 URL。
+func mustArtifactRedirect(t *testing.T, result *SSOResult) string {
+	t.Helper()
+	location, err := ArtifactRedirectURL(result.ACSURL, result.Artifact, result.RelayState)
+	if err != nil {
+		t.Fatalf("artifact redirect: %v", err)
+	}
+	return location
 }
 
 // artifactResolveBody builds a SOAP ArtifactResolve envelope with the given request ID. |
@@ -134,18 +144,7 @@ func artifactResolveBody(t *testing.T, id, destination, artifact, issuer string,
 	if err != nil {
 		t.Fatalf("artifact resolve: %v", err)
 	}
-	return buildSOAPEnvelope(document)
-}
-
-// postArtifactResolve posts a SOAP body to an artifact resolution handler. | postArtifactResolve 把
-// SOAP 正文发送到工件解析处理器。
-func postArtifactResolve(handler func(http.ResponseWriter, *http.Request), body []byte) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodPost, "https://idp.example/saml/artifact", strings.NewReader(string(body)))
-	request.Header.Set("Content-Type", SOAPContentType)
-	request.Header.Set("SOAPAction", SOAPActionArtifactResolve)
-	recorder := httptest.NewRecorder()
-	handler(recorder, request)
-	return recorder
+	return BuildSOAPEnvelope(document)
 }
 
 // artifactResponseNode parses a SOAP ArtifactResponse payload. | artifactResponseNode 解析 SOAP
@@ -207,7 +206,7 @@ func TestArtifactResolutionUnsignedRoundTrip(t *testing.T) {
 	artifactValue, _ := issueArtifact(t, idp, "")
 	resolveID := auth.NewID("artifact-resolve")
 	body := artifactResolveBody(t, resolveID, idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow)
-	recorder := postArtifactResolve(idp.HandleArtifactResolution, body)
+	recorder := exchangeArtifactResolve(idp, body)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -235,7 +234,7 @@ func TestArtifactResolutionUnsignedRoundTrip(t *testing.T) {
 		t.Fatalf("embedded response = %+v err=%v", parsed, err)
 	}
 
-	replay := postArtifactResolve(idp.HandleArtifactResolution, body)
+	replay := exchangeArtifactResolve(idp, body)
 	if replay.Code != http.StatusOK {
 		t.Fatalf("replay status = %d", replay.Code)
 	}
@@ -266,7 +265,7 @@ func TestArtifactResolutionRejectsUnsignedByDefault(t *testing.T) {
 	artifactValue, _ := issueArtifact(t, idp, "")
 	resolveID := auth.NewID("resolve-default")
 	body := artifactResolveBody(t, resolveID, idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow)
-	recorder := postArtifactResolve(idp.HandleArtifactResolution, body)
+	recorder := exchangeArtifactResolve(idp, body)
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("unsigned default status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -278,7 +277,7 @@ func TestArtifactResolutionRejectsUnsignedByDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sign resolve: %v", err)
 	}
-	recorder = postArtifactResolve(idp.HandleArtifactResolution, buildSOAPEnvelope(signed))
+	recorder = exchangeArtifactResolve(idp, BuildSOAPEnvelope(signed))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("signed default status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -308,7 +307,7 @@ func TestArtifactResolutionSignatures(t *testing.T) {
 			config.WantArtifactResolveSigned = true
 		})
 		artifactValue, _ := issueArtifact(t, idp, "")
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("status = %d", recorder.Code)
 		}
@@ -327,7 +326,7 @@ func TestArtifactResolutionSignatures(t *testing.T) {
 		resolveID := auth.NewID("resolve")
 		document := artifactResolveDocument(t, resolveID, idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity)
 		signed := signRequest(t, key, cert, document, resolveID)
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, buildSOAPEnvelope(signed))
+		recorder := exchangeArtifactResolve(idp, BuildSOAPEnvelope(signed))
 		if recorder.Code != http.StatusOK {
 			t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 		}
@@ -345,7 +344,7 @@ func TestArtifactResolutionSignatures(t *testing.T) {
 		document := artifactResolveDocument(t, resolveID, idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity)
 		signed := signRequest(t, key, cert, document, resolveID)
 		tampered := strings.Replace(string(signed), artifactValue, tamperedArtifact(t, artifactValue), 1)
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, buildSOAPEnvelope([]byte(tampered)))
+		recorder := exchangeArtifactResolve(idp, BuildSOAPEnvelope([]byte(tampered)))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 		}
@@ -356,7 +355,7 @@ func TestArtifactResolutionSignatures(t *testing.T) {
 		artifactValue, _ := issueArtifact(t, idp, "")
 		resolveID := auth.NewID("resolve")
 		signed := signRequest(t, key, cert, artifactResolveDocument(t, resolveID, idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity), resolveID)
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, buildSOAPEnvelope(signed))
+		recorder := exchangeArtifactResolve(idp, BuildSOAPEnvelope(signed))
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("status = %d", recorder.Code)
 		}
@@ -370,7 +369,7 @@ func TestArtifactResolutionRejections(t *testing.T) {
 	destination := idp.Config().ArtifactResolutionURL
 
 	t.Run("malformed artifact", func(t *testing.T) {
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), destination, "not-base64!", artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), destination, "not-base64!", artifactSPEntity, samlTestNow))
 		assertArtifactRequester(t, recorder, "invalid artifact")
 	})
 
@@ -383,7 +382,7 @@ func TestArtifactResolutionRejections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), destination, artifact.String(), artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), destination, artifact.String(), artifactSPEntity, samlTestNow))
 		assertArtifactRequester(t, recorder, "invalid artifact")
 	})
 
@@ -394,7 +393,7 @@ func TestArtifactResolutionRejections(t *testing.T) {
 			t.Fatal(err)
 		}
 		artifact.EndpointIndex = 1
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), destination, artifact.String(), artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), destination, artifact.String(), artifactSPEntity, samlTestNow))
 		assertArtifactRequester(t, recorder, "invalid artifact")
 	})
 
@@ -403,7 +402,7 @@ func TestArtifactResolutionRejections(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), destination, artifact.String(), artifactSPEntity, samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), destination, artifact.String(), artifactSPEntity, samlTestNow))
 		assertArtifactRequester(t, recorder, "invalid artifact")
 	})
 
@@ -415,14 +414,14 @@ func TestArtifactResolutionRejections(t *testing.T) {
 		})
 		artifactValue, _ := issueArtifact(t, idp, "")
 		current = current.Add(2 * time.Minute)
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, current))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, current))
 		assertArtifactRequester(t, recorder, "artifact expired")
 	})
 
 	t.Run("wrong requester", func(t *testing.T) {
 		idp, _, _, _ := newArtifactTestIdP(t, nil)
 		artifactValue, _ := issueArtifact(t, idp, "")
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, "https://other.example/metadata", samlTestNow))
+		recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, auth.NewID("resolve"), idp.Config().ArtifactResolutionURL, artifactValue, "https://other.example/metadata", samlTestNow))
 		assertArtifactRequester(t, recorder, "invalid artifact")
 	})
 
@@ -435,45 +434,26 @@ func TestArtifactResolutionRejections(t *testing.T) {
 		"wrong destination": artifactResolveBodyRaw(t, "resolve", Version, FormatTime(samlTestNow), "https://evil.example/ars", artifactIDPEntity, "AA=="),
 	}
 	for name, body := range invalidRequests {
-		recorder := postArtifactResolve(idp.HandleArtifactResolution, body)
+		recorder := exchangeArtifactResolve(idp, body)
 		if recorder.Code != http.StatusBadRequest {
 			t.Fatalf("%s status = %d body=%s", name, recorder.Code, recorder.Body.String())
 		}
 	}
 
-	otherPayload := buildSOAPEnvelope([]byte(`<samlp:LogoutRequest xmlns:samlp="` + NamespaceProtocol + `"/>`))
-	if recorder := postArtifactResolve(idp.HandleArtifactResolution, otherPayload); recorder.Code != http.StatusBadRequest {
+	otherPayload := BuildSOAPEnvelope([]byte(`<samlp:LogoutRequest xmlns:samlp="` + NamespaceProtocol + `"/>`))
+	if recorder := exchangeArtifactResolve(idp, otherPayload); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("unexpected payload status = %d", recorder.Code)
 	}
-	clientFault := buildSOAPEnvelope([]byte(`<soapenv:Fault xmlns:soapenv="` + NamespaceSOAP + `"><faultcode>soapenv:Client</faultcode><faultstring>bad</faultstring></soapenv:Fault>`))
-	if recorder := postArtifactResolve(idp.HandleArtifactResolution, clientFault); recorder.Code != http.StatusBadRequest {
+	clientFault := BuildSOAPEnvelope([]byte(`<soapenv:Fault xmlns:soapenv="` + NamespaceSOAP + `"><faultcode>soapenv:Client</faultcode><faultstring>bad</faultstring></soapenv:Fault>`))
+	if recorder := exchangeArtifactResolve(idp, clientFault); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("client fault status = %d", recorder.Code)
 	}
 
-	getRequest := httptest.NewRequest(http.MethodGet, "https://idp.example/saml/artifact", nil)
-	getRecorder := httptest.NewRecorder()
-	idp.HandleArtifactResolution(getRecorder, getRequest)
-	if getRecorder.Code != http.StatusMethodNotAllowed || getRecorder.Header().Get("Allow") != http.MethodPost {
-		t.Fatalf("GET status = %d", getRecorder.Code)
+	if err := CheckSOAPAction(SOAPActionArtifactResponse, SOAPContentType, SOAPActionArtifactResolve); err == nil {
+		t.Fatal("wrong SOAPAction accepted")
 	}
-	badAction := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, auth.NewID("resolve"), destination, "AA==", artifactSPEntity, samlTestNow))
-	if badAction.Code != http.StatusOK {
-		t.Fatalf("baseline status = %d", badAction.Code)
-	}
-	actionRequest := httptest.NewRequest(http.MethodPost, "/saml/artifact", strings.NewReader(string(artifactResolveBody(t, auth.NewID("resolve"), destination, "AA==", artifactSPEntity, samlTestNow))))
-	actionRequest.Header.Set("SOAPAction", SOAPActionArtifactResponse)
-	actionRecorder := httptest.NewRecorder()
-	idp.HandleArtifactResolution(actionRecorder, actionRequest)
-	if actionRecorder.Code != http.StatusBadRequest {
-		t.Fatalf("wrong SOAPAction status = %d", actionRecorder.Code)
-	}
-	oversized := httptest.NewRequest(http.MethodPost, "/saml/artifact", strings.NewReader("<x/>"))
-	oversized.Header.Set("SOAPAction", SOAPActionArtifactResolve)
-	oversized.ContentLength = MaxSOAPMessageBytes + 1
-	oversizedRecorder := httptest.NewRecorder()
-	idp.HandleArtifactResolution(oversizedRecorder, oversized)
-	if oversizedRecorder.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized status = %d", oversizedRecorder.Code)
+	if err := CheckSOAPAction("", SOAPContentType12+`; action="`+SOAPActionArtifactResolve+`"`, SOAPActionArtifactResolve); err != nil {
+		t.Fatalf("SOAP 1.2 action parameter rejected: %v", err)
 	}
 }
 
@@ -487,7 +467,7 @@ func TestArtifactSignResponseCompatibility(t *testing.T) {
 	})
 	artifactValue, _ := issueArtifact(t, idp, "")
 	resolveID := auth.NewID("resolve")
-	recorder := postArtifactResolve(idp.HandleArtifactResolution, artifactResolveBody(t, resolveID, idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
+	recorder := exchangeArtifactResolve(idp, artifactResolveBody(t, resolveID, idp.Config().ArtifactResolutionURL, artifactValue, artifactSPEntity, samlTestNow))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -497,24 +477,6 @@ func TestArtifactSignResponseCompatibility(t *testing.T) {
 	}
 	if got := artifactResponseStatusValue(t, payload); got != StatusSuccess {
 		t.Fatalf("status = %q", got)
-	}
-}
-
-// TestArtifactHandlerMounts checks router and net/http mounting of the resolution endpoint. |
-// TestArtifactHandlerMounts 校验解析端点在 router 与 net/http 上的挂载。
-func TestArtifactHandlerMounts(t *testing.T) {
-	idp, _, _, _ := newArtifactTestIdP(t, nil)
-	if idp.Config().ARSPath != "/saml/artifact" {
-		t.Fatalf("ARSPath = %q", idp.Config().ARSPath)
-	}
-	handler := idp.HTTPHandler("")
-	if handler == nil {
-		t.Fatal("nil HTTP handler")
-	}
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/saml/artifact", nil))
-	if recorder.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("mounted GET status = %d", recorder.Code)
 	}
 }
 
@@ -544,7 +506,7 @@ func artifactResolveBodyRaw(t *testing.T, id, version, instant, destination, iss
 		b = append(b, `<samlp:Artifact>`+htmlEscape(artifact)+`</samlp:Artifact>`...)
 	}
 	b = append(b, `</samlp:ArtifactResolve>`...)
-	return buildSOAPEnvelope(b)
+	return BuildSOAPEnvelope(b)
 }
 
 // artifactResolveDocument builds a standalone ArtifactResolve document. | artifactResolveDocument
@@ -596,14 +558,14 @@ func artifactResponseFault(t *testing.T, body []byte) *SOAPFault {
 
 // assertArtifactRequester asserts an ArtifactResponse with a requester status and message. |
 // assertArtifactRequester 断言携带请求方状态与消息的 ArtifactResponse。
-func assertArtifactRequester(t *testing.T, recorder *httptest.ResponseRecorder, message string) {
+func assertArtifactRequester(t *testing.T, exchange testArtifactExchange, message string) {
 	t.Helper()
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	if exchange.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", exchange.Code, exchange.Body.String())
 	}
-	payload := artifactResponseNode(t, recorder.Body.Bytes())
+	payload := artifactResponseNode(t, exchange.Body.Bytes())
 	if got := artifactResponseStatusValue(t, payload); got != StatusRequester {
-		t.Fatalf("status = %q body=%s", got, recorder.Body.String())
+		t.Fatalf("status = %q body=%s", got, exchange.Body.String())
 	}
 	status, _ := artifactResponseStatus(payload)
 	if status.StatusMessage == nil || !strings.Contains(status.StatusMessage.Value, message) {

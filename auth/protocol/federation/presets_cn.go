@@ -2,7 +2,6 @@ package federation
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -231,7 +230,7 @@ func wechatAuthURL(p *Provider, state, _, _ string) (string, error) {
 
 // wechatExchange redeems a WeChat code with the sns/oauth2 access_token API. | wechatExchange
 // 使用 sns/oauth2 access_token API 兑换微信 code。
-func wechatExchange(ctx context.Context, p *Provider, client *http.Client, code, _ string) (*Token, error) {
+func wechatExchange(ctx context.Context, p *Provider, client HTTPClient, code, _ string) (*Token, error) {
 	endpoint, err := appendQuery(p.TokenURL, map[string]string{
 		"appid":      p.ClientID,
 		"secret":     p.ClientSecret,
@@ -245,7 +244,7 @@ func wechatExchange(ctx context.Context, p *Provider, client *http.Client, code,
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	token, err := tokenFromBody(body, time.Now())
@@ -263,7 +262,7 @@ func wechatExchange(ctx context.Context, p *Provider, client *http.Client, code,
 
 // wechatUserInfo calls sns/userinfo and prefers unionid as the subject. | wechatUserInfo
 // 调用 sns/userinfo 并优先使用 unionid 作为主体。
-func wechatUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func wechatUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	openID := firstNonEmpty(token.OpenID, token.Raw["openid"])
 	if openID == "" {
 		return nil, errs.Detail(ErrUserInfo, "wechat token has no openid | 微信令牌缺少 openid")
@@ -281,7 +280,7 @@ func wechatUserInfo(ctx context.Context, p *Provider, client *http.Client, token
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)
@@ -321,7 +320,7 @@ func alipayAuthURL(p *Provider, state, _, _ string) (string, error) {
 
 // alipayExchange calls alipay.system.oauth.token with an RSA2 signature. | alipayExchange
 // 使用 RSA2 签名调用 alipay.system.oauth.token。
-func alipayExchange(ctx context.Context, p *Provider, client *http.Client, code, _ string) (*Token, error) {
+func alipayExchange(ctx context.Context, p *Provider, client HTTPClient, code, _ string) (*Token, error) {
 	params := alipayBaseParams(p, "alipay.system.oauth.token")
 	params["grant_type"] = "authorization_code"
 	params["code"] = code
@@ -339,7 +338,7 @@ func alipayExchange(ctx context.Context, p *Provider, client *http.Client, code,
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	raw, err := parseJSONObject(body)
@@ -362,7 +361,7 @@ func alipayExchange(ctx context.Context, p *Provider, client *http.Client, code,
 
 // alipayUserInfo calls alipay.user.info.share with an RSA2 signature. | alipayUserInfo
 // 使用 RSA2 签名调用 alipay.user.info.share。
-func alipayUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func alipayUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	if token == nil || token.AccessToken == "" {
 		return nil, errs.Detail(ErrUserInfo, "alipay token has no access token | 支付宝令牌缺少访问令牌")
 	}
@@ -375,7 +374,7 @@ func alipayUserInfo(ctx context.Context, p *Provider, client *http.Client, token
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)
@@ -400,7 +399,7 @@ func alipayUserInfo(ctx context.Context, p *Provider, client *http.Client, token
 
 // dingTalkExchange uses the JSON v1.0 userAccessToken API. | dingTalkExchange 使用 JSON v1.0
 // userAccessToken API。
-func dingTalkExchange(ctx context.Context, p *Provider, client *http.Client, code, _ string) (*Token, error) {
+func dingTalkExchange(ctx context.Context, p *Provider, client HTTPClient, code, _ string) (*Token, error) {
 	payload := map[string]string{
 		"clientId":     p.ClientID,
 		"clientSecret": p.ClientSecret,
@@ -411,7 +410,7 @@ func dingTalkExchange(ctx context.Context, p *Provider, client *http.Client, cod
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	token, err := tokenFromBody(body, time.Now())
@@ -423,14 +422,14 @@ func dingTalkExchange(ctx context.Context, p *Provider, client *http.Client, cod
 
 // dingTalkUserInfo calls contact/users/me with the DingTalk access token header. | dingTalkUserInfo
 // 使用钉钉访问令牌请求头调用 contact/users/me。
-func dingTalkUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func dingTalkUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	status, body, err := getProvider(ctx, client, p.UserInfoURL, map[string]string{
 		"x-acs-dingtalk-access-token": token.AccessToken,
 	})
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)
@@ -470,7 +469,7 @@ func feishuAuthURL(p *Provider, state, _, _ string) (string, error) {
 
 // feishuExchange posts a client_id/client_secret JSON body to the OIDC access_token API.
 // feishuExchange 把 client_id/client_secret JSON 体提交到 OIDC access_token API。
-func feishuExchange(ctx context.Context, p *Provider, client *http.Client, code, _ string) (*Token, error) {
+func feishuExchange(ctx context.Context, p *Provider, client HTTPClient, code, _ string) (*Token, error) {
 	payload := map[string]string{
 		"grant_type":    "authorization_code",
 		"code":          code,
@@ -482,7 +481,7 @@ func feishuExchange(ctx context.Context, p *Provider, client *http.Client, code,
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	raw, err := parseJSONObject(body)
@@ -502,14 +501,14 @@ func feishuExchange(ctx context.Context, p *Provider, client *http.Client, code,
 
 // feishuUserInfo calls authen/v1/user_info and maps open_id/union_id. | feishuUserInfo
 // 调用 authen/v1/user_info 并映射 open_id/union_id。
-func feishuUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func feishuUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	status, body, err := getProvider(ctx, client, p.UserInfoURL, map[string]string{
 		"Authorization": "Bearer " + token.AccessToken,
 	})
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)
@@ -555,7 +554,7 @@ func wecomAuthURL(p *Provider, state, _, _ string) (string, error) {
 
 // wecomExchange gets the corp access token and resolves the code at getuserinfo. | wecomExchange
 // 获取企业访问令牌并在 getuserinfo 解析 code。
-func wecomExchange(ctx context.Context, p *Provider, client *http.Client, code, _ string) (*Token, error) {
+func wecomExchange(ctx context.Context, p *Provider, client HTTPClient, code, _ string) (*Token, error) {
 	tokenEndpoint, err := appendQuery(p.TokenURL, map[string]string{
 		"corpid":     p.ClientID,
 		"corpsecret": p.ClientSecret,
@@ -567,7 +566,7 @@ func wecomExchange(ctx context.Context, p *Provider, client *http.Client, code, 
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	tokenRaw, err := parseJSONObject(body)
@@ -592,7 +591,7 @@ func wecomExchange(ctx context.Context, p *Provider, client *http.Client, code, 
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	authRaw, err := parseJSONObject(body)
@@ -618,7 +617,7 @@ func wecomExchange(ctx context.Context, p *Provider, client *http.Client, code, 
 
 // wecomUserInfo enriches an internal WeCom user with cgi-bin/user/get. | wecomUserInfo
 // 使用 cgi-bin/user/get 补充企业微信内部用户信息。
-func wecomUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func wecomUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	rawValues := cloneMap(token.Raw)
 	userID := firstNonEmpty(rawValues["userid"], rawValues["user_id"], rawValues["UserId"])
 	openID := firstNonEmpty(rawValues["openid"], rawValues["open_id"], rawValues["external_userid"])
@@ -635,7 +634,7 @@ func wecomUserInfo(ctx context.Context, p *Provider, client *http.Client, token 
 		if err != nil {
 			return nil, errs.Wrap(err, ErrUserInfo)
 		}
-		if status != http.StatusOK {
+		if status != statusOK {
 			return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 		}
 		raw, err := parseJSONObject(body)
@@ -660,7 +659,7 @@ func wecomUserInfo(ctx context.Context, p *Provider, client *http.Client, token 
 }
 
 // qqExchange fetches the QQ OpenID after the token exchange. | qqExchange 在令牌兑换后获取 QQ OpenID。
-func qqExchange(ctx context.Context, p *Provider, client *http.Client, code, _ string) (*Token, error) {
+func qqExchange(ctx context.Context, p *Provider, client HTTPClient, code, _ string) (*Token, error) {
 	endpoint, err := appendQuery(p.TokenURL, map[string]string{
 		"grant_type":    "authorization_code",
 		"client_id":     p.ClientID,
@@ -676,7 +675,7 @@ func qqExchange(ctx context.Context, p *Provider, client *http.Client, code, _ s
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	token, err := tokenFromBody(body, time.Now())
@@ -694,7 +693,7 @@ func qqExchange(ctx context.Context, p *Provider, client *http.Client, code, _ s
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, tokenHTTPError(status, body)
 	}
 	raw, err := parseJSONObject(body)
@@ -715,7 +714,7 @@ func qqExchange(ctx context.Context, p *Provider, client *http.Client, code, _ s
 
 // qqUserInfo calls user/get_user_info with the QQ OpenID. | qqUserInfo 使用 QQ OpenID 调用
 // user/get_user_info。
-func qqUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func qqUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	openID := firstNonEmpty(token.OpenID, token.Raw["openid"])
 	if openID == "" {
 		return nil, errs.Detail(ErrUserInfo, "qq token has no openid | QQ 令牌缺少 openid")
@@ -733,7 +732,7 @@ func qqUserInfo(ctx context.Context, p *Provider, client *http.Client, token *To
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)
@@ -758,7 +757,7 @@ func qqUserInfo(ctx context.Context, p *Provider, client *http.Client, token *To
 
 // weiboUserInfo calls users/show.json with the Weibo uid. | weiboUserInfo 使用微博 uid 调用
 // users/show.json。
-func weiboUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func weiboUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	uid := firstNonEmpty(token.Raw["uid"], token.OpenID)
 	if uid == "" {
 		return nil, errs.Detail(ErrUserInfo, "weibo token has no uid | 微博令牌缺少 uid")
@@ -774,7 +773,7 @@ func weiboUserInfo(ctx context.Context, p *Provider, client *http.Client, token 
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)
@@ -799,7 +798,7 @@ func weiboUserInfo(ctx context.Context, p *Provider, client *http.Client, token 
 
 // baiduUserInfo calls users/getInfo with access_token in the query. | baiduUserInfo
 // 在查询参数中携带 access_token 调用 users/getInfo。
-func baiduUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func baiduUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	endpoint, err := appendQuery(p.UserInfoURL, map[string]string{"access_token": token.AccessToken})
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
@@ -808,7 +807,7 @@ func baiduUserInfo(ctx context.Context, p *Provider, client *http.Client, token 
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)
@@ -832,7 +831,7 @@ func baiduUserInfo(ctx context.Context, p *Provider, client *http.Client, token 
 
 // giteeUserInfo calls api/v5/user with access_token in the query. | giteeUserInfo
 // 在查询参数中携带 access_token 调用 api/v5/user。
-func giteeUserInfo(ctx context.Context, p *Provider, client *http.Client, token *Token) (*Identity, error) {
+func giteeUserInfo(ctx context.Context, p *Provider, client HTTPClient, token *Token) (*Identity, error) {
 	endpoint, err := appendQuery(p.UserInfoURL, map[string]string{"access_token": token.AccessToken})
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
@@ -841,7 +840,7 @@ func giteeUserInfo(ctx context.Context, p *Provider, client *http.Client, token 
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status != http.StatusOK {
+	if status != statusOK {
 		return nil, providerStatusError(ErrUserInfo, p.Name, "UserInfo", status)
 	}
 	raw, err := parseJSONObject(body)

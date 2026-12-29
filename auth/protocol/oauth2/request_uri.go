@@ -2,13 +2,10 @@ package oauth2
 
 import (
 	"context"
-	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/shibingli/ydx/errs"
@@ -36,14 +33,14 @@ type requestURICache struct {
 	mu      sync.Mutex
 	entries map[string]cachedRequestObject
 	used    map[string]time.Time
-	client  *http.Client
+	fetcher Fetcher
 	config  RequestURIConfig
 	now     func() time.Time
 }
 
 // newRequestURICache normalizes the configuration and returns a cache. | newRequestURICache 规范化
 // 配置并返回缓存。
-func newRequestURICache(config RequestURIConfig, now func() time.Time) *requestURICache {
+func newRequestURICache(config RequestURIConfig, fetcher Fetcher, now func() time.Time) *requestURICache {
 	if config.Timeout <= 0 {
 		config.Timeout = 5 * time.Second
 	}
@@ -59,64 +56,12 @@ func newRequestURICache(config RequestURIConfig, now func() time.Time) *requestU
 	if now == nil {
 		now = time.Now
 	}
-	client := config.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout:   config.Timeout,
-			Transport: requestObjectTransport(config.AllowLoopback),
-		}
-	} else {
-		// Copy before changing redirect policy so the caller's client is never mutated. | 修改
-		// 重定向策略前先复制，避免改动调用方客户端。
-		copied := *client
-		client = &copied
-	}
-	// A redirect can point at an internal service after the initial URL passed every check, so
-	// request-object fetches never follow one. | 重定向可能在初始 URL 通过检查后指向内部服务，
-	// 因此请求对象抓取从不跟随重定向。
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &requestURICache{
 		entries: make(map[string]cachedRequestObject),
 		used:    make(map[string]time.Time),
-		client:  client,
+		fetcher: fetcher,
 		config:  config,
 		now:     now,
-	}
-}
-
-// requestObjectTransport returns an egress transport that refuses non-public addresses. |
-// requestObjectTransport 返回拒绝非公网地址的出站传输。
-func requestObjectTransport(allowLoopback bool) *http.Transport {
-	dialer := &net.Dialer{
-		Timeout: 5 * time.Second,
-		Control: func(_, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				host = address
-			}
-			ip := net.ParseIP(strings.Trim(host, "[]"))
-			if ip == nil {
-				return nil
-			}
-			if ip.IsLoopback() {
-				if allowLoopback {
-					return nil
-				}
-				return errs.Detail(ErrInvalidRequestURI, "loopback request_uri is not allowed | 不允许回环 request_uri")
-			}
-			if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-				ip.IsUnspecified() || ip.IsMulticast() {
-				return errs.Detail(ErrInvalidRequestURI, "non-public request_uri address is not allowed | 不允许非公网 request_uri 地址")
-			}
-			return nil
-		},
-	}
-	return &http.Transport{
-		Proxy:                 nil,
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 5 * time.Second,
 	}
 }
 
@@ -132,26 +77,33 @@ func (c *requestURICache) Fetch(ctx context.Context, client *Client, requestURI 
 	if body, ok := c.lookup(requestURI); ok {
 		return body, nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
-	if err != nil {
-		return "", NewError(ErrorInvalidRequestURI, "request_uri cannot be requested | 无法请求 request_uri")
+	if c.fetcher == nil {
+		return "", errs.Detail(ErrInvalidConfig, "request_uri fetching needs a configured Fetcher | request_uri 抓取需要配置 Fetcher")
 	}
-	req.Header.Set("Accept", "application/oauth-authz-req+jwt, application/jwt, application/json")
-	resp, err := c.client.Do(req)
+	if c.config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.config.Timeout)
+		defer cancel()
+	}
+	resp, err := c.fetcher.Fetch(ctx, &FetchRequest{
+		Method:        "GET",
+		URL:           parsed.String(),
+		PublicOnly:    true,
+		AllowLoopback: c.config.AllowLoopback,
+		Header: map[string][]string{
+			"Accept": {"application/oauth-authz-req+jwt, application/jwt, application/json"},
+		},
+	})
 	if err != nil {
 		return "", NewError(ErrorInvalidRequestURI, "request_uri fetch failed | request_uri 抓取失败")
 	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
+	if resp.Status != 200 {
 		return "", NewError(ErrorInvalidRequestURI, "request_uri returned a non-200 status | request_uri 返回非 200 状态")
 	}
-	if !requestObjectContentType(resp.Header.Get("Content-Type")) {
+	if !requestObjectContentType(resp.HeaderValue("Content-Type")) {
 		return "", NewError(ErrorInvalidRequestURI, "request_uri content type is not a request object | request_uri 内容类型不是请求对象")
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, c.config.MaxSize+1))
-	if err != nil {
-		return "", NewError(ErrorInvalidRequestURI, "request_uri body cannot be read | 无法读取 request_uri 正文")
-	}
+	body := resp.Body
 	if int64(len(body)) > c.config.MaxSize {
 		return "", NewError(ErrorInvalidRequestURI, "request_uri body is too large | request_uri 正文过大")
 	}

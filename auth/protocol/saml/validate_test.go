@@ -3,7 +3,6 @@ package saml
 import (
 	"context"
 	"errors"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +67,7 @@ func TestResolveACSPrefersRegisteredEndpoint(t *testing.T) {
 				AssertionConsumerService: []IndexedEndpoint{{Binding: BindingHTTPPost, Location: "https://sp.example/saml/acs"}},
 			},
 		}},
-		Authenticator: AuthenticatorFunc(func(context.Context, http.ResponseWriter, *http.Request, *AuthnRequest) (*auth.Principal, error) {
+		Authenticator: AuthenticatorFunc(func(context.Context, *AuthnRequest) (*auth.Principal, error) {
 			return &auth.Principal{Subject: "alice"}, nil
 		}),
 	})

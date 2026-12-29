@@ -25,12 +25,16 @@
 //	ok := cn.ValidateUnifiedSocialCreditCode("91350100M000100Y43")
 //	masked := cn.MaskMobile(mobile)                       // "138****8000"
 //
-// # HTTP entries | HTTP 入口
+// # Transport | 传输
 //
-// HTTPVerifier and HTTPProvider are plain net/http clients and work with or without ydx/router; they
-// are configured with a URL and optional header/signing hooks, so no vendor credential is hardcoded. |
-// HTTPVerifier 与 HTTPProvider 是标准 net/http 客户端，可与 ydx/router 配合使用也可独立使用；它们
-// 通过 URL 与可选的请求头/签名钩子配置，不硬编码任何厂商凭据。
+// The package has no network dependency. HTTPVerifier and HTTPProvider live in
+// github.com/shibingli/ydx/auth/router/identity/cn, which wraps EncodeRealNameRequest /
+// DecodeRealNameResponse and EncodeSMSRequest / DecodeSMSResponse around a net/http transport.
+// The encoders validate and trim caller input, and the decoders reject non-2xx statuses, malformed
+// bodies and oversized fields without echoing provider bytes. | 本包不依赖网络。HTTPVerifier 与
+// HTTPProvider 位于 github.com/shibingli/ydx/auth/router/identity/cn，它在 net/http 传输之上复用
+// EncodeRealNameRequest/DecodeRealNameResponse 与 EncodeSMSRequest/DecodeSMSResponse。编码器负责
+// 校验与去除调用方输入的首尾空白，解码器拒绝非 2xx 状态、非法正文与超限字段且不回显服务方字节。
 package cn
 
 import (

@@ -2,7 +2,6 @@ package oauth2
 
 import (
 	"context"
-	"net/http"
 	"strings"
 
 	"github.com/shibingli/ydx/errs"
@@ -26,20 +25,20 @@ type tokenDPoPProof struct {
 // single-use state, so a use_dpop_nonce challenge never destroys an authorization code or device
 // code that the client is about to retry. | preverifyTokenDPoP 在任何授权消费一次性状态之前校验
 // 可选的令牌端点证明，因此 use_dpop_nonce 挑战绝不会销毁客户端即将重试的授权码或设备码。
-func (s *Server) preverifyTokenDPoP(r *http.Request) (*http.Request, error) {
-	if r == nil {
-		return nil, errs.Detail(ErrInvalidRequest, "request is nil | 请求为空")
+func (s *Server) preverifyTokenDPoP(ctx context.Context, request DPoPRequest) (context.Context, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	jkt, err := s.dpopForTokenRequest(r.Context(), r, "", "")
+	jkt, err := s.dpopForTokenRequest(ctx, request, "", "")
 	if err != nil {
 		return nil, err
 	}
-	verified := strings.TrimSpace(r.Header.Get("DPoP")) != ""
+	verified := strings.TrimSpace(request.Proof) != ""
 	if verified && jkt == "" {
 		return nil, errs.Detail(ErrInvalidDPoPProof, "verifier returned an empty thumbprint | 校验器返回空指纹")
 	}
 	proof := tokenDPoPProof{jkt: jkt, verified: verified}
-	return r.WithContext(context.WithValue(r.Context(), tokenDPoPContextKey{}, proof)), nil
+	return context.WithValue(ctx, tokenDPoPContextKey{}, proof), nil
 }
 
 // dpopForTokenRequest validates an optional DPoP proof on a token request. | dpopForTokenRequest
@@ -51,7 +50,7 @@ func (s *Server) preverifyTokenDPoP(r *http.Request) (*http.Request, error) {
 // after a grant was consumed. | 当授权码或刷新令牌已绑定密钥时 expectedJKT 非空；此时证明必须呈现
 // 相同指纹。当 Server.Token 已校验证明时复用缓存结果，避免证明 jti 被当作重放拒绝，也避免在授权
 // 被消费后才出现挑战。
-func (s *Server) dpopForTokenRequest(ctx context.Context, r *http.Request, expectedJKT, accessToken string) (string, error) {
+func (s *Server) dpopForTokenRequest(ctx context.Context, request DPoPRequest, expectedJKT, accessToken string) (string, error) {
 	if ctx != nil {
 		if pre, ok := ctx.Value(tokenDPoPContextKey{}).(tokenDPoPProof); ok {
 			if !pre.verified {
@@ -69,10 +68,7 @@ func (s *Server) dpopForTokenRequest(ctx context.Context, r *http.Request, expec
 			return pre.jkt, nil
 		}
 	}
-	proof := ""
-	if r != nil {
-		proof = strings.TrimSpace(r.Header.Get("DPoP"))
-	}
+	proof := strings.TrimSpace(request.Proof)
 	if proof == "" {
 		if expectedJKT != "" {
 			return "", errs.Detail(ErrInvalidDPoPProof, "bound token requires a DPoP proof | 绑定令牌要求 DPoP 证明")
@@ -85,7 +81,7 @@ func (s *Server) dpopForTokenRequest(ctx context.Context, r *http.Request, expec
 	if s.config.DPoPVerifier == nil {
 		return "", errs.Detail(ErrInvalidDPoPProof, "DPoP verifier is not configured | 未配置 DPoP 校验器")
 	}
-	jkt, err := s.config.DPoPVerifier.VerifyProof(ctx, proof, r.Method, requestTarget(r), accessToken)
+	jkt, err := s.config.DPoPVerifier.VerifyProof(ctx, proof, request.Method, request.Target, accessToken)
 	if err != nil {
 		return "", errs.Wrap(err, ErrInvalidDPoPProof)
 	}

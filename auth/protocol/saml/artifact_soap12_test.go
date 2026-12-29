@@ -1,7 +1,6 @@
 package saml
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -46,77 +45,24 @@ func artifactResolutionResponseBody(requestBody []byte) ([]byte, SOAPVersion, bo
 	return artifactResolutionPayload(requestID), envelope.version, true
 }
 
-// TestArtifactSOAP12IdPResolution checks SOAP 1.2 request handling and versioned faults at the IdP.
-// | TestArtifactSOAP12IdPResolution 校验 IdP 的 SOAP 1.2 请求处理与版本化异常。
+// TestArtifactSOAP12IdPResolution checks SOAP 1.2 ArtifactResolve handling at the IdP. |
+// TestArtifactSOAP12IdPResolution 校验 IdP 的 SOAP 1.2 ArtifactResolve 处理。
 func TestArtifactSOAP12IdPResolution(t *testing.T) {
 	idp, _, _, _ := newArtifactTestIdP(t, nil)
-	postSOAP12 := func(t *testing.T, artifactValue, requestID, action string) *httptest.ResponseRecorder {
-		t.Helper()
-		document := artifactResolveDocument(t, requestID, "", artifactValue, artifactSPEntity)
-		body := buildSOAPEnvelopeVersion(SOAPVersion12, document)
-		request := httptest.NewRequest(http.MethodPost, "https://idp.example/saml/artifact", bytes.NewReader(body))
-		contentType := SOAPContentType12
-		if action != "" {
-			contentType += `; action="` + action + `"`
-		}
-		request.Header.Set("Content-Type", contentType)
-		recorder := httptest.NewRecorder()
-		idp.HandleArtifactResolution(recorder, request)
-		return recorder
+	artifactValue, _ := issueArtifact(t, idp, "")
+	document := artifactResolveDocument(t, "resolve-soap12", "", artifactValue, artifactSPEntity)
+	body := BuildSOAPEnvelopeVersion(SOAPVersion12, document)
+	result, err := idp.ProcessArtifactResolve(context.Background(), body)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
 	}
-
-	t.Run("SOAP 1.2 request succeeds with a SOAP 1.2 response", func(t *testing.T) {
-		artifactValue, _ := issueArtifact(t, idp, "")
-		recorder := postSOAP12(t, artifactValue, "resolve-soap12", SOAPActionArtifactResolve)
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
-		}
-		if got := recorder.Header().Get("Content-Type"); got != SOAPContentType12 {
-			t.Fatalf("Content-Type = %q", got)
-		}
-		envelope, err := parseSOAPEnvelope(recorder.Body.Bytes())
-		if err != nil || envelope.version != SOAPVersion12 {
-			t.Fatalf("response envelope = %v, err = %v", envelope, err)
-		}
-		payload := artifactResponseNode(t, recorder.Body.Bytes())
-		if got := artifactResponseStatusValue(t, payload); got != StatusSuccess {
-			t.Fatalf("status = %q body=%s", got, recorder.Body.String())
-		}
-	})
-
-	t.Run("SOAP 1.2 envelope is accepted without a content type", func(t *testing.T) {
-		artifactValue, _ := issueArtifact(t, idp, "")
-		document := artifactResolveDocument(t, "resolve-soap12-no-content-type", "", artifactValue, artifactSPEntity)
-		body := buildSOAPEnvelopeVersion(SOAPVersion12, document)
-		request := httptest.NewRequest(http.MethodPost, "https://idp.example/saml/artifact", bytes.NewReader(body))
-		recorder := httptest.NewRecorder()
-		idp.HandleArtifactResolution(recorder, request)
-		if recorder.Code != http.StatusOK {
-			t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
-		}
-		if got := recorder.Header().Get("Content-Type"); got != SOAPContentType12 {
-			t.Fatalf("Content-Type = %q", got)
-		}
-		payload := artifactResponseNode(t, recorder.Body.Bytes())
-		if got := artifactResponseStatusValue(t, payload); got != StatusSuccess {
-			t.Fatalf("status = %q body=%s", got, recorder.Body.String())
-		}
-	})
-
-	t.Run("SOAP 1.2 action mismatch returns a Sender fault", func(t *testing.T) {
-		artifactValue, _ := issueArtifact(t, idp, "")
-		recorder := postSOAP12(t, artifactValue, "resolve-soap12-bad-action", SOAPActionArtifactResponse)
-		if recorder.Code != http.StatusBadRequest {
-			t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
-		}
-		if got := recorder.Header().Get("Content-Type"); got != SOAPContentType12 {
-			t.Fatalf("Content-Type = %q", got)
-		}
-		fault := artifactResponseFault(t, recorder.Body.Bytes())
-		if fault.Code != "env:Sender" {
-			t.Fatalf("fault code = %q", fault.Code)
-		}
-	})
+	if result.Version != SOAPVersion12 {
+		t.Fatalf("response version = %q", result.Version)
+	}
+	payload := artifactResponseNode(t, BuildSOAPEnvelopeVersion(result.Version, result.Payload))
+	if got := artifactResponseStatusValue(t, payload); got != StatusSuccess {
+		t.Fatalf("status = %q", got)
+	}
 }
 
 // TestArtifactSPUsesSOAP12 checks that the SP selects SOAP 1.2 by configuration. |
@@ -135,14 +81,17 @@ func TestArtifactSPUsesSOAP12(t *testing.T) {
 		mu.Lock()
 		observedContentType = r.Header.Get("Content-Type")
 		observedActionHeader = r.Header.Get("SOAPAction")
-		observedActionParam = soapActionFromContentType(observedContentType)
+		observedActionParam = SOAPActionFromContentType(observedContentType)
 		if envelope, err := parseSOAPEnvelope(body); err == nil {
 			observedVersion = envelope.version
 		}
 		mu.Unlock()
-		clone := r.Clone(r.Context())
-		clone.Body = io.NopCloser(bytes.NewReader(body))
-		idp.HandleArtifactResolution(w, clone)
+		response, version, ok := artifactResolutionResponseBody(body)
+		if !ok {
+			http.Error(w, "bad artifact resolve", http.StatusBadRequest)
+			return
+		}
+		writeTestSOAPPayload(w, version, response)
 	}))
 	defer server.Close()
 	idp, _, _, _ = newArtifactTestIdP(t, func(config *IdentityProviderConfig) {
@@ -157,7 +106,7 @@ func TestArtifactSPUsesSOAP12(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveArtifact: %v", err)
 	}
-	if !strings.Contains(string(raw), `xmlns="`+NamespaceProtocol+`"`) || !strings.Contains(string(raw), "Assertion") {
+	if !strings.Contains(string(raw), "embedded-response") {
 		t.Fatalf("resolved response = %s", raw)
 	}
 	mu.Lock()
@@ -182,8 +131,8 @@ func TestArtifactResponseSOAPVersionMismatch(t *testing.T) {
 	sp := artifactEdgeSP(t, nil)
 	requestID := "artifact-request-version"
 	payload := artifactResolutionPayload(requestID)
-	envelope11 := buildSOAPEnvelopeVersion(SOAPVersion11, payload)
-	envelope12 := buildSOAPEnvelopeVersion(SOAPVersion12, payload)
+	envelope11 := BuildSOAPEnvelopeVersion(SOAPVersion11, payload)
+	envelope12 := BuildSOAPEnvelopeVersion(SOAPVersion12, payload)
 	ctx := context.Background()
 
 	t.Run("SOAP 1.1 envelope without a declared version", func(t *testing.T) {

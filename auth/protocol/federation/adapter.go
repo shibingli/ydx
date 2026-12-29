@@ -2,7 +2,6 @@ package federation
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -11,8 +10,10 @@ import (
 
 	"github.com/shibingli/ydx/auth/protocol/oauth2"
 	"github.com/shibingli/ydx/auth/protocol/oidc"
+	"github.com/shibingli/ydx/auth/token/jose"
 	"github.com/shibingli/ydx/base64"
 	"github.com/shibingli/ydx/errs"
+	"github.com/shibingli/ydx/json"
 )
 
 // builtinOIDCAlgorithms lists the signature algorithms accepted for ID tokens when
@@ -27,7 +28,7 @@ var builtinOIDCAlgorithms = []string{
 // 是带提供方钩子的内置 OAuth 2.0/OIDC 适配器。
 type oauthAdapter struct {
 	provider *Provider
-	client   *http.Client
+	client   HTTPClient
 	now      func() time.Time
 	policy   discoveryPolicy
 
@@ -39,7 +40,7 @@ type oauthAdapter struct {
 	issuer             string
 	discovery          *oidc.DiscoveryDocument
 	discoveryExpiresAt time.Time
-	rp                 *oidc.RelyingParty
+	fetcher            *jose.Fetcher
 	refresh            *discoveryRefresh
 }
 
@@ -53,14 +54,14 @@ type discoveryRefresh struct {
 
 // newAdapter returns the provider adapter with periodic discovery refresh disabled.
 // newAdapter 返回禁用周期性发现刷新的提供方适配器。
-func newAdapter(p *Provider, fallback *http.Client) ProviderAdapter {
+func newAdapter(p *Provider, fallback HTTPClient) ProviderAdapter {
 	return newAdapterWithPolicy(p, fallback, discoveryPolicy{}, time.Now)
 }
 
 // newAdapterWithPolicy returns the built-in adapter with an explicit discovery cache
 // policy and clock. A nil clock defaults to time.Now. | newAdapterWithPolicy 返回带显式
 // 发现缓存策略与时钟的内置适配器；时钟为空时使用 time.Now。
-func newAdapterWithPolicy(p *Provider, fallback *http.Client, policy discoveryPolicy, now func() time.Time) ProviderAdapter {
+func newAdapterWithPolicy(p *Provider, fallback HTTPClient, policy discoveryPolicy, now func() time.Time) ProviderAdapter {
 	if p == nil {
 		return nil
 	}
@@ -167,7 +168,7 @@ func (a *oauthAdapter) Exchange(ctx context.Context, code, verifier string) (*To
 	if err != nil {
 		return nil, errs.Wrap(err, ErrTokenExchange)
 	}
-	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+	if status < statusOK || status >= statusMultipleChoices {
 		return nil, tokenHTTPError(status, body)
 	}
 	token, err := tokenFromBody(body, time.Now())
@@ -227,7 +228,7 @@ func (a *oauthAdapter) UserInfo(ctx context.Context, token *Token) (*Identity, e
 	if err != nil {
 		return nil, errs.Wrap(err, ErrUserInfo)
 	}
-	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+	if status < statusOK || status >= statusMultipleChoices {
 		return nil, errs.Detail(ErrUserInfo, "provider %s UserInfo returned HTTP %d | 提供方 %s UserInfo 返回 HTTP %d", p.Name, status, p.Name, status)
 	}
 	raw, err := parseJSONObject(body)
@@ -358,11 +359,11 @@ func (a *oauthAdapter) refreshDiscovery(ctx context.Context, needJWKS bool) erro
 // fetchDiscovery fetches and applies one discovery document, falling back to a cached
 // document while it is within the configured stale bound. | fetchDiscovery 获取并应用
 // 一个发现文档；缓存文档仍在配置的过期范围内时回退到该缓存。
-func (a *oauthAdapter) fetchDiscovery(ctx context.Context, issuer string, client *http.Client) error {
+func (a *oauthAdapter) fetchDiscovery(ctx context.Context, issuer string, client HTTPClient) error {
 	if strings.TrimSpace(issuer) == "" {
 		return errs.Detail(ErrProviderConfig, "provider %s needs an issuer for discovery | 提供方 %s 需要 issuer 才能发现", a.provider.Name, a.provider.Name)
 	}
-	document, err := oidc.Discover(ctx, issuer, client)
+	document, err := discoverProvider(ctx, client, issuer)
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -371,6 +372,32 @@ func (a *oauthAdapter) fetchDiscovery(ctx context.Context, issuer string, client
 	}
 	a.applyDiscoveryLocked(document, now)
 	return nil
+}
+
+// discoverProvider fetches and validates one OpenID Provider discovery document through the
+// transport-neutral client. | discoverProvider 通过传输无关客户端获取并校验一份 OpenID 提供方发现
+// 文档。
+func discoverProvider(ctx context.Context, client HTTPClient, issuer string) (*oidc.DiscoveryDocument, error) {
+	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
+	if issuer == "" {
+		return nil, errs.Detail(oidc.ErrInvalidConfig, "issuer is empty | issuer 为空")
+	}
+	endpoint := issuer + oidc.DiscoveryPath
+	status, body, err := getProvider(ctx, client, endpoint, map[string]string{"Accept": "application/json"})
+	if err != nil {
+		return nil, errs.Wrap(err, oidc.ErrDiscoveryFailed)
+	}
+	if status != statusOK {
+		return nil, errs.Detail(oidc.ErrDiscoveryFailed, "discovery returned HTTP %[1]d | 发现文档返回 HTTP %[1]d", status)
+	}
+	document := &oidc.DiscoveryDocument{ServerMetadata: &oauth2.ServerMetadata{}}
+	if err := json.Unmarshal(body, document); err != nil {
+		return nil, errs.Wrap(err, oidc.ErrDiscoveryFailed)
+	}
+	if document.Issuer != issuer {
+		return nil, errs.Detail(oidc.ErrInvalidIssuer, "discovery issuer %[1]q does not match %[2]q | 发现文档 issuer %[1]q 不匹配 %[2]q", document.Issuer, issuer)
+	}
+	return document, nil
 }
 
 // applyDiscoveryLocked records a fetched document, refreshes endpoint snapshots and
@@ -408,7 +435,7 @@ func (a *oauthAdapter) applyDiscoveryLocked(document *oidc.DiscoveryDocument, no
 	a.discovery = document
 	a.discoveryExpiresAt = now.Add(a.policy.nextTTL())
 	if previous != nil && !sameIDTokenMetadata(previous, document) {
-		a.rp = nil
+		a.fetcher = nil
 	}
 }
 
@@ -484,36 +511,74 @@ func (a *oauthAdapter) verifyIDToken(ctx context.Context, token *Token) error {
 			IDTokenSigningAlgValuesSupported: append([]string(nil), builtinOIDCAlgorithms...),
 		}
 	}
-	rp := a.rp
-	if rp == nil && discovery != nil {
-		p := a.provider
-		created, err := oidc.NewRelyingParty(ctx, oidc.RelyingPartyConfig{
-			Issuer:       issuer,
-			ClientID:     p.ClientID,
-			ClientSecret: p.ClientSecret,
-			RedirectURL:  p.RedirectURL,
-			Scopes:       append([]string(nil), p.Scopes...),
-			HTTPClient:   a.client,
-			Discovery:    discovery,
-			UsePKCE:      p.PKCE,
-		})
+	fetcher := a.fetcher
+	if fetcher == nil && discovery != nil && discovery.JWKSURI != "" {
+		created, err := newJWKSFetcher(a.client, discovery.JWKSURI)
 		if err != nil {
 			a.mu.Unlock()
 			return errs.Wrap(err, ErrTokenExchange)
 		}
-		a.rp = created
-		rp = created
+		a.fetcher = created
+		fetcher = created
 	}
 	a.mu.Unlock()
-	if rp == nil {
+	if fetcher == nil {
+		if discovery != nil && discovery.JWKSURI == "" {
+			return errs.WrapDetail(oidc.ErrInvalidConfig, ErrTokenExchange, "provider %s has no JWKS URI | 提供方 %s 没有 JWKS URI", a.provider.Name, a.provider.Name)
+		}
 		return errs.Detail(ErrTokenExchange, "provider %s cannot verify ID tokens without a JWKS | 提供方 %s 没有 JWKS，无法校验 ID 令牌", a.provider.Name, a.provider.Name)
 	}
-	verified, err := rp.ValidateIDToken(ctx, token.IDToken, "", token.AccessToken)
+	validAlgs := discovery.IDTokenSigningAlgValuesSupported
+	if len(validAlgs) == 0 {
+		validAlgs = builtinOIDCAlgorithms
+	}
+	resolver := jose.KeyResolverFunc(func(ctx context.Context, header jose.Header) (*jose.Key, error) {
+		key, err := fetcher.Key(ctx, header.String("kid"))
+		if err == nil {
+			return key, nil
+		}
+		if _, refreshErr := fetcher.ForceRefresh(ctx); refreshErr != nil {
+			return nil, errs.Wrap(refreshErr, oidc.ErrInvalidToken)
+		}
+		return fetcher.Key(ctx, header.String("kid"))
+	})
+	verified, err := oidc.VerifyIDToken(ctx, token.IDToken, resolver, oidc.IDTokenVerifyOptions{
+		Issuer:      discovery.Issuer,
+		Audience:    a.provider.ClientID,
+		AccessToken: token.AccessToken,
+		ValidAlgs:   append([]string(nil), validAlgs...),
+	})
 	if err != nil {
 		return errs.Wrap(err, ErrTokenExchange)
 	}
 	token.Claims = stringMap(verified.Raw)
 	return nil
+}
+
+// newJWKSFetcher builds a JWKS fetcher backed by the transport-neutral client. | newJWKSFetcher
+// 构建由传输无关客户端支撑的 JWKS 抓取器。
+func newJWKSFetcher(client HTTPClient, jwksURL string) (*jose.Fetcher, error) {
+	return jose.NewFetcher(jwksURL, jose.FetcherOptions{
+		Fetch: func(ctx context.Context, request jose.FetchRequest) (*jose.FetchResponse, error) {
+			headers := map[string]string{}
+			if request.ETag != "" {
+				headers["If-None-Match"] = request.ETag
+			}
+			if request.LastModified != "" {
+				headers["If-Modified-Since"] = request.LastModified
+			}
+			response, err := doRequestResponse(ctx, client, methodGet, request.URL, nil, "", headers)
+			if err != nil {
+				return nil, err
+			}
+			return &jose.FetchResponse{
+				StatusCode:   response.StatusCode,
+				Body:         response.Body,
+				ETag:         response.Header.Get("ETag"),
+				LastModified: response.Header.Get("Last-Modified"),
+			}, nil
+		},
+	})
 }
 
 // identityFromClaims maps verified ID token claims into an Identity. | identityFromClaims

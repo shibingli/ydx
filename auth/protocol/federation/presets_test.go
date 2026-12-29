@@ -640,7 +640,7 @@ func TestOtherChinesePresetUserInfoDecoders(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
-	client := server.Client()
+	client := testHTTPClient(server.Client())
 	ctx := context.Background()
 
 	weibo := Weibo(ProviderConfig{ClientID: "weibo-app", UserInfoURL: server.URL + "/weibo"})

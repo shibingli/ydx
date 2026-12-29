@@ -1,10 +1,7 @@
 package oauth2
 
 import (
-	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
@@ -41,27 +38,15 @@ func requestTestScopes() *StaticScopes {
 	)
 }
 
-func TestParseAuthorizationRequestMethods(t *testing.T) {
+func TestParseAuthorizationRequestValues(t *testing.T) {
 	clients := requestTestClients()
 	scopes := requestTestScopes()
 
 	if _, err := ParseAuthorizationRequest(nil, clients, scopes); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("nil request = %v", err)
+		t.Fatalf("nil values = %v", err)
 	}
-	nilRequest := httptest.NewRequest(http.MethodGet, "/authorize", nil)
-	if _, err := ParseAuthorizationRequestContext(nil, nilRequest, clients, scopes); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("nil context request = %v", err)
-	}
-
-	bad := httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader("client_id=web"))
-	bad.Header.Set("Content-Type", "application/json")
-	if _, err := ParseAuthorizationRequestContext(context.Background(), bad, clients, scopes); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("json POST = %v", err)
-	}
-
-	deleteReq := httptest.NewRequest(http.MethodDelete, "/authorize", nil)
-	if _, err := ParseAuthorizationRequest(deleteReq, clients, scopes); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("delete method = %v", err)
+	if _, err := ParseAuthorizationRequest(url.Values{}, clients, scopes); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("empty values = %v", err)
 	}
 
 	valid := url.Values{
@@ -82,10 +67,9 @@ func TestParseAuthorizationRequestMethods(t *testing.T) {
 		"response_mode": {ResponseModeQuery},
 		"request_uri":   {"urn:ietf:params:oauth:request_uri:abc"},
 	}
-	getReq := httptest.NewRequest(http.MethodGet, "/authorize?"+valid.Encode(), nil)
-	parsed, err := ParseAuthorizationRequest(getReq, clients, scopes)
+	parsed, err := ParseAuthorizationRequest(valid, clients, scopes)
 	if err != nil {
-		t.Fatalf("GET parse: %v", err)
+		t.Fatalf("parse: %v", err)
 	}
 	if parsed.ClientID != "web" || parsed.ResponseType != ResponseCode ||
 		parsed.RedirectURI != "https://rp.example/cb" ||
@@ -105,11 +89,9 @@ func TestParseAuthorizationRequestMethods(t *testing.T) {
 		t.Fatalf("scope string = %q", parsed.ScopeString())
 	}
 
-	postReq := httptest.NewRequest(http.MethodPost, "/authorize", strings.NewReader(valid.Encode()))
-	postReq.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
-	parsed, err = ParseAuthorizationRequest(postReq, clients, scopes)
+	parsed, err = ParseAuthorizationRequestContext(nil, valid, clients, scopes)
 	if err != nil || parsed.State != "state-1" {
-		t.Fatalf("POST parse = %+v err=%v", parsed, err)
+		t.Fatalf("context parse = %+v err=%v", parsed, err)
 	}
 }
 
@@ -117,8 +99,7 @@ func TestParseAuthorizationRequestValidation(t *testing.T) {
 	clients := requestTestClients()
 	scopes := requestTestScopes()
 	parse := func(values url.Values) (*AuthorizationRequest, error) {
-		req := httptest.NewRequest(http.MethodGet, "/authorize?"+values.Encode(), nil)
-		return ParseAuthorizationRequest(req, clients, scopes)
+		return ParseAuthorizationRequest(values, clients, scopes)
 	}
 	base := func() url.Values {
 		return url.Values{
@@ -262,8 +243,7 @@ func TestParseAuthorizationRequestValidation(t *testing.T) {
 		"response_type": {"code token"},
 		"response_mode": {ResponseModeQuery},
 	}
-	modeReq := httptest.NewRequest(http.MethodGet, "/authorize?"+modeValues.Encode(), nil)
-	if _, err := ParseAuthorizationRequest(modeReq, modeClients, scopes); !errors.Is(err, ErrInvalidRequest) {
+	if _, err := ParseAuthorizationRequest(modeValues, modeClients, scopes); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("mode mismatch = %v", err)
 	}
 
@@ -310,12 +290,12 @@ func TestParseAuthorizationRequestValidation(t *testing.T) {
 	}
 
 	// Nil clients and nil scope registry. | 空客户端存储与空作用域注册表。
-	if _, err := ParseAuthorizationRequest(httptest.NewRequest(http.MethodGet, "/authorize?client_id=web", nil), nil, scopes); !errors.Is(err, ErrInvalidConfig) {
+	if _, err := ParseAuthorizationRequest(url.Values{"client_id": {"web"}}, nil, scopes); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("nil clients = %v", err)
 	}
 	noRegistry := base()
 	noRegistry.Set("scope", "anything")
-	parsed, err = ParseAuthorizationRequest(httptest.NewRequest(http.MethodGet, "/authorize?"+noRegistry.Encode(), nil), NewMemoryClientStore(&Client{
+	parsed, err = ParseAuthorizationRequest(noRegistry, NewMemoryClientStore(&Client{
 		ID:           "any",
 		RedirectURIs: []string{"https://any.example/cb"},
 	}), nil)
@@ -324,13 +304,13 @@ func TestParseAuthorizationRequestValidation(t *testing.T) {
 	anyScope := base()
 	anyScope.Set("client_id", "web")
 	anyScope.Set("scope", "openid")
-	parsed, err = ParseAuthorizationRequest(httptest.NewRequest(http.MethodGet, "/authorize?"+anyScope.Encode(), nil), clients, nil)
+	parsed, err = ParseAuthorizationRequest(anyScope, clients, nil)
 	if err != nil || !reflect.DeepEqual(parsed.Scopes, []string{"openid"}) {
 		t.Fatalf("nil registry = %+v err=%v", parsed, err)
 	}
 	clientScopeWithNilRegistry := base()
 	clientScopeWithNilRegistry.Set("scope", "admin")
-	if _, err := ParseAuthorizationRequest(httptest.NewRequest(http.MethodGet, "/authorize?"+clientScopeWithNilRegistry.Encode(), nil), clients, nil); !errors.Is(err, ErrInvalidScope) {
+	if _, err := ParseAuthorizationRequest(clientScopeWithNilRegistry, clients, nil); !errors.Is(err, ErrInvalidScope) {
 		t.Fatalf("nil registry client scope = %v", err)
 	}
 }

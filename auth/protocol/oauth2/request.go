@@ -2,7 +2,6 @@ package oauth2
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"sort"
 	"strconv"
@@ -11,53 +10,25 @@ import (
 	"github.com/shibingli/ydx/errs"
 )
 
-// ParseAuthorizationRequest normalizes an authorization-endpoint request. | ParseAuthorizationRequest
-// 规范化授权端点请求。
+// ParseAuthorizationRequest normalizes already parsed authorization parameters. | ParseAuthorizationRequest
+// 规范化已解析的授权参数。
 //
-// It reads GET query parameters or an application/x-www-form-urlencoded POST body, resolves the
-// client, and validates the response type, redirect URI, scope syntax, PKCE pair, response mode,
-// prompt list, max_age, resource indicators and request-object parameters. Policy decisions such as
-// "PKCE is mandatory" remain in Server. | 它读取 GET 查询参数或
-// application/x-www-form-urlencoded POST 正文，解析客户端，并校验响应类型、重定向 URI、作用域
-// 语法、PKCE 组合、响应模式、prompt 列表、max_age、资源指示器与请求对象参数。“PKCE 是否强制”
-// 等策略判断仍由 Server 完成。
-func ParseAuthorizationRequest(r *http.Request, clients ClientStore, scopes ScopeRegistry) (*AuthorizationRequest, error) {
-	if r == nil {
-		return nil, errs.Detail(ErrInvalidRequest, "nil request | 请求为空")
-	}
-	return ParseAuthorizationRequestContext(r.Context(), r, clients, scopes)
+// It resolves the client and validates the response type, redirect URI, scope syntax, PKCE pair,
+// response mode, prompt list, max_age, resource indicators and request-object parameters. Policy
+// decisions such as "PKCE is mandatory" remain in Server, and HTTP request parsing (method,
+// content type, body limits) belongs to the transport adapter. | 它解析客户端并校验响应类型、
+// 重定向 URI、作用域语法、PKCE 组合、响应模式、prompt 列表、max_age、资源指示器与请求对象参数。
+// “PKCE 是否强制”等策略判断仍由 Server 完成，HTTP 请求解析（方法、内容类型、正文大小限制）属于
+// 传输适配包。
+func ParseAuthorizationRequest(raw url.Values, clients ClientStore, scopes ScopeRegistry) (*AuthorizationRequest, error) {
+	return ParseAuthorizationRequestContext(context.Background(), raw, clients, scopes)
 }
 
 // ParseAuthorizationRequestContext is ParseAuthorizationRequest with an explicit context. | ParseAuthorizationRequestContext
 // 是带显式上下文的 ParseAuthorizationRequest。
-func ParseAuthorizationRequestContext(ctx context.Context, r *http.Request, clients ClientStore, scopes ScopeRegistry) (*AuthorizationRequest, error) {
-	if r == nil {
-		return nil, errs.Detail(ErrInvalidRequest, "nil request | 请求为空")
-	}
+func ParseAuthorizationRequestContext(ctx context.Context, raw url.Values, clients ClientStore, scopes ScopeRegistry) (*AuthorizationRequest, error) {
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	var raw url.Values
-	switch r.Method {
-	case http.MethodGet:
-		raw = r.URL.Query()
-	case http.MethodPost:
-		contentType := r.Header.Get("Content-Type")
-		if !strings.HasPrefix(strings.ToLower(contentType), "application/x-www-form-urlencoded") {
-			return nil, errs.Detail(ErrInvalidRequest, "authorization POST requires application/x-www-form-urlencoded | 授权 POST 需要 application/x-www-form-urlencoded")
-		}
-		// This parser has no ResponseWriter to notify, so it caps the body without the connection
-		// hint MaxBytesReader would otherwise use. | 该解析器没有可通知的 ResponseWriter，因此仅限制
-		// 正文大小，而不使用 MaxBytesReader 提供的连接提示。
-		if r.Body != nil {
-			r.Body = http.MaxBytesReader(nil, r.Body, maxFormBodyBytes)
-		}
-		if err := r.ParseForm(); err != nil {
-			return nil, errs.Wrap(err, ErrInvalidRequest)
-		}
-		raw = r.PostForm
-	default:
-		return nil, errs.Detail(ErrInvalidRequest, "method %[1]s is not allowed | 不允许方法 %[1]s", r.Method)
 	}
 	return parseAuthorizationValues(ctx, raw, clients, scopes)
 }

@@ -13,7 +13,6 @@ import (
 	"crypto/x509"
 	"errors"
 	"io"
-	"net/http"
 	"net/url"
 	"strings"
 
@@ -56,31 +55,6 @@ const (
 	// 表单体大小。
 	MaxSAMLFormBytes = 32 << 20
 )
-
-// boundFormBody limits a request body before form parsing. | boundFormBody 在解析表单前限制请求体。
-func boundFormBody(w http.ResponseWriter, r *http.Request) {
-	if r == nil || r.Body == nil {
-		return
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxSAMLFormBytes)
-}
-
-// checkFormBody rejects a declared oversized form body. | checkFormBody 拒绝声明的超大表单体。
-func checkFormBody(r *http.Request) error {
-	if r == nil || r.ContentLength <= MaxSAMLFormBytes {
-		return nil
-	}
-	return errs.Detail(ErrLimit, "SAML form body exceeds %d bytes | SAML 表单体超过 %d 字节", MaxSAMLFormBytes, MaxSAMLFormBytes)
-}
-
-// formParseError maps body-limit failures to ErrLimit. | formParseError 把正文大小超限映射为 ErrLimit。
-func formParseError(err error) error {
-	var maxErr *http.MaxBytesError
-	if errors.As(err, &maxErr) {
-		return errs.Detail(ErrLimit, "SAML form body exceeds %d bytes | SAML 表单体超过 %d 字节", MaxSAMLFormBytes, MaxSAMLFormBytes)
-	}
-	return errs.Wrap(err, ErrInvalidBinding)
-}
 
 // EncodePost returns the base64 form used by the HTTP-POST binding. | EncodePost 返回 HTTP-POST 绑定使用的 base64 形式。
 func EncodePost(data []byte) string { return base64.StdEncoding.EncodeToString(data) }
@@ -543,14 +517,6 @@ func PostFormHTML(action, parameter, value, relayState string) string {
 	}
 	b.WriteString("</form><script>document.getElementById('saml').submit()</script></body></html>")
 	return b.String()
-}
-
-// WritePostForm writes the auto-submitting SAML POST form. | WritePostForm 写入自动提交的 SAML POST 表单。
-func WritePostForm(w http.ResponseWriter, action, parameter, value, relayState string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(PostFormHTML(action, parameter, value, relayState)))
 }
 
 // htmlEscape escapes a string for HTML text and attribute context. | htmlEscape 为 HTML 文本与属性上下文转义字符串。

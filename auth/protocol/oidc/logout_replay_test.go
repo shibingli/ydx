@@ -3,10 +3,6 @@ package oidc
 import (
 	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -223,31 +219,15 @@ func TestBackchannelLogoutReplay(t *testing.T) {
 	provider.now = func() time.Time { return fixed }
 	provider.config.LogoutReplay = NewMemoryLogoutReplayStoreWithClock(8, func() time.Time { return fixed })
 	raw := signLogoutClaims(t, provider, logoutReplayClaims(fixture.server.URL, fixed, "jti-endpoint"))
+	ctx := context.Background()
 
-	deliver := func(token string) *httptest.ResponseRecorder {
-		form := url.Values{}
-		if token != "" {
-			form.Set("logout_token", token)
-		}
-		req := httptest.NewRequest(http.MethodPost, BackchannelLogoutPath, strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		recorder := httptest.NewRecorder()
-		provider.BackchannelLogout(recorder, req)
-		return recorder
+	if err := provider.BackchannelLogout(ctx, raw); err != nil {
+		t.Fatalf("first delivery = %v", err)
 	}
-	if recorder := deliver(raw); recorder.Code != http.StatusOK {
-		t.Fatalf("first delivery = %d body=%s", recorder.Code, recorder.Body.String())
+	if err := provider.BackchannelLogout(ctx, raw); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("replayed delivery = %v", err)
 	}
-	if recorder := deliver(raw); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("replayed delivery = %d body=%s", recorder.Code, recorder.Body.String())
-	}
-	if recorder := deliver(""); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("missing token = %d", recorder.Code)
-	}
-	get := httptest.NewRequest(http.MethodGet, BackchannelLogoutPath, nil)
-	recorder := httptest.NewRecorder()
-	provider.BackchannelLogout(recorder, get)
-	if recorder.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET = %d", recorder.Code)
+	if err := provider.BackchannelLogout(ctx, ""); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("missing token = %v", err)
 	}
 }

@@ -2,7 +2,6 @@ package oauth2
 
 import (
 	"context"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -69,11 +68,7 @@ type RequestURIConfig struct {
 	// AllowLoopback permits loopback hosts (including plain HTTP) for development and tests. |
 	// AllowLoopback 允许回环主机（包括明文 HTTP），供开发与测试使用。
 	AllowLoopback bool
-	// HTTPClient fetches request object URIs. Redirects are always refused. | HTTPClient 抓取请求
-	// 对象 URI。始终拒绝重定向。
-	HTTPClient *http.Client
-	// Timeout bounds a fetch when HTTPClient is nil; zero means five seconds. | Timeout 在
-	// HTTPClient 为空时限定抓取时间；零值表示 5 秒。
+	// Timeout bounds a fetch; zero means five seconds. | Timeout 限定抓取时间；零值表示 5 秒。
 	Timeout time.Duration
 	// MaxSize bounds the request object body; zero means one mebibyte. | MaxSize 限定请求对象正文
 	// 大小；零值表示 1 MiB。
@@ -117,9 +112,9 @@ type requestObjectVerifier struct {
 	now    func() time.Time
 }
 
-// newRequestObjectVerifier returns a verifier sharing the server clock and HTTP client. |
-// newRequestObjectVerifier 返回共享服务器时钟与 HTTP 客户端的校验器。
-func newRequestObjectVerifier(config RequestObjectConfig, httpClient *http.Client, now func() time.Time) *requestObjectVerifier {
+// newRequestObjectVerifier returns a verifier sharing the server clock and fetcher. |
+// newRequestObjectVerifier 返回共享服务器时钟与抓取器的校验器。
+func newRequestObjectVerifier(config RequestObjectConfig, fetcher Fetcher, now func() time.Time) *requestObjectVerifier {
 	if len(config.SigningAlgs) == 0 {
 		config.SigningAlgs = append([]string(nil), defaultRequestObjectSigningAlgs...)
 	}
@@ -133,9 +128,9 @@ func newRequestObjectVerifier(config RequestObjectConfig, httpClient *http.Clien
 		now = time.Now
 	}
 	keys := NewPrivateKeyJWTVerifier(PrivateKeyJWTConfig{
-		HTTPClient: httpClient,
-		Now:        now,
-		ValidAlgs:  append([]string(nil), config.SigningAlgs...),
+		Fetcher:   fetcher,
+		Now:       now,
+		ValidAlgs: append([]string(nil), config.SigningAlgs...),
 	})
 	return &requestObjectVerifier{keys: keys, config: config, now: now}
 }

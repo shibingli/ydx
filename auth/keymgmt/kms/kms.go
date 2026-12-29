@@ -223,7 +223,7 @@ func (s *Service) deny(ctx context.Context, operation, keyID string, detail map[
 
 // fail records a failed operation with its classified error label. | fail 记录失败操作及其分类错误标签。
 func (s *Service) fail(ctx context.Context, operation, keyID string, version uint32, err error) {
-	detail := map[string]string{"error": errorLabel(err)}
+	detail := map[string]string{"error": ErrorLabel(err)}
 	s.emit(ctx, operation, keyID, version, OutcomeFailure, detail)
 }
 
@@ -381,8 +381,8 @@ func strconvUint32(v uint32) string {
 	return string(buf[i:])
 }
 
-// errorLabel returns a stable, secret-free label for an error. | errorLabel 返回稳定且不含机密的错误标签。
-func errorLabel(err error) string {
+// ErrorLabel returns a stable, secret-free label for an error. | ErrorLabel 返回稳定且不含机密的错误标签。
+func ErrorLabel(err error) string {
 	if err == nil {
 		return "none"
 	}

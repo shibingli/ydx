@@ -128,7 +128,7 @@ func TestOIDCUserInfoFailures(t *testing.T) {
 			Name:        "oidc",
 			ClientID:    oidcFixtureClientID,
 			UserInfoURL: fixture.server.URL + "/userinfo",
-			HTTPClient:  fixture.server.Client(),
+			HTTPClient:  testHTTPClient(fixture.server.Client()),
 		})
 		adapter := newAdapter(p, nil)
 		_, err := adapter.UserInfo(context.Background(), &Token{AccessToken: "access"})
@@ -147,7 +147,7 @@ func TestOIDCUserInfoFailures(t *testing.T) {
 			AuthURL:     fixture.server.URL + "/authorize",
 			TokenURL:    fixture.server.URL + "/token",
 			UserInfoURL: closedURL + "/userinfo",
-			HTTPClient:  fixture.server.Client(),
+			HTTPClient:  testHTTPClient(fixture.server.Client()),
 		})
 		adapter := newAdapter(p, nil)
 		_, err := adapter.UserInfo(context.Background(), &Token{AccessToken: "transport-access-token"})
@@ -161,7 +161,7 @@ func TestOIDCUserInfoFailures(t *testing.T) {
 	t.Run("hook short circuit", func(t *testing.T) {
 		fixture := newOIDCFixture(t)
 		p := fixture.provider("oidc")
-		p.UserInfoHook = func(_ context.Context, provider *Provider, _ *http.Client, token *Token) (*Identity, error) {
+		p.UserInfoHook = func(_ context.Context, provider *Provider, _ HTTPClient, token *Token) (*Identity, error) {
 			return &Identity{Provider: provider.Name, Subject: "hook-subject", Email: "hook@example.com", Raw: map[string]string{"access": token.AccessToken}}, nil
 		}
 		adapter := newAdapter(p, nil)
